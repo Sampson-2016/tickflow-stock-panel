@@ -6,7 +6,7 @@
  * score、signals、candle、ext 列。其余纯数据列（价格/指标/财务…）交给共享原语。
  */
 import { useState, type CSSProperties, type ReactNode } from 'react'
-import { Check, Plus, Eye, EyeOff, RefreshCw } from 'lucide-react'
+import { Plus, Eye, EyeOff, RefreshCw } from 'lucide-react'
 import type { KlineRow, MinuteKlineRow } from '@/lib/api'
 import { fmtPrice, formatExtNumber } from '@/lib/format'
 import type { ColumnConfig } from '@/lib/screener-columns'
@@ -29,10 +29,12 @@ interface ScreenerTableProps {
   strategyIdToName: Record<string, string>
   symbolStrategyMap: Map<string, string[]>
   activeStrategy: string | null
-  watchlistSet: Set<string>
+  /** 保留接口兼容: 移出自选入口移除后不再消费, 调用方仍传入 */
+  watchlistSet?: Set<string>
   onPreview: (symbol: string, name: string) => void
   onAddToWatchlist: (symbol: string, groupId: string | null) => void
-  onRemoveFromWatchlist: (symbol: string) => void
+  /** 保留接口兼容: 选股结果表不再提供移出自选入口 */
+  onRemoveFromWatchlist?: (symbol: string) => void
   watchlistPending: boolean
   /** symbol → 日k 数据，仅当启用日k列时传入 */
   klineData?: Record<string, KlineRow[]>
@@ -149,7 +151,7 @@ function renderExtValue(
 
 export function ScreenerTable({
   rows, columns, strategyIdToName, symbolStrategyMap, activeStrategy,
-  watchlistSet, onPreview, onAddToWatchlist, onRemoveFromWatchlist, watchlistPending, klineData = {},
+  onPreview, onAddToWatchlist, watchlistPending, klineData = {},
   dailyKChartVisible = true, onToggleDailyKChart,
   minuteData = {}, intradayChartVisible = true, onToggleIntradayChart,
   intradayAutoRefresh = false, onRefreshIntraday, intradayRefreshing = false,
@@ -217,7 +219,6 @@ export function ScreenerTable({
     switch (key) {
       case 'symbol': {
         const board = boardTag(r.symbol)
-        const inWatchlist = watchlistSet.has(r.symbol)
         return (
           <td key={col.id} className="px-4 py-2">
             <div className="flex items-center gap-2">
@@ -247,27 +248,14 @@ export function ScreenerTable({
                   失效
                 </span>
               ) : (
-                inWatchlist ? (
-                  <button
-                    type="button"
-                    onClick={() => onRemoveFromWatchlist(r.symbol)}
-                    disabled={watchlistPending}
-                    className="shrink-0 inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-full border border-accent/40 bg-accent/10 text-accent transition-colors disabled:opacity-50"
-                    title="移出自选"
-                    aria-label={`将 ${r.symbol} 移出自选`}
-                  >
-                    <Check className="h-3 w-3" />
-                  </button>
-                ) : (
-                  <WatchlistAddMenu
-                    onSelect={groupId => onAddToWatchlist(r.symbol, groupId)}
-                    disabled={watchlistPending}
-                    triggerClassName="shrink-0 inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-full border border-border text-muted transition-colors hover:border-accent/40 hover:text-accent disabled:opacity-50"
-                    ariaLabel={`将 ${r.symbol} 加入自选`}
-                  >
-                    <Plus className="h-3 w-3" />
-                  </WatchlistAddMenu>
-                )
+                <WatchlistAddMenu
+                  onSelect={groupId => onAddToWatchlist(r.symbol, groupId)}
+                  disabled={watchlistPending}
+                  triggerClassName="shrink-0 inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-full border border-border text-muted transition-colors hover:border-accent/40 hover:text-accent disabled:opacity-50"
+                  ariaLabel={`将 ${r.symbol} 加入自选`}
+                >
+                  <Plus className="h-3 w-3" />
+                </WatchlistAddMenu>
               )}
             </div>
           </td>
