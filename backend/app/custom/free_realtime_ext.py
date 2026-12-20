@@ -933,13 +933,27 @@ def startup(context: ExtensionContext) -> None:
             if fr_config.get_module_enabled("overbought_oversold"):
                 # repository 由 main 注入到 app.state，启动时已就绪；这里延后取
                 def _overbought_callback(df, source: str = "real") -> None:
+                    # 集合竞价静默：参考价 9:15-9:30 / 14:57-15:00 跳变，边沿触发
+                    # 会放大噪声造成连环推送。仅 real 链路判断；mock 走虚拟时钟不受影响。
+                    if source == "real" and fr_scheduler.is_auction_now():
+                        return
                     try:
                         repo = _get_repo_from_app()
                     except Exception:
                         return
                     sigs = overbought_oversold.evaluate(df, repo)
-                    if sigs:
-                        _push_overbought_signals(sigs, source=source)
+                    # 本轮成功报价标的集合：供推送层区分「有报价但条件解除」与
+                    # 「漏数据/停牌（条件未知）」，后者须保留闸门 active 状态。
+                    try:
+                        quoted = {
+                            str(s).strip().upper() for s in df["symbol"].to_list() if s
+                        }
+                    except Exception:
+                        quoted = set()
+                    day = datetime.now(CN_TZ).date().isoformat()
+                    _push_overbought_signals(
+                        sigs, source=source, quoted_symbols=quoted, day=day
+                    )
 
                 fr_scheduler.FreeRealtimeScheduler.register_module_callback(_overbought_callback)
 
@@ -986,18 +1000,29 @@ from app.services.free_realtime.signal_gate import SignalGate  # noqa: E402
 _oo_push_gate = SignalGate()
 
 
-def _push_overbought_signals(sigs, source: str = "real") -> None:
+def _push_overbought_signals(
+    sigs,
+    source: str = "real",
+    quoted_symbols: set[str] | None = None,
+    day: str | None = None,
+) -> None:
     """超买超卖信号推送 — 复用 review_push_channels。mock 链路带 [MOCK] 前缀。
 
     消息抑制：边沿触发（SignalGate）——
       进入条件推 1 次；持续期间静默；偏离恶化跨档（偏离量再深一个阈值档）重报
       「继续恶化」；解除不推送。
+
+    quoted_symbols: 本轮成功报价的标的集合。用于区分「有报价但条件解除」（须
+      解除 active、下次进入重新 fire）与「漏数据/停牌」（条件未知，保留 active，
+      避免数据恢复后重复推送）。None 时退化为旧口径（仅按命中集合解除）。
+    day: 交易日标识（YYYY-MM-DD）；跨日自动清空闸门，避免昨日残留吞掉今日首报。
     """
-    # 闸门状态更新放在 channels 判断之前：即使未配置推送渠道，
-    # 状态也要随行情推进（避免启用渠道后残留旧状态抑制首条信号）
     from app.services.free_realtime import overbought_oversold
 
     now_s = time.time()
+    # 推送前快照闸门状态：若所有渠道推送失败，回滚本轮放行，
+    # 使下轮可重推（否则信号被"已推送"状态吞掉，永久丢失）。
+    snap = _oo_push_gate.snapshot()
     seen: set[str] = set()
     pending: list[tuple[str, dict]] = []
     escalated: set[str] = set()
@@ -1007,13 +1032,25 @@ def _push_overbought_signals(sigs, source: str = "real") -> None:
         seen.add(key)
         thr = d.get("threshold_pct") or 0.0
         level = int(abs(d["deviation_pct"]) / thr) if thr > 0 else 0
-        act = _oo_push_gate.feed(key, True, level=level, now=now_s)
+        act = _oo_push_gate.feed(key, True, level=level, now=now_s, day=day)
         if act:
             pending.append((key, d))
             if act == "escalate":
                 escalated.add(key)
-    _oo_push_gate.sweep(seen)
 
+    # 解除口径：本轮「成功报价」的标的中，未命中信号的视为条件已解除；
+    # 没报价的标的（漏数据/停牌）不解除，避免恢复后重复推送。
+    if quoted_symbols is not None:
+        for sym in quoted_symbols:
+            for direction in ("overbought", "oversold"):
+                k = f"{sym}:{direction}"
+                if k not in seen:
+                    _oo_push_gate.feed(k, False, now=now_s, day=day)
+    else:
+        # 兼容旧调用：没有报价集合时用命中集合做 sweep
+        _oo_push_gate.sweep(seen)
+
+    delivered = False
     # try 只包推送调用本身：信号组装/名称解析的 bug 不应被静默吞掉
     try:
         from app.services import preferences, webhook_adapter
@@ -1045,27 +1082,45 @@ def _push_overbought_signals(sigs, source: str = "real") -> None:
                 else d["symbol"]
             )
             suffix = " （偏离继续恶化）" if key in escalated else ""
+            # 行情时间：让接收方识别信号基于哪一刻的报价，避免陈旧报价被当作实时
+            try:
+                quote_time = datetime.fromtimestamp(
+                    d["ts_ms"] / 1000, CN_TZ
+                ).strftime("%H:%M:%S") if d.get("ts_ms") else "--:--:--"
+            except (ValueError, OSError, OverflowError):
+                quote_time = "--:--:--"
             lines.append(
                 f"- {head} 现 {d['last_price']:.2f} "
                 f"MA5 {d['ma5']:.2f} 偏离 {d['deviation_pct']:+.2f}% "
-                f"阈值 {d['threshold_pct']:.2f}% {arrow}{suffix}"
+                f"阈值 {d['threshold_pct']:.2f}% {arrow} "
+                f"行情 {quote_time}{suffix}"
             )
         body = "\n".join(lines)
         title = f"{mock_tag}超买超卖提示"
         for ch in channels:
             try:
+                ok = False
                 if ch == "feishu":
                     url = preferences.get_feishu_webhook_url()
                     if not url:
                         continue
                     secret = preferences.get_feishu_webhook_secret()
-                    webhook_adapter.send_feishu_card(url, title, "", body, secret)
+                    ok = webhook_adapter.send_feishu_card(url, title, "", body, secret)
                 elif ch == "wecom":
                     url = preferences.get_wecom_webhook_url()
                     if not url:
                         continue
-                    webhook_adapter.send_wecom_markdown(url, title, body)
+                    ok = webhook_adapter.send_wecom_markdown(url, title, body)
+                delivered = delivered or bool(ok)
             except Exception as e:
                 logger.warning("overbought_oversold push via %s failed: %s", ch, e)
     except Exception as e:
         logger.warning("overbought_oversold push failed: %s", e)
+
+    # 有渠道配置、有信号，但没有任何渠道送达 → 回滚闸门，下轮重推
+    if pending and not delivered:
+        _oo_push_gate.restore(snap)
+        logger.warning(
+            "overbought_oversold gate rolled back: no channel delivered %d signal(s)",
+            len(pending),
+        )

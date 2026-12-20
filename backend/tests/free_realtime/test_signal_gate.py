@@ -71,3 +71,33 @@ class TestSignalGate:
     def test_level_formula_matches_push_layer(self, dev, thr, level):
         """档位口径与推送层 int(|偏离|/阈值) 一致（示例性校验）。"""
         assert int(abs(dev) / thr) == level
+
+
+class TestSignalGateCrossDayAndRollback:
+    """跨日重置 + 推送失败回滚（盘中问题修复）。"""
+
+    def test_day_change_resets_state(self):
+        """跨日：昨日 active/last_fire 清零，今日首条信号正常 fire。"""
+        g = SignalGate()
+        # 昨日 09:30 命中并 fire
+        assert g.feed("k", True, level=1, now=100.0, day="2026-12-19") == "fire"
+        # 今日 09:30（仅隔 1 秒，防抖窗口内）仍命中 → 因跨日重置应重新 fire
+        assert g.feed("k", True, level=1, now=101.0, day="2026-12-20") == "fire"
+
+    def test_same_day_keeps_state(self):
+        """同一天：持续命中静默，防抖正常生效。"""
+        g = SignalGate()
+        assert g.feed("k", True, level=1, now=100.0, day="2026-12-20") == "fire"
+        assert g.feed("k", True, level=1, now=200.0, day="2026-12-20") is None
+
+    def test_snapshot_restore_rolls_back(self):
+        """推送失败回滚：restore 后闸门回到放行前状态，下轮可重推。"""
+        g = SignalGate()
+        snap = g.snapshot()
+        assert g.feed("k", True, level=1, now=100.0, day="2026-12-20") == "fire"
+        assert "k" in g._active
+        g.restore(snap)
+        assert "k" not in g._active
+        assert "k" not in g._last_fire
+        # 回滚后再喂同一信号 → 重新 fire
+        assert g.feed("k", True, level=1, now=101.0, day="2026-12-20") == "fire"

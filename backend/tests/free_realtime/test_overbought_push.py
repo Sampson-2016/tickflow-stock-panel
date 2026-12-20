@@ -1,0 +1,130 @@
+"""超买超卖推送链路测试（盘中问题修复）。
+
+覆盖：漏数据不误解除、跨日首报、竞价静默、行情时间、推送失败回滚。
+"""
+from __future__ import annotations
+
+import time
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from app.custom import free_realtime_ext as ext
+from app.services.free_realtime import overbought_oversold as oo
+
+
+def _sig(symbol="600000.SH", direction="overbought", dev=15.0, ts_ms=None):
+    return oo.OverboughtSignal(
+        symbol=symbol, name=symbol, ts_ms=ts_ms or int(time.time() * 1000),
+        last_price=12.0, ma5=10.4, deviation_pct=dev,
+        direction=direction, threshold_pct=5.0,
+    )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_gate():
+    """每个用例隔离闸门状态，避免跨用例污染。"""
+    old = ext._oo_push_gate
+    ext._oo_push_gate = __import__(
+        "app.services.free_realtime.signal_gate", fromlist=["SignalGate"]
+    ).SignalGate()
+    yield
+    ext._oo_push_gate = old
+
+
+def _no_channels():
+    return patch(
+        "app.services.preferences.get_review_push_channels", return_value=[]
+    )
+
+
+class TestPushSweepScope:
+    """sweep 口径：有报价未命中=解除；没报价=保留。"""
+
+    def test_missing_quote_keeps_active(self):
+        """漏数据标的保留 active，数据恢复后不重复推送。"""
+        with _no_channels():
+            # 轮1：A 命中 fire
+            ext._push_overbought_signals(
+                [_sig("600000.SH")], quoted_symbols={"600000.SH"}, day="2026-12-21"
+            )
+            # 轮2：A 没报价（漏数据），quoted 为空 → 不解除
+            ext._push_overbought_signals(
+                [], quoted_symbols=set(), day="2026-12-21"
+            )
+            # 轮3：A 恢复命中，仍在防抖窗口内 → 应静默（条件从未解除）
+            with patch(
+                "app.services.webhook_adapter.send_feishu_card", return_value=True
+            ) as send:
+                with patch(
+                    "app.services.preferences.get_review_push_channels", return_value=["feishu"]
+                ), patch(
+                    "app.services.preferences.get_feishu_webhook_url", return_value="https://x"
+                ):
+                    ext._push_overbought_signals(
+                        [_sig("600000.SH")], quoted_symbols={"600000.SH"}, day="2026-12-21"
+                    )
+        # 条件从未真正解除 → 恢复后不应重复推送（仅轮1 fire 过一次）
+        assert not send.called
+
+    def test_quoted_but_unmatched_releases(self):
+        """有报价但未命中 → 解除，下次进入重新 fire。"""
+        with _no_channels():
+            ext._push_overbought_signals(
+                [_sig("600000.SH")], quoted_symbols={"600000.SH"}, day="2026-12-21"
+            )
+            # 轮2：A 有报价但没命中 → 解除
+            ext._push_overbought_signals(
+                [], quoted_symbols={"600000.SH"}, day="2026-12-21"
+            )
+            # 跨过防抖窗口后重新命中 → fire（通过 mock channel 观察）
+        # 直接看闸门状态：解除后 active 应被清空
+        assert "600000.SH:overbought" not in ext._oo_push_gate._active
+
+
+class TestPushRollback:
+    """推送全失败回滚闸门。"""
+
+    def test_all_channels_fail_rolls_back(self):
+        with patch(
+            "app.services.preferences.get_review_push_channels", return_value=["feishu"]
+        ), patch(
+            "app.services.preferences.get_feishu_webhook_url", return_value="https://x"
+        ), patch(
+            "app.services.webhook_adapter.send_feishu_card", return_value=False
+        ):
+            ext._push_overbought_signals(
+                [_sig()], quoted_symbols={"600000.SH"}, day="2026-12-21"
+            )
+        # 回滚后 active 清空，下轮可重推
+        assert "600000.SH:overbought" not in ext._oo_push_gate._active
+
+    def test_success_no_rollback(self):
+        with patch(
+            "app.services.preferences.get_review_push_channels", return_value=["feishu"]
+        ), patch(
+            "app.services.preferences.get_feishu_webhook_url", return_value="https://x"
+        ), patch(
+            "app.services.webhook_adapter.send_feishu_card", return_value=True
+        ) as send:
+            ext._push_overbought_signals(
+                [_sig()], quoted_symbols={"600000.SH"}, day="2026-12-21"
+            )
+        assert send.called
+        # 成功推送 → 保留 active（持续静默）
+        assert "600000.SH:overbought" in ext._oo_push_gate._active
+
+
+class TestPushCrossDay:
+    """跨日首报。"""
+
+    def test_new_day_resets(self):
+        with _no_channels():
+            ext._push_overbought_signals(
+                [_sig()], quoted_symbols={"600000.SH"}, day="2026-12-19"
+            )
+            ext._push_overbought_signals(
+                [_sig()], quoted_symbols={"600000.SH"}, day="2026-12-20"
+            )
+        # 跨日后 last_fire 被重置为今日时间
+        assert ext._oo_push_gate._day == "2026-12-20"

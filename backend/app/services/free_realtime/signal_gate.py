@@ -26,6 +26,10 @@ class SignalGate:
         self._active: dict[str, int] = {}
         # key -> 上次 fire/escalate 的 time()，独立于 active 保存（防抖跨解除生效）
         self._last_fire: dict[str, float] = {}
+        # 当前交易日标识（如 "2026-12-21"）；日期变化时整表复位，
+        # 解决夜间不派发 sweep 导致昨日 active 残留、吞掉今日首报的问题。
+        # 不传 day 的调用方（持仓T）保持旧行为，永不清空。
+        self._day: str | None = None
 
     def feed(
         self,
@@ -34,15 +38,23 @@ class SignalGate:
         level: int = 0,
         now: float | None = None,
         min_refire_sec: float = 60.0,
+        day: str | None = None,
     ) -> str | None:
         """输入本轮信号状态，返回放行动作（'fire' / 'escalate' / None）。
 
         level: 本轮恶化档位（偏离量÷阈值取整；无跨档概念的信号传 0，
         持续期间即完全静默直到解除）。
+        day: 交易日标识。跨日时自动清空 active/last_fire，使今日首条信号
+        正常 fire；None 表示不启用跨日复位（兼容旧调用方）。
         """
         if now is None:
             now = time.time()
         with self._lock:
+            if day is not None and day != self._day:
+                # 跨日：昨日 active/last_fire 全部作废，今日重新计量
+                self._active.clear()
+                self._last_fire.clear()
+                self._day = day
             if not condition_true:
                 # 解除：静默复位，下次进入重新走 fire（不推送）
                 self._active.pop(key, None)
@@ -66,8 +78,28 @@ class SignalGate:
             return None
 
     def sweep(self, active_keys: set[str] | frozenset[str]) -> None:
-        """本轮信号集合之外的 key 视为解除，静默复位。"""
+        """本轮信号集合之外的 key 视为解除，静默复位。
+
+        调用方须传「本轮成功拿到报价的标的集合」，而非「本轮命中信号的集合」——
+        否则行情源漏数据/停牌的标的会被误判为条件解除，数据恢复后重复推送。
+        """
         with self._lock:
             for k in list(self._active):
                 if k not in active_keys:
                     del self._active[k]
+
+    def snapshot(self) -> dict:
+        """导出当前状态的深拷贝，供推送失败时回滚。"""
+        with self._lock:
+            return {
+                "active": dict(self._active),
+                "last_fire": dict(self._last_fire),
+                "day": self._day,
+            }
+
+    def restore(self, snap: dict) -> None:
+        """回滚到 snapshot() 导出的状态（推送失败时撤销本轮放行）。"""
+        with self._lock:
+            self._active = dict(snap["active"])
+            self._last_fire = dict(snap["last_fire"])
+            self._day = snap.get("day")

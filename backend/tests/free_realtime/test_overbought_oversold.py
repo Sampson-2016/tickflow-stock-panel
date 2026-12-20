@@ -230,3 +230,92 @@ class TestLoadRecentClosesCache:
         second = oo._load_recent_closes(repo, "600000.SH", 4)
         assert second == [20.0, 20.0, 20.0, 20.0], "TTL 过期后必须重读更新后的日K"
         assert repo.calls == 2
+
+
+class TestEvaluateFreshnessAndXdxr:
+    """报价新鲜度 + 除权检测（盘中问题修复）。"""
+
+    def test_stale_quote_skipped(self):
+        """超过 max_quote_age_sec 的旧报价跳过，不产生信号。"""
+        repo = FakeRepo({"600000.SH": [10.0, 10.0, 10.0, 10.0]})
+        now = int(time.time() * 1000)
+        stale = now - 200_000  # 200 秒前
+        df = _df([_row("600000.SH", 12.0, ts_ms=stale)])
+        # 不校验时能触发
+        assert len(evaluate(df, repo, max_quote_age_sec=None)) == 1
+        # 校验后（阈值 180s）被跳过
+        assert evaluate(df, repo, max_quote_age_sec=180, now_ms=now) == []
+
+    def test_future_quote_skipped(self):
+        """时间戳指向未来（虚拟时钟/漂移）跳过。"""
+        repo = FakeRepo({"600000.SH": [10.0, 10.0, 10.0, 10.0]})
+        now = int(time.time() * 1000)
+        df = _df([_row("600000.SH", 12.0, ts_ms=now + 60_000)])
+        assert evaluate(df, repo, max_quote_age_sec=180, now_ms=now) == []
+
+    def test_fresh_quote_passes(self):
+        """新鲜报价正常评估。"""
+        repo = FakeRepo({"600000.SH": [10.0, 10.0, 10.0, 10.0]})
+        now = int(time.time() * 1000)
+        df = _df([_row("600000.SH", 12.0, ts_ms=now - 5_000)])
+        assert len(evaluate(df, repo, max_quote_age_sec=180, now_ms=now)) == 1
+
+    def test_xdxr_symbol_skipped(self):
+        """除权：prev_close 与日K未复权收盘差异 > 20% → 跳过。"""
+        repo = FakeRepo({"600000.SH": [10.0, 10.0, 10.0, 10.0]})
+        row = _row("600000.SH", 12.0)
+        row["prev_close"] = 5.0  # 昨收 5 vs 日K最近 10 → 差异 50%，疑似除权
+        df = _df([row])
+        assert evaluate(df, repo) == []
+
+    def test_normal_prev_close_passes(self):
+        """prev_close 与日K一致时不受除权检测影响。"""
+        repo = FakeRepo({"600000.SH": [10.0, 10.0, 10.0, 10.0]})
+        row = _row("600000.SH", 12.0)
+        row["prev_close"] = 10.0
+        df = _df([row])
+        assert len(evaluate(df, repo)) == 1
+
+
+class TestBusinessDayTolerance:
+    """长假日K容差用工作日计算，修复长假后信号静默。"""
+
+    def test_business_days_between(self):
+        from datetime import date as D
+        from app.services.free_realtime.overbought_oversold import (
+            _business_days_between,
+        )
+
+        # 周五 → 下周一：区间 (start, end] 只含周一 1 个工作日（周末不算）
+        assert _business_days_between(D(2026, 12, 18), D(2026, 12, 21)) == 1
+        # 周一 → 下周一：5 个工作日（周二~周五 + 下周一）
+        assert _business_days_between(D(2026, 12, 21), D(2026, 12, 28)) == 5
+        # end <= start → 0
+        assert _business_days_between(D(2026, 12, 21), D(2026, 12, 21)) == 0
+
+    def test_long_holiday_close_not_stale(self, monkeypatch):
+        """国庆长假：最近收盘日距今 8 自然日但仅 4 工作日 → 不跳过。"""
+        from datetime import date as D
+
+        from app.services.free_realtime import overbought_oversold as oo
+
+        class HolidayRepo:
+            def get_daily(self, symbol, start, end, columns=None):
+                # 最近收盘日 = 今天 - 8 自然日（含周末，落在工作日范围内）
+                import polars as pl
+
+                last = D.today() - __import__("datetime").timedelta(days=8)
+                # 保证 last 是工作日
+                while last.weekday() >= 5:
+                    last -= __import__("datetime").timedelta(days=1)
+                dates = [last - __import__("datetime").timedelta(days=i) for i in range(3, -1, -1)]
+                return pl.DataFrame({
+                    "symbol": [symbol] * 4,
+                    "date": dates,
+                    "raw_close": [10.0] * 4,
+                })
+
+        oo._closes_cache.clear()
+        closes = oo._load_recent_closes(HolidayRepo(), "600000.SH", 4)
+        assert len(closes) == 4, "长假后日K不应被判为陈旧"
+        oo._closes_cache.clear()

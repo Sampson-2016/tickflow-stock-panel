@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import time as _time
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -29,12 +30,32 @@ logger = logging.getLogger(__name__)
 # 日线数据一天内不变，evaluate 每 tick（默认 6s）都会调用，无缓存时
 # 每标的每 tick 扫一次 parquet。键带 repository 身份，隔离测试中的 fake repo。
 _closes_cache: dict[tuple[int, str], tuple] = {}
-# 日K新鲜度容差（自然日）：最近收盘日距今超过该值视为陈旧数据，跳过评估。
-# 7 天覆盖国庆/春节长假 + 周末；停牌股宁可跳过也不用旧基准给错信号。
-_STALE_CLOSE_TOLERANCE_DAYS = 7
+# 日K新鲜度容差（工作日）：最近收盘日距今超过该工作日数视为陈旧数据，跳过评估。
+# 用工作日而非自然日：长假期间没有新交易日，节前最后收盘价本就是最新有效价，
+# 旧的自然日 7 天口径（国庆/春节跨越 8~15 自然日）会在长假后首个交易日误杀全部
+# 标的（静默无信号）。12 个工作日覆盖最长法定假期；停牌超 2.5 周才跳过，
+# 符合「宁可跳过不用旧基准」的保守原则。
+_STALE_CLOSE_TOLERANCE_BUSINESS_DAYS = 12
+# 除权/除息检测阈值：实时源的昨收(prev_close) 与日K未复权的最近收盘(raw_close)
+# 理论应相等（同一交易日收盘价）。A 股单日涨跌幅上限 20%，差异严格超过 20%
+# 只能是除权除息或数据源口径不一致——此时 MA5 基准被污染，跳过评估。
+_XDXR_GAP_THRESHOLD = 0.20
 # 日K缓存 TTL（秒）：超过后回源重读。防止日K盘中被同步任务更新后
 # 仍用陈旧收盘价合成 MA5（实测 -16.2% vs 正确 -8.3%）。
 _CLOSES_CACHE_TTL_SEC = 600
+
+
+def _business_days_between(start: date, end: date) -> int:
+    """统计 (start, end] 区间的工作日数（周一~周五，不含法定节假日调整）。"""
+    if end <= start:
+        return 0
+    days = 0
+    cur = start + timedelta(days=1)
+    while cur <= end:
+        if cur.weekday() < 5:
+            days += 1
+        cur += timedelta(days=1)
+    return days
 
 
 def is_a_stock_candidate(symbol: str) -> bool:
@@ -97,7 +118,7 @@ def _load_recent_closes(repository, symbol: str, n: int = 4) -> list[float]:
         last_d = last_date if isinstance(last_date, date) else date.fromisoformat(str(last_date)[:10])
     except (ValueError, TypeError):
         return []
-    if (today - last_d).days > _STALE_CLOSE_TOLERANCE_DAYS:
+    if _business_days_between(last_d, today) > _STALE_CLOSE_TOLERANCE_BUSINESS_DAYS:
         logger.info(
             "overbought_oversold skip %s: daily kline stale (last=%s, today=%s)",
             symbol, last_d, today,
@@ -114,6 +135,8 @@ def evaluate(
     df: pl.DataFrame,
     repository,
     name_map: dict[str, str] | None = None,
+    max_quote_age_sec: float | None = None,
+    now_ms: int | None = None,
 ) -> list[OverboughtSignal]:
     """对一批实时报价评估超买超卖规则。
 
@@ -121,6 +144,9 @@ def evaluate(
         df: FREE_REALTIME_SCHEMA DataFrame
         repository: KlineRepository（用于取最近 N 日 raw_close）
         name_map: 可选的 symbol→name 映射；缺省用 df 的 name 列
+        max_quote_age_sec: 报价最大陈旧秒数；None 表示不校验（兼容 mock 虚拟时钟）。
+            超过该值或时间戳异常（未来时间）的报价跳过，避免基于旧价推送信号。
+        now_ms: 校验基准时刻（毫秒）；None 用当前真实时间。测试可注入固定值。
 
     Returns:
         命中超买/超卖规则的信号列表。
@@ -152,6 +178,7 @@ def evaluate(
     )
 
     out: list[OverboughtSignal] = []
+    base_ms = now_ms if now_ms is not None else int(_time.time() * 1000)
     for row in df.iter_rows(named=True):
         symbol = str(row.get("symbol") or "")
         if not is_a_stock_candidate(symbol):
@@ -162,9 +189,31 @@ def evaluate(
         ts_ms = int(row.get("ts_ms") or 0)
         if last is None or last <= 0:
             continue
+        # 报价新鲜度校验：ts_ms 缺失、指向未来（虚拟时钟/时钟漂移）或
+        # 距今超过阈值（节假日误抓快照 / store 旧 tick）→ 跳过，避免基于旧价告警。
+        if max_quote_age_sec is not None:
+            if ts_ms <= 0 or ts_ms > base_ms + 5000:
+                continue
+            if (base_ms - ts_ms) / 1000.0 > max_quote_age_sec:
+                logger.info(
+                    "overbought_oversold skip %s: stale quote age=%.1fs",
+                    symbol, (base_ms - ts_ms) / 1000.0,
+                )
+                continue
         closes = _load_recent_closes(repository, symbol, 4)
         if len(closes) < 4:
             continue
+        # 除权/除息检测：实时源昨收(prev_close) 与日K未复权最近收盘(raw_close)
+        # 理论应相等（同一交易日收盘）。差异 > 20%（超过 A 股单日涨跌幅上限）
+        # 说明发生除权除息、日K基准未复权 → MA5 被污染，跳过该标的。
+        prev_close = row.get("prev_close")
+        if prev_close and prev_close > 0 and closes[-1] > 0:
+            if abs(float(prev_close) - closes[-1]) / closes[-1] > _XDXR_GAP_THRESHOLD:
+                logger.info(
+                    "overbought_oversold skip %s: possible xdxr (prev_close=%.2f, raw_close=%.2f)",
+                    symbol, float(prev_close), closes[-1],
+                )
+                continue
         ma5 = (sum(closes) + float(last)) / 5.0
         if ma5 <= 0:
             continue

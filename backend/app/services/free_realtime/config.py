@@ -21,6 +21,11 @@ INTERVAL_MIN_SEC = 6
 INTERVAL_MAX_SEC = 60
 # 连续失败 N 次后熔断该源
 FAIL_BREAK_THRESHOLD = 3
+# 实时报价最大陈旧秒数：超过该值视为 stale（节假日误抓快照 / store 旧 tick），
+# 超买超卖评估前跳过，避免基于旧价推送信号。默认 180s（轮询最长 60s 的 3 倍）。
+DEFAULT_MAX_QUOTE_AGE_SEC = 180
+MAX_QUOTE_AGE_MIN_SEC = 30
+MAX_QUOTE_AGE_MAX_SEC = 3600
 
 _AVAILABLE_SOURCES = ("sina", "tencent", "eastmoney")
 
@@ -273,6 +278,23 @@ def _persist_overbought(items: list[dict]) -> None:
 def list_overbought_enabled_symbols() -> list[str]:
     """超买超卖模块中 enabled=True 的 symbol 列表（供调度器 collector 调用）。"""
     return [it["symbol"] for it in list_overbought_symbols() if it.get("enabled", True)]
+
+
+# ── 报价新鲜度阈值 ──────────────────────────────────────────
+def get_max_quote_age_sec() -> float:
+    """报价最大陈旧秒数；超过则超买超卖评估跳过该条报价。"""
+    raw = _load().get("free_realtime_max_quote_age_sec", DEFAULT_MAX_QUOTE_AGE_SEC)
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        v = DEFAULT_MAX_QUOTE_AGE_SEC
+    return max(MAX_QUOTE_AGE_MIN_SEC, min(MAX_QUOTE_AGE_MAX_SEC, v))
+
+
+def set_max_quote_age_sec(seconds: float) -> float:
+    v = max(MAX_QUOTE_AGE_MIN_SEC, min(MAX_QUOTE_AGE_MAX_SEC, float(seconds)))
+    preferences.save({"free_realtime_max_quote_age_sec": v})
+    return v
 
 
 # ── 超买超卖阈值 ────────────────────────────────────────────

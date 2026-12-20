@@ -8,6 +8,7 @@ from app.services.free_realtime.scheduler import (
     CircuitBreaker,
     FreeRealtimeScheduler,
     SymbolCollector,
+    is_auction_now,
     is_capture_now,
 )
 
@@ -136,3 +137,49 @@ class TestSchedulerSingleton:
             pass
         result = s.start()
         assert result["ok"] is False
+
+
+class TestSymbolCollectorFairQuota:
+    """标的保底配额：超 50 只时按模块 round-robin，最后注册的模块不被截断。"""
+
+    def test_last_fetcher_kept_when_over_limit(self):
+        c = SymbolCollector()
+        # 第一个模块 100 只，超买超卖（最后注册）5 只
+        c.register(lambda: [f"{i:06d}.SH" for i in range(100)])
+        c.register(lambda: [f"00{i:04d}.SZ" for i in range(5)])
+        out = c.collect()
+        assert len(out) == 50
+        # 最后注册的 5 只全部保底进入（旧实现会被前 50 只截断，一只都拿不到）
+        for i in range(5):
+            assert f"00{i:04d}.SZ" in out
+
+    def test_three_modules_all_represented(self):
+        c = SymbolCollector()
+        c.register(lambda: [f"p{i:06d}.SH" for i in range(80)])
+        c.register(lambda: [f"w{i:06d}.SH" for i in range(80)])
+        c.register(lambda: [f"o{i:06d}.SH" for i in range(80)])
+        out = c.collect()
+        assert len(out) == 50
+        # collect() 会统一 upper()，故前缀为大写
+        assert any(s.startswith("P") for s in out)
+        assert any(s.startswith("W") for s in out)
+        assert any(s.startswith("O") for s in out)
+
+
+class TestIsAuctionNow:
+    """集合竞价时段识别（9:15-9:30 / 14:57-15:00，仅交易日）。"""
+
+    def test_morning_auction(self):
+        assert is_auction_now(datetime(2026, 12, 21, 9, 20)) is True  # 周一
+        assert is_auction_now(datetime(2026, 12, 21, 9, 30)) is False  # 连续竞价起
+
+    def test_closing_auction(self):
+        assert is_auction_now(datetime(2026, 12, 21, 14, 58)) is True
+        assert is_auction_now(datetime(2026, 12, 21, 15, 0)) is False
+
+    def test_weekend_false(self):
+        # 2026-12-20 是周日
+        assert is_auction_now(datetime(2026, 12, 20, 9, 20)) is False
+
+    def test_continuous_session_false(self):
+        assert is_auction_now(datetime(2026, 12, 21, 10, 30)) is False

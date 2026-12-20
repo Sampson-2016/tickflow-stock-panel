@@ -40,6 +40,27 @@ _CAPTURE_SESSIONS = (
     (dt_time(13, 0), dt_time(15, 0)),
 )
 
+# 集合竞价时段：虚拟参考价/撮合价会跳变，不适合边沿触发信号评估。
+# - 9:15-9:30 早盘集合竞价（9:25 撮合价、9:30 开盘价多次跳变）
+# - 14:57-15:00 收盘集合竞价
+_AUCTION_SESSIONS = (
+    (dt_time(9, 15), dt_time(9, 30)),
+    (dt_time(14, 57), dt_time(15, 0)),
+)
+
+
+def is_auction_now(dt: datetime | None = None) -> bool:
+    """当前是否处于 A 股集合竞价时段（9:15-9:30 / 14:57-15:00，仅交易日）。
+
+    集合竞价期间参考价不稳定，超买超卖等边沿触发模块应静默评估，
+    避免噪声进出造成连环推送。
+    """
+    now = dt or datetime.now(CN_TZ)
+    if now.weekday() >= 5:  # 5=Sat, 6=Sun
+        return False
+    t = now.time()
+    return any(start <= t < end for start, end in _AUCTION_SESSIONS)
+
 
 def is_capture_now(dt: datetime | None = None) -> bool:
     """当前是否处于 A 股免费行情抓取时段（9:15-11:30 + 13:00-15:00，含集合竞价）。
@@ -115,20 +136,44 @@ class SymbolCollector:
         self._fetchers.append(fetcher)
 
     def collect(self) -> list[str]:
-        out: list[str] = []
-        seen: set[str] = set()
+        # 先按注册顺序收集每个 fetcher 的去重清单（保留分组，供超限保底分配）
+        per_fetcher: list[list[str]] = []
+        global_seen: set[str] = set()
         for fn in self._fetchers:
             try:
                 syms = fn() or []
             except Exception as e:
                 logger.warning("symbol collector fetcher %s failed: %s", fn, e)
-                continue
+                syms = []
+            group: list[str] = []
             for s in syms:
                 s = str(s or "").strip().upper()
-                if s and s not in seen:
-                    seen.add(s)
-                    out.append(s)
-        return out[:_MAX_BATCH_SYMBOLS]
+                if s and s not in global_seen:
+                    global_seen.add(s)
+                    group.append(s)
+            per_fetcher.append(group)
+
+        # 限额内：保持原注册顺序（兼容既有行为与测试）
+        total = sum(len(g) for g in per_fetcher)
+        if total <= _MAX_BATCH_SYMBOLS:
+            return [s for g in per_fetcher for s in g]
+
+        # 超限：round-robin 按 fetcher 轮流取，保证每个模块（尤其最后注册的
+        # 超买超卖）都有保底配额，不会被前面模块的 50 只直接截断而静默失效。
+        out: list[str] = []
+        idx = [0] * len(per_fetcher)
+        while len(out) < _MAX_BATCH_SYMBOLS:
+            progressed = False
+            for gi, group in enumerate(per_fetcher):
+                if idx[gi] < len(group):
+                    out.append(group[idx[gi]])
+                    idx[gi] += 1
+                    progressed = True
+                    if len(out) >= _MAX_BATCH_SYMBOLS:
+                        break
+            if not progressed:
+                break
+        return out
 
 
 class FreeRealtimeScheduler:
