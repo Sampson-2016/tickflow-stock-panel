@@ -658,7 +658,12 @@ def test_status() -> dict:
 
 @test_router.post("/clear")
 def clear_storage(kind: str = "real") -> dict:
-    """一键清空指定 kind 的所有落盘 + 内存窗口 + 测试状态计数。"""
+    """一键清空指定 kind 的所有落盘 + 内存窗口 + 测试状态计数。
+
+    kind=mock 时联动清理持仓T的 mock 测试数据 (source=mock 的信号/胜率落盘、
+    闸门与评估器状态、内存分钟 bar), 否则重跑 mock 时旧信号仍在列表里、
+    同日首报会被残留闸门吞掉。
+    """
     if kind not in ("real", "mock"):
         raise HTTPException(status_code=400, detail="kind must be real/mock")
     scheduler = fr_scheduler.FreeRealtimeScheduler.get_instance()
@@ -672,7 +677,16 @@ def clear_storage(kind: str = "real") -> dict:
             _test_state["real_tick_count"] = 0
         # mock 和 real 共用 last_tick_ms 字段；清空任一 kind 都归零更直观
         _test_state["last_tick_ms"] = 0.0
-    return {"ok": True, "removed": removed, "kind": kind}
+    # 联动清理持仓T的 mock 测试数据 (懒加载避免模块级循环导入; 失败不阻塞主清空)
+    t_signal_cleaned: dict[str, int] = {}
+    if kind == "mock":
+        try:
+            from app.custom.easyquotation_t_signal import POLLER as T_SIGNAL_POLLER
+
+            t_signal_cleaned = T_SIGNAL_POLLER.clear_mock_test_data()
+        except Exception as e:  # pragma: no cover - 防御: 清理联动不应拖垮测试页
+            logger.warning("clear mock: 持仓T测试数据清理失败: %s", e)
+    return {"ok": True, "removed": removed, "kind": kind, "t_signal": t_signal_cleaned}
 
 
 # ── 后台循环（mock） ──────────────────────────────────────

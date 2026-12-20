@@ -8,6 +8,7 @@ export type TSignalKind = TSignalItem['kind']
 
 export type PositionTItem = Awaited<ReturnType<typeof api.tSignalListPositions>>['items'][number]
 export type IntradayBar = Awaited<ReturnType<typeof api.tSignalIntraday>>['bars'][number]
+export type TSignalStatItem = Awaited<ReturnType<typeof api.tSignalStats>>['items'][number]
 
 export const tSignalApi = {
   status: api.tSignalStatus,
@@ -16,6 +17,7 @@ export const tSignalApi = {
   getConfig: api.tSignalGetConfig,
   putConfig: api.tSignalPutConfig as (patch: Partial<TSignalConfig>) => Promise<TSignalConfig>,
   recent: api.tSignalRecent,
+  stats: api.tSignalStats,
   listPositions: api.tSignalListPositions,
   addPosition: api.tSignalAddPosition,
   removePosition: api.tSignalRemovePosition,

@@ -15,15 +15,41 @@ L2 扩展: 文件落在 backend/app/custom/, 由 app.extensions.loader 自动发
 统一行情驱动（real 主调度器 + mock 测试页循环注入），目录/扩展 ID
 保留原名仅为兼容前端 import 路径与扩展注册 ID。
 
+2026-12-20 信号准确度优化:
+  1. 跨日状态清零: 评估器价格/量窗口按交易日重置 (_day_key),
+     SignalGate 传入 day, 跨日自动复位, 今日首报不再被昨日状态吞掉。
+  2. 分钟 bar 归约: IntradayKlineStore 升级为 1 分钟 OHLC + 分钟成交量差分,
+     并跨日持久化 (user_data/t_minute_bars/), 支撑真量比与波动率指标。
+  3. 真量比: 有分钟历史时用「今日分钟量 ÷ 过去 5 日同时段分钟均量」,
+     历史不足时回退原轮询窗口口径。
+  4. 波动率归一化: VWAP 回归阈值自适应 (基准 % 与近 30 bar 偏离标准差取大)。
+  5. 共振打分: 各策略输出 0-100 分 (阈值处=60), 调度器侧按 side 聚合:
+     total = 最高分 + 0.35 × 其余分; total >= signal_score_threshold 才推送,
+     单策略独走需要更高强度 (阈值处 60 分恰好可推, 弱信号被抑制)。
+  6. regime 过滤: 趋势日抑制回归类策略 (vwap/rsi), 震荡日抑制顺势突破;
+     时段加权: 早盘 9:31-10:00 打分 ×0.8, 尾盘 14:30-15:00 ×1.1。
+     二者均需分钟 bar 预热 (≥5/20 根) 后生效, 避免冷启动误伤。
+  7. 主动买卖流 (tick rule): 近 5 根分钟 bar 按 (收-开) 方向给成交量定符号,
+     流向与信号 side 同向加分、反向减分。
+  8. 胜率反馈闭环: 信号落库后用分钟 bar 回看 +5/+15/+30 分钟前向收益,
+     +15 分钟方向命中 (±0.3%) 记 hit; 近期胜率 <35% 的 (标的,策略) 组合
+     打分 ×0.3 自动降权, >60% ×1.15; GET /stats 输出统计。
+  9. 推送失败回滚: send_feishu_card 失败时恢复闸门快照, 下一轮重新放行,
+     信号不再因推送失败而永久丢失。
+ 10. 双链路互斥: 调度器开始喂数据时自动停掉 /start 兜底自轮询线程;
+     统一行情 position_t 开关开启时 /start 直接 409。
+
 已知限制:
   - 统一行情 provider 暂无港股源；.HK 标的的评估逻辑保留（单测覆盖），
     但运行期不会有数据喂入，add() 时会打告警。
   - POST /start 保留为「统一行情不可用时的手动兜底自轮询」路径，
-    正常情况应由调度器回调 (on_realtime_df) 驱动，两者勿同时使用
-    （同标的会重复请求外部行情源，仅靠 cooldown 去重信号、不去重请求）。
+    正常情况应由调度器回调 (on_realtime_df) 驱动；两者互斥见上第 10 条。
+  - 分钟 bar 分时图粒度为 1 分钟（同一分钟内多次拉取合并为 OHLC），
+    非「每 3s 一个点」。
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -31,7 +57,7 @@ import threading
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from itertools import pairwise
 from pathlib import Path
@@ -74,6 +100,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "rsi_extreme",
         "range_break",
     ],
+    # 共振打分阈值: 聚合总分 (最高分 + 0.35×其余) 达到才推送; 0 = 不过滤 (全推候选)
+    "signal_score_threshold": 60,
+    # regime 过滤: 趋势日抑制回归类 / 震荡日抑制顺势类
+    "regime_filter": True,
+    # 时段加权: 早盘降分防噪音, 尾盘加分抓趋势
+    "session_weight": True,
 }
 
 # 字段白名单, PUT /config 时过滤未知字段 (fail-closed, 避免外部误传)
@@ -86,15 +118,30 @@ def _config_path() -> Path:
     return p
 
 
+# 配置内存缓存: key=(绝对路径) -> (mtime_ns, cfg)。
+# _tick/调度器回调每 3s 一次、status 前端每 5~15s 轮询一次, 都会 load_config,
+# 磁盘读+JSON 解析纯属浪费; 用 mtime_ns 判变更, 外部改文件也能即时生效。
+_CONFIG_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
+
+
 def load_config() -> dict[str, Any]:
-    """读取磁盘配置, 缺失字段补默认 (迁移友好)。
+    """读取磁盘配置 (带 mtime 内存缓存), 缺失字段补默认 (迁移友好)。
 
     v1 配置的 enabled 字段被丢弃 — 持仓 T 模块改用「每只标的独立 enabled」,
     全局 enabled 已无意义 (添加第一个标的并启用即开始评估)。
     """
     p = _config_path()
+    key = str(p)
+    try:
+        mtime = p.stat().st_mtime_ns
+    except OSError:
+        mtime = -1
+    hit = _CONFIG_CACHE.get(key)
+    if hit is not None and hit[0] == mtime:
+        return dict(hit[1])
+
     cfg = dict(DEFAULT_CONFIG)
-    if p.exists():
+    if mtime >= 0:
         try:
             stored = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(stored, dict):
@@ -103,11 +150,12 @@ def load_config() -> dict[str, Any]:
                         cfg[k] = stored[k]
         except (OSError, json.JSONDecodeError) as e:
             logger.warning("t_signal config load failed: %s", e)
-    return cfg
+    _CONFIG_CACHE[key] = (mtime, cfg)
+    return dict(cfg)
 
 
 def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
-    """过滤未知字段后落盘, 返回过滤后的配置。"""
+    """过滤未知字段后落盘, 返回过滤后的配置; 同步刷新内存缓存。"""
     cleaned = {k: cfg[k] for k in CONFIG_KEYS if k in cfg}
     for k in CONFIG_KEYS:
         cleaned.setdefault(k, DEFAULT_CONFIG[k])
@@ -127,10 +175,19 @@ def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("trading_hours_only 必须是 bool")
     if not isinstance(cleaned["auto_push_to_feishu"], bool):
         raise ValueError("auto_push_to_feishu 必须是 bool")
+    if not isinstance(cleaned["signal_score_threshold"], (int, float)) or not 0 <= cleaned["signal_score_threshold"] <= 100:
+        raise ValueError("signal_score_threshold 必须是 0..100 的数字")
+    if not isinstance(cleaned["regime_filter"], bool):
+        raise ValueError("regime_filter 必须是 bool")
+    if not isinstance(cleaned["session_weight"], bool):
+        raise ValueError("session_weight 必须是 bool")
     strategies = cleaned["strategies"]
     if not isinstance(strategies, list) or any(s not in STRATEGY_KINDS for s in strategies):
         raise ValueError(f"strategies 必须是 {list(STRATEGY_KINDS)} 的子集")
-    _config_path().write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
+    p = _config_path()
+    p.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
+    with contextlib.suppress(OSError):
+        _CONFIG_CACHE[str(p)] = (p.stat().st_mtime_ns, dict(cleaned))
     return cleaned
 
 
@@ -177,6 +234,8 @@ class TSignal:
     severity: str           # high / medium
     source: str = "real"    # "real" 真实行情 / "mock" 测试页虚拟行情
     side: str = ""          # 操作倾向: "buy" 买入 / "sell" 卖出 / "" 无方向 (量比等)
+    score: float = 0.0      # 共振打分: 0-100, 阈值处=60 (聚合信号为总分)
+    kinds: list[str] = field(default_factory=list)  # 聚合信号: 参与共振的策略 kind 列表 (按分数降序)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -272,7 +331,7 @@ class QuoteFetcher:
 
 
 # ================================================================
-# 评估器: 三件套规则
+# 评估器: 多策略候选信号 + 共振打分
 # ================================================================
 
 def _safe_float(value: Any) -> float | None:
@@ -284,23 +343,73 @@ def _safe_float(value: Any) -> float | None:
     return f if f == f and abs(f) != float("inf") else None
 
 
-class SignalEvaluator:
-    """从原始 quote 评估三件套信号。
+def _clamp(v: float, lo: float = 0.0, hi: float = 100.0) -> float:
+    return max(lo, min(hi, v))
 
-    量比计算依赖进程内缓存 (每个标的最近 N 次成交额), 不依赖外部历史。
-    冷启动 (前 N 次拉取前) 跳过量比评估, 避免窗口不足的虚假信号。
+
+class SignalEvaluator:
+    """从原始 quote 评估各策略候选信号并打分 (0-100, 阈值处=60)。
+
+    打分体系:
+      - 触发条件与旧版一致 (阈值可配置), 阈值处的信号 = 60 分;
+      - 有分钟 bar (bar_store 注入) 时叠加: 主动买卖流方向分、regime 抑制、
+        时段加权、VWAP 阈值波动率自适应;
+      - 聚合共振在 TSignalPoller._score_and_gate 完成, evaluate 只产出候选。
+
+    量比计算: 有跨日分钟历史时用真量比 (今日分钟量 ÷ 过去 5 日同时段均量),
+    否则回退进程内轮询窗口口径 (每标的最近 N 次成交额), 冷启动跳过。
     """
 
-    WINDOW = 20                  # 量比窗口: 最近 20 次拉取的成交额
+    WINDOW = 20                  # 量比回退窗口: 最近 20 次拉取的成交额
     RSI_PERIOD = 14              # RSI 计算周期 (按拉取轮次近似, 非固定 bar)
     RANGE_LOOKBACK = 30          # 分时区间突破: 回看最近 30 轮高低点
+    FLOW_WINDOW = 5              # 主动买卖流: 近 5 根分钟 bar
+    REGIME_BARS = 20             # regime 判定所需最少 bar 数
+    SESSION_WARMUP_BARS = 5      # 时段加权生效所需最少 bar 数
+    VWAP_ADAPT_BARS = 20         # VWAP 自适应阈值所需最少 bar 数
 
-    def __init__(self) -> None:
+    # 做T策略参数（进程内窗口口径，拉取轮次 ≈ 数秒，窗口仅用于日内相对比较）
+    VWAP_REVERT_PCT = 1.5     # 现价偏离当日 VWAP 的基准百分比 (会被波动率自适应放大)
+    RSI_OVERSOLD = 25.0       # RSI 低于该值视为超卖
+    RSI_OVERBOUGHT = 75.0     # RSI 高于该值视为超买
+    RANGE_BREAK_PCT = 0.8     # 突破区间高/低点超过该百分比视为有效突破
+
+    def __init__(self, bar_store: IntradayKlineStore | None = None) -> None:
         self._vol_history: dict[str, deque[float]] = {}
         # 新策略依赖的进程内价格窗口 (每标的最近 N 轮价格)
         self._price_history: dict[str, deque[float]] = {}
         # VWAP 累计: 当日累计成交额/成交量 (由行情字段直接给出, 无需自算)
-        self._day_key: dict[str, str] = {}  # symbol -> 所属交易日 (跨日清零窗口)
+        # symbol -> 所属交易日 (跨日清零窗口; 2026-12-20 起真正启用)
+        self._day_key: dict[str, str] = {}
+        self._bar_store = bar_store
+
+    # ── 跨日清零 ──────────────────────────────────────────────
+    def _maybe_reset_day(self, symbol: str, day: str) -> None:
+        """交易日变化时清空该标的的进程内窗口, 避免昨日累计量/价格污染今晨指标。
+
+        回归背景: _day_key 曾定义了却从未读写, 价格/量窗口只随进程重启清零,
+        次日开盘的量比/RSI/区间全基于脏数据。gate 的跨日复位由调用方传 day 完成。
+        """
+        if self._day_key.get(symbol) != day:
+            self._day_key[symbol] = day
+            self._price_history.pop(symbol, None)
+            self._vol_history.pop(symbol, None)
+
+    @staticmethod
+    def _day_of(now_ms: int) -> str:
+        try:
+            return datetime.fromtimestamp(now_ms / 1000).strftime("%Y-%m-%d")
+        except (OSError, OverflowError, ValueError):
+            return datetime.now().strftime("%Y-%m-%d")
+
+    def reset_runtime(self) -> None:
+        """清空全部标的的进程内价格/量窗口 (mock 测试数据清理)。
+
+        分钟 bar 由 IntradayKlineStore.clear_memory 单独清理。
+        """
+        self._price_history.clear()
+        self._vol_history.clear()
+        self._day_key.clear()
 
     def _push_price(self, symbol: str, price: float) -> deque[float]:
         hist = self._price_history.setdefault(symbol, deque(maxlen=max(self.RSI_PERIOD + 1, self.RANGE_LOOKBACK)))
@@ -314,7 +423,7 @@ class SignalEvaluator:
         hist.append(float(volume))
 
     def _volume_ratio(self, symbol: str, current: float | None) -> float | None:
-        """当前成交额 / 历史窗口均值的比值; 窗口未满返回 None。"""
+        """回退口径: 当前成交额 / 历史窗口均值的比值; 窗口未满返回 None。"""
         if current is None or current <= 0:
             return None
         hist = self._vol_history.get(symbol)
@@ -324,6 +433,126 @@ class SignalEvaluator:
         if avg <= 0:
             return None
         return current / avg
+
+    # ── 分钟 bar 辅助 (bar_store 缺失时全部静默降级) ──────────
+    def _bars(self, symbol: str) -> list[dict[str, Any]]:
+        if self._bar_store is None:
+            return []
+        try:
+            return self._bar_store.list_today(symbol)
+        except Exception:  # bar store 异常不拖垮评估
+            return []
+
+    def _true_volume_ratio(self, symbol: str, now_ms: int) -> float | None:
+        """真量比: 今日最新分钟量 ÷ 过去 5 日同时段分钟均量; 历史不足返回 None。"""
+        if self._bar_store is None:
+            return None
+        bars = self._bars(symbol)
+        if not bars:
+            return None
+        last = bars[-1]
+        v = last.get("v")
+        if v is None or v <= 0:
+            return None
+        try:
+            # 与持久化历史同口径: 本地时区分钟序号 (0-1439)
+            dt = datetime.fromtimestamp(int(last["ts_ms"]) / 1000)
+            minute = dt.hour * 60 + dt.minute
+        except (OSError, OverflowError, ValueError):
+            return None
+        try:
+            avg = self._bar_store.same_minute_vol_avg(symbol, minute, days=5)
+        except Exception:
+            avg = None
+        if avg is None or avg <= 0:
+            return None
+        return float(v) / avg
+
+    def _tick_flow(self, symbol: str) -> float | None:
+        """主动买卖流 (tick rule 近似): 近 N 根分钟 bar 按 (收-开) 方向给量定符号。
+
+        返回 [-1, 1] 的净流向占比; bar 不足或量缺失返回 None。
+        免费快照无逐笔方向, tick rule 是免费数据下最可行的主动买卖流代理。
+        """
+        bars = [b for b in self._bars(symbol)[-self.FLOW_WINDOW:] if b.get("v") and b.get("c") and b.get("o")]
+        if len(bars) < 3:
+            return None
+        signed = [float(b["v"]) * (1.0 if float(b["c"]) >= float(b["o"]) else -1.0) for b in bars]
+        total_abs = sum(abs(s) for s in signed)
+        if total_abs <= 0:
+            return None
+        return sum(signed) / total_abs
+
+    def _regime(self, symbol: str) -> str | None:
+        """日内 regime: trend_up / trend_down / range; bar 不足返回 None。
+
+        判定: 近 20 根 bar 收盘斜率 vs 2×平均振幅; 斜率显著 → 趋势日。
+        """
+        bars = self._bars(symbol)
+        if len(bars) < self.REGIME_BARS:
+            return None
+        w = bars[-self.REGIME_BARS:]
+        try:
+            closes = [float(b["c"]) for b in w if b.get("c")]
+            if len(closes) < self.REGIME_BARS or closes[0] <= 0:
+                return None
+            slope_pct = (closes[-1] - closes[0]) / closes[0] * 100.0
+            rng = [
+                (float(b["h"]) - float(b["l"])) / float(b["c"]) * 100.0
+                for b in w if b.get("h") and b.get("l") and b.get("c") and float(b["c"]) > 0
+            ]
+            atr_pct = sum(rng) / len(rng) if rng else 0.0
+        except (TypeError, ValueError, ZeroDivisionError):
+            return None
+        if atr_pct <= 0:
+            return None
+        if abs(slope_pct) > max(2.0 * atr_pct, 0.3):
+            return "trend_up" if slope_pct > 0 else "trend_down"
+        return "range"
+
+    @staticmethod
+    def _session_factor(now_ms: int) -> float:
+        """A 股时段权重: 早盘 9:31-10:00 ×0.8 (噪音大), 尾盘 14:30-15:00 ×1.1 (趋势真)。"""
+        try:
+            dt = datetime.fromtimestamp(now_ms / 1000)
+        except (OSError, OverflowError, ValueError):
+            return 1.0
+        m = dt.hour * 60 + dt.minute
+        if 9 * 60 + 31 <= m <= 10 * 60:
+            return 0.8
+        if 14 * 60 + 30 <= m <= 15 * 60:
+            return 1.1
+        return 1.0
+
+    def _apply_context(
+        self,
+        symbol: str,
+        now_ms: int,
+        cfg: dict[str, Any],
+        candidates: list[TSignal],
+        vwap: float | None,
+    ) -> None:
+        """候选信号叠加语境分: 主动买卖流 / regime / 时段 (全部需要 bar 预热)。"""
+        if not candidates or self._bar_store is None:
+            return
+        flow = self._tick_flow(symbol)
+        regime = self._regime(symbol) if cfg.get("regime_filter", True) else None
+        warmup = len(self._bars(symbol)) >= self.SESSION_WARMUP_BARS
+        sess = self._session_factor(now_ms) if (warmup and cfg.get("session_weight", True)) else 1.0
+
+        for s in candidates:
+            # 1) 主动买卖流方向分
+            if flow is not None and s.side in ("buy", "sell"):
+                want = 1.0 if s.side == "buy" else -1.0
+                if flow * want > 0.2:
+                    s.score = _clamp(s.score + 15.0 * min(abs(flow), 1.0))
+                elif flow * want < -0.2:
+                    s.score = _clamp(s.score - 10.0 * min(abs(flow), 1.0), lo=5.0)
+            # 2) regime 抑制: 趋势日压回归类, 震荡日压顺势类
+            if (regime in ("trend_up", "trend_down") and s.kind in (KIND_VWAP_REVERT, KIND_RSI_EXTREME)) or (regime == "range" and s.kind == KIND_RANGE_BREAK):
+                s.score = _clamp(s.score * 0.5)
+            # 3) 时段加权
+            s.score = _clamp(s.score * sess)
 
     @staticmethod
     def _safe_float(value: Any) -> float | None:
@@ -335,7 +564,13 @@ class SignalEvaluator:
         quotes: dict[str, dict[str, Any]],
         cfg: dict[str, Any],
         now_ms: int,
+        context: bool = True,
     ) -> list[TSignal]:
+        """评估候选信号。
+
+        context: 是否叠加语境修正层 (主动买卖流/regime/时段)。mock 测试链路
+        传 False——合成行情下这些层只有噪声抑制效果, 会让测试页看不到信号。
+        """
         signals: list[TSignal] = []
         price_th = float(cfg["price_change_pct_threshold"])
         vol_th = float(cfg["volume_ratio_threshold"])
@@ -348,7 +583,8 @@ class SignalEvaluator:
             # 按市场分流: A 股走全部策略, 港股仅涨跌幅 (无盘口/无 turnover)
             if is_a_stock(symbol):
                 self._evaluate_a_stock(
-                    symbol, raw, name, price_th, vol_th, imb_th, strategies, now_ms, signals
+                    symbol, raw, name, price_th, vol_th, imb_th, strategies, now_ms, signals,
+                    cfg=cfg, context=context,
                 )
             elif is_hk_stock(symbol) and KIND_PRICE in strategies:
                 self._evaluate_hk(symbol, raw, name, price_th, now_ms, signals)
@@ -367,7 +603,10 @@ class SignalEvaluator:
         strategies: set[str],
         now_ms: int,
         signals: list[TSignal],
+        cfg: dict[str, Any] | None = None,
+        context: bool = True,
     ) -> None:
+        self._maybe_reset_day(symbol, self._day_of(now_ms))
         now_price = self._safe_float(raw.get("now"))
         # 昨收: 统一行情 schema 键为 prev_close, 旧 easyquotation 口径为 close, 两者兼容
         prev_close = self._safe_float(
@@ -396,11 +635,19 @@ class SignalEvaluator:
                 detail=f"现价 {now_price:.2f} ({direction} {abs(change_pct):.2f}%, 阈值 ±{price_th:.1f}%)",
                 severity=KIND_SEVERITY[KIND_PRICE],
                 side="sell" if change_pct > 0 else "buy",  # 冲高 T 卖 / 超跌 T 买
+                score=_clamp(abs(change_pct) / price_th * 60.0),
             ))
 
-        # ── 2. 量比异动 ──
+        # ── 2. 量比异动 (真量比优先, 无历史回退轮询窗口) ──
         self._push_volume(symbol, volume)
-        ratio = self._volume_ratio(symbol, volume)
+        ratio = self._true_volume_ratio(symbol, now_ms)
+        if ratio is not None:
+            ratio_label = "真量比"
+            ratio_note = "今日分钟量 ÷ 近 5 日同时段均量"
+        else:
+            ratio = self._volume_ratio(symbol, volume)
+            ratio_label = "即时量比"
+            ratio_note = f"窗口 {self.WINDOW} 轮均值"
         if KIND_VOLUME in strategies and ratio is not None and ratio >= vol_th:
             signals.append(TSignal(
                 kind=KIND_VOLUME,
@@ -411,10 +658,11 @@ class SignalEvaluator:
                 prev_close=prev_close,
                 change_pct=change_pct,
                 detail=(
-                    f"成交额 {volume / 10000:.1f}万, 即时量比 {ratio:.1f}x "
-                    f"(窗口 {self.WINDOW} 轮均值, 阈值 {vol_th:.1f}x)"
+                    f"成交额 {volume / 10000:.1f}万, {ratio_label} {ratio:.1f}x "
+                    f"({ratio_note}, 阈值 {vol_th:.1f}x)"
                 ),
                 severity=KIND_SEVERITY[KIND_VOLUME],
+                score=_clamp(ratio / vol_th * 60.0),
             ))
 
         # ── 3. 买卖盘失衡 ──
@@ -441,18 +689,35 @@ class SignalEvaluator:
                     ),
                     severity=KIND_SEVERITY[KIND_BIG_ORDER],
                     side="buy" if bid1_v > ask1_v else "sell",
+                    score=_clamp(imbalance / imb_th * 60.0),
                 ))
 
-        # ── 4-6. 新策略: VWAP均价回归 / RSI极值反转 / 分时区间突破 ──
+        # ── 4-6. VWAP均价回归 / RSI极值反转 / 分时区间突破 ──
         self._evaluate_t_strategies(
             symbol, raw, name, now_price, prev_close, change_pct, strategies, now_ms, signals
         )
 
-    # 做T策略参数（进程内窗口口径，拉取轮次 ≈ 数秒，窗口仅用于日内相对比较）
-    VWAP_REVERT_PCT = 1.5     # 现价偏离当日 VWAP 超过该百分比视为回归机会
-    RSI_OVERSOLD = 25.0       # RSI 低于该值视为超卖
-    RSI_OVERBOUGHT = 75.0     # RSI 高于该值视为超买
-    RANGE_BREAK_PCT = 0.8     # 突破区间高/低点超过该百分比视为有效突破
+        # ── 语境叠加: 主动买卖流 / regime / 时段 (需要 bar 预热) ──
+        # context=False (mock 测试链路) 时跳过: regime/时段/买卖流都是为真实
+        # 微观结构设计的修正层, 对合成随机游走只有噪声抑制效果, 会让测试页
+        # 几乎永远看不到信号 (阈值处 60 分被 ×0.5/×0.8 压到线下)。
+        if context:
+            vwap = self._current_vwap(raw)
+            self._apply_context(symbol, now_ms, {
+                # 尊重用户配置开关 (此前硬编码 True, 配置页开关无效)
+                "regime_filter": bool((cfg or {}).get("regime_filter", True)),
+                "session_weight": bool((cfg or {}).get("session_weight", True)),
+            }, signals, vwap)
+
+    def _current_vwap(self, raw: dict[str, Any]) -> float | None:
+        """当日累计成交额 / 累计成交量(股); 口径异常返回 None。"""
+        amount = self._safe_float(raw.get("amount"))
+        vol = self._safe_float(raw.get("volume"))
+        if amount is None or vol is None or vol <= 0:
+            return None
+        # volume 口径为"手"（100 股/手，三源 normalizer 已统一），amount 为"元"
+        vwap = amount / (vol * 100.0)
+        return vwap if vwap > 0 else None
 
     def _evaluate_t_strategies(
         self,
@@ -473,34 +738,43 @@ class SignalEvaluator:
         # 价格大幅偏离均价后向均价回归是日内做T的经典高胜率形态:
         #   正偏离过大 → 冲高回落倾向 (卖出/做T卖点半径), 负偏离过大 → 超跌反弹倾向 (买入)。
         if KIND_VWAP_REVERT in strategies:
-            amount = self._safe_float(raw.get("amount"))
-            vol = self._safe_float(raw.get("volume"))
-            if amount is not None and vol is not None and vol > 0:
-                # volume 口径为"手"（100 股/手，三源 normalizer 已统一），amount 为"元"，
-                # 均价 = 累计成交额 / 累计成交量(股) = amount / (volume * 100)。
-                # 此前漏乘 100 导致均价放大百倍（如 28039），偏离度恒超阈值产生垃圾信号。
-                vwap = amount / (vol * 100.0)
-                # 合理性校验：均价必须落在 [0.5×, 1.5×] 现价区间内，
-                # 防御字段口径异常（ETF/基金量纲差异、源字段错位）产生垃圾信号。
-                if vwap > 0 and now_price * 0.5 <= vwap <= now_price * 1.5:
-                    dev_pct = (now_price - vwap) / vwap * 100.0
-                    if abs(dev_pct) >= self.VWAP_REVERT_PCT:
-                        tendency = "卖出" if dev_pct > 0 else "买入"
-                        signals.append(TSignal(
-                            kind=KIND_VWAP_REVERT,
-                            symbol=symbol,
-                            name=name,
-                            ts_ms=now_ms,
-                            price=now_price,
-                            prev_close=prev_close,
-                            change_pct=change_pct,
-                            detail=(
-                                f"现价 {now_price:.2f} 偏离当日均价 {vwap:.2f} 达 {dev_pct:+.2f}% "
-                                f"(阈值 ±{self.VWAP_REVERT_PCT:.1f}%) — 倾向: {tendency}"
-                            ),
-                            severity=KIND_SEVERITY[KIND_VWAP_REVERT],
-                            side="sell" if dev_pct > 0 else "buy",
-                        ))
+            vwap = self._current_vwap(raw)
+            if vwap is not None and now_price * 0.5 <= vwap <= now_price * 1.5:
+                dev_pct = (now_price - vwap) / vwap * 100.0
+                # 波动率自适应阈值: 高波动票用固定 1.5% 会天天触发, 用近 30 bar
+                # 偏离标准差放大基准 (低波动票保持基准, 不会永远够不着)。
+                vwap_th = self.VWAP_REVERT_PCT
+                bars = self._bars(symbol)
+                if len(bars) >= self.VWAP_ADAPT_BARS:
+                    try:
+                        devs = [
+                            (float(b["c"]) - vwap) / vwap * 100.0
+                            for b in bars[-30:] if b.get("c")
+                        ]
+                        if len(devs) >= self.VWAP_ADAPT_BARS and vwap > 0:
+                            mean_d = sum(devs) / len(devs)
+                            std_d = (sum((d - mean_d) ** 2 for d in devs) / len(devs)) ** 0.5
+                            vwap_th = max(vwap_th, round(1.5 * std_d, 2))
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        pass
+                if abs(dev_pct) >= vwap_th:
+                    tendency = "卖出" if dev_pct > 0 else "买入"
+                    signals.append(TSignal(
+                        kind=KIND_VWAP_REVERT,
+                        symbol=symbol,
+                        name=name,
+                        ts_ms=now_ms,
+                        price=now_price,
+                        prev_close=prev_close,
+                        change_pct=change_pct,
+                        detail=(
+                            f"现价 {now_price:.2f} 偏离当日均价 {vwap:.2f} 达 {dev_pct:+.2f}% "
+                            f"(自适应阈值 ±{vwap_th:.2f}%) — 倾向: {tendency}"
+                        ),
+                        severity=KIND_SEVERITY[KIND_VWAP_REVERT],
+                        side="sell" if dev_pct > 0 else "buy",
+                        score=_clamp(abs(dev_pct) / vwap_th * 60.0),
+                    ))
 
         # ── 5. RSI 极值反转 ──
         # 以拉取轮次为序列近似短周期 RSI (窗口≈最近 14 轮报价),
@@ -510,6 +784,8 @@ class SignalEvaluator:
             if rsi is not None and (rsi <= self.RSI_OVERSOLD or rsi >= self.RSI_OVERBOUGHT):
                 tendency = "买入" if rsi <= self.RSI_OVERSOLD else "卖出"
                 state = "超卖" if rsi <= self.RSI_OVERSOLD else "超买"
+                # 阈值处 = 60 分, 越极端分越高 (每偏离 1 点 +3)
+                overshoot = (self.RSI_OVERSOLD - rsi) if rsi <= self.RSI_OVERSOLD else (rsi - self.RSI_OVERBOUGHT)
                 signals.append(TSignal(
                     kind=KIND_RSI_EXTREME,
                     symbol=symbol,
@@ -524,6 +800,7 @@ class SignalEvaluator:
                     ),
                     severity=KIND_SEVERITY[KIND_RSI_EXTREME],
                     side="buy" if rsi <= self.RSI_OVERSOLD else "sell",
+                    score=_clamp(60.0 + overshoot * 3.0),
                 ))
 
         # ── 6. 分时区间突破 ──
@@ -548,6 +825,9 @@ class SignalEvaluator:
                         ),
                         severity=KIND_SEVERITY[KIND_RANGE_BREAK],
                         side="buy",
+                        score=_clamp(
+                            (now_price - hi) / hi * 100.0 / self.RANGE_BREAK_PCT * 60.0
+                        ),
                     ))
                 elif now_price <= lo * (1 - self.RANGE_BREAK_PCT / 100.0):
                     signals.append(TSignal(
@@ -564,6 +844,9 @@ class SignalEvaluator:
                         ),
                         severity=KIND_SEVERITY[KIND_RANGE_BREAK],
                         side="sell",
+                        score=_clamp(
+                            (lo - now_price) / lo * 100.0 / self.RANGE_BREAK_PCT * 60.0
+                        ),
                     ))
 
     @classmethod
@@ -592,6 +875,7 @@ class SignalEvaluator:
         无 bid/ask: 买卖盘规则跳过。
         无 volume turnover: 量比规则跳过 (港股 amount 跨日波动剧烈, 量比无意义)。
         """
+        self._maybe_reset_day(symbol, self._day_of(now_ms))
         price = self._safe_float(raw.get("price"))
         prev_close = self._safe_float(raw.get("lastPrice"))
         if price is None or prev_close is None or prev_close <= 0:
@@ -612,6 +896,7 @@ class SignalEvaluator:
                 detail=f"现价 {price:.2f} ({direction} {abs(change_pct):.2f}%, 阈值 ±{price_th:.1f}%)",
                 severity=KIND_SEVERITY[KIND_PRICE],
                 side="sell" if change_pct > 0 else "buy",
+                score=_clamp(abs(change_pct) / price_th * 60.0),
             ))
 
 
@@ -670,30 +955,32 @@ class SignalStore:
         进程内存 deque 在服务重启后清空，而 JSONL 落盘文件仍在；
         内存条数不足 limit 时从 JSONL 尾部补齐，避免重启后页面看不到
         近期信号（飞书推送仍在发，但列表为空的割裂体验）。
+        磁盘补齐的读取在锁外执行 (append 只做行级追加, 偶发读到半行
+        会被 JSON 解析容错跳过), 不再阻塞 poller 线程的 append。
         """
         with self._lock:
             items = list(self._recent)
-            need = max(0, limit - len(items))
-            disk_tail: list[dict[str, Any]] = []
-            if need > 0:
+        need = max(0, limit - len(items))
+        disk_tail: list[dict[str, Any]] = []
+        if need > 0:
+            try:
+                lines = self._path.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                lines = []
+            seen = {(r.get("ts_ms"), r.get("symbol"), r.get("kind")) for r in items}
+            for ln in reversed(lines):
+                if need <= 0:
+                    break
                 try:
-                    lines = self._path.read_text(encoding="utf-8").splitlines()
-                    seen = {(r.get("ts_ms"), r.get("symbol"), r.get("kind")) for r in items}
-                    for ln in reversed(lines):
-                        if need <= 0:
-                            break
-                        try:
-                            rec = json.loads(ln)
-                        except json.JSONDecodeError:
-                            continue
-                        key = (rec.get("ts_ms"), rec.get("symbol"), rec.get("kind"))
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        disk_tail.append(rec)
-                        need -= 1
-                except OSError:
-                    pass
+                    rec = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                key = (rec.get("ts_ms"), rec.get("symbol"), rec.get("kind"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                disk_tail.append(rec)
+                need -= 1
         items.reverse()          # 内存段（旧→新）
         disk_tail.reverse()      # 磁盘段（旧→新）
         # 合并去重后按时间倒序输出；旧记录排前，保证最新信号在前
@@ -701,8 +988,44 @@ class SignalStore:
         merged.sort(key=lambda r: r.get("ts_ms") or 0, reverse=True)
         return merged[: max(1, min(limit, self._max))]
 
+    def purge_source(self, source: str) -> int:
+        """删除指定来源 (如 "mock") 的全部信号 (内存 + 落盘), 返回删除条数。
+
+        测试页一键清空联动: mock 测试产生的信号是测试数据, 不应留在
+        今日信号列表里污染真实信号; 原子替换重写 JSONL。
+        """
+        with self._lock:
+            kept_mem = [r for r in self._recent if r.get("source") != source]
+            mem_removed = len(self._recent) - len(kept_mem)
+            self._recent.clear()
+            self._recent.extend(kept_mem)
+            try:
+                lines = self._path.read_text(encoding="utf-8").splitlines()
+            except OSError:
+                return mem_removed  # 读不到文件时以内存计数兜底
+            kept_lines: list[str] = []
+            removed = 0
+            for ln in lines:
+                try:
+                    rec = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue  # 半行/坏行: 一并丢弃
+                if rec.get("source") == source:
+                    removed += 1  # 文件为唯一权威计数 (内存记录与文件重叠)
+                    continue
+                kept_lines.append(ln)
+            try:
+                tmp = self._path.with_suffix(self._path.suffix + ".tmp")
+                tmp.write_text(
+                    "\n".join(kept_lines) + ("\n" if kept_lines else ""), encoding="utf-8"
+                )
+                os.replace(tmp, self._path)
+            except OSError as e:
+                logger.warning("t_signal.jsonl purge write failed: %s", e)
+            return removed
+
     def _prune_locked(self) -> None:
-        """(调用方持锁) 保留最近 max_records 行, 避免文件无限膨胀。"""
+        """(调用方持锁) 保留最近 max_records 行, 避免文件无限膨胀。原子替换。"""
         try:
             lines = self._path.read_text(encoding="utf-8").splitlines()
         except FileNotFoundError:
@@ -714,9 +1037,225 @@ class SignalStore:
             return
         kept = lines[-self._max:]
         try:
-            self._path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+            tmp = self._path.with_suffix(self._path.suffix + ".tmp")
+            tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
+            os.replace(tmp, self._path)
         except OSError as e:
             logger.warning("t_signal.jsonl prune write failed: %s", e)
+
+
+# ================================================================
+# 胜率反馈闭环: 信号结果标注 + 策略自适应降权
+# ================================================================
+
+class OutcomeTracker:
+    """用分钟 bar 回看已推送信号的前向收益, 标注 hit/miss, 统计策略胜率。
+
+    - 落库后 track(); 之后每轮 settle(): 找信号时刻 +5/+15/+30 分钟的分钟 bar
+      收盘价, 计算前向收益; +15 分钟收益方向与 side 一致且幅度 >= HIT_PCT → hit。
+    - +15 分钟无 bar 且信号已超 MAX_AGE → 放弃标注 (hit=None), 释放内存。
+    - 结果持久化 user_data/t_signal_outcomes.jsonl, 重启后仍可统计。
+    - weight(): 近期胜率 <35% 的 (标的,策略) 打分 ×0.3 自动降权, >60% ×1.15。
+    """
+
+    WINDOWS_MIN = (5, 15, 30)
+    HIT_PCT = 0.3             # +15 分钟方向收益达到 ±0.3% 记 hit
+    MAX_AGE_MS = 45 * 60 * 1000   # 45 分钟仍未 settle 则放弃
+    MAX_RECORDS = 2000
+    PRUNE_EVERY = 200
+
+    def __init__(self, data_dir: Path) -> None:
+        self._lock = threading.Lock()
+        self._path = data_dir / "user_data" / "t_signal_outcomes.jsonl"
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._pending: dict[tuple[int, str, str], dict[str, Any]] = {}
+        self._records: deque[dict[str, Any]] = deque(maxlen=self.MAX_RECORDS)
+        self._write_count = 0
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            lines = self._path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return
+        for ln in lines[-self.MAX_RECORDS:]:
+            try:
+                rec = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec, dict) and rec.get("settled"):
+                self._records.append(rec)
+
+    def track(self, rec: dict[str, Any]) -> None:
+        """信号推送成功后登记, 等待前向收益标注。"""
+        key = (int(rec.get("ts_ms") or 0), str(rec.get("symbol")), str(rec.get("kind")))
+        with self._lock:
+            self._pending.setdefault(key, dict(rec))
+
+    def settle(self, bar_store: IntradayKlineStore, now_ms: int) -> None:
+        """每轮行情到达后调用: 尽力标注 pending 信号的前向收益。"""
+        with self._lock:
+            if not self._pending:
+                return
+            pending = dict(self._pending)
+        settled: list[dict[str, Any]] = []
+        for key, rec in pending.items():
+            sym = str(rec.get("symbol"))
+            sig_ts = int(rec.get("ts_ms") or 0)
+            sig_price = _safe_float(rec.get("price"))
+            if sig_price is None or sig_price <= 0:
+                self._pending.pop(key, None)
+                continue
+            try:
+                bars = bar_store.list_today(sym)
+            except Exception:
+                bars = []
+            fwd: dict[str, float | None] = {}
+            for w in self.WINDOWS_MIN:
+                target = sig_ts + w * 60_000
+                bar = next((b for b in bars if b.get("ts_ms", 0) >= target and b.get("c")), None)
+                fwd[f"r{w}"] = round((float(bar["c"]) / sig_price - 1.0) * 100.0, 3) if bar else None
+            age = now_ms - sig_ts
+            if fwd["r15"] is None and age <= self.MAX_AGE_MS:
+                continue  # 还没走到 +15 分钟, 下一轮再试
+            rec = dict(rec)
+            rec.update(fwd)
+            r15 = fwd["r15"]
+            side = str(rec.get("side") or "")
+            if r15 is None:
+                rec["hit"] = None
+            elif side == "buy":
+                rec["hit"] = bool(r15 >= self.HIT_PCT)
+            elif side == "sell":
+                rec["hit"] = bool(r15 <= -self.HIT_PCT)
+            else:
+                rec["hit"] = None  # 无方向信号 (量比) 不参与胜率
+            rec["settled"] = True
+            settled.append(rec)
+            self._pending.pop(key, None)
+        if not settled:
+            return
+        with self._lock:
+            for rec in settled:
+                self._records.append(rec)
+            self._write_count += len(settled)
+            self._flush_locked(prune=(self._write_count >= self.PRUNE_EVERY))
+            if self._write_count >= self.PRUNE_EVERY:
+                self._write_count = 0
+
+    def _flush_locked(self, prune: bool) -> None:
+        """(调用方持锁) 重写结果文件 (量小, 2k 行以内); prune 时合并旧文件并裁剪。"""
+        try:
+            old_lines: list[str] = []
+            if prune:
+                try:
+                    old_lines = [
+                        ln for ln in self._path.read_text(encoding="utf-8").splitlines()
+                        if ln.strip()
+                    ][-self.MAX_RECORDS:]
+                except OSError:
+                    old_lines = []
+            existing_keys = set()
+            merged: list[str] = []
+            for ln in old_lines:
+                try:
+                    r = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                existing_keys.add((r.get("ts_ms"), r.get("symbol"), r.get("kind")))
+                merged.append(ln)
+            for rec in self._records:
+                key = (rec.get("ts_ms"), rec.get("symbol"), rec.get("kind"))
+                if key in existing_keys:
+                    continue
+                merged.append(json.dumps(rec, ensure_ascii=False))
+            tmp = self._path.with_suffix(self._path.suffix + ".tmp")
+            tmp.write_text("\n".join(merged[-self.MAX_RECORDS:]) + "\n", encoding="utf-8")
+            os.replace(tmp, self._path)
+        except OSError as e:
+            logger.warning("t_signal_outcomes.jsonl flush failed: %s", e)
+
+    def purge_source(self, source: str) -> int:
+        """删除指定来源 (如 "mock") 的登记与结果 (内存 + 落盘), 返回删除条数。"""
+        removed = 0
+        with self._lock:
+            for key, rec in list(self._pending.items()):
+                if rec.get("source") == source:
+                    self._pending.pop(key, None)
+                    removed += 1  # pending 未落盘, 与文件不重叠
+            kept_rec = [r for r in self._records if r.get("source") != source]
+            self._records.clear()
+            self._records.extend(kept_rec)
+            try:
+                old_lines = [
+                    ln for ln in self._path.read_text(encoding="utf-8").splitlines()
+                    if ln.strip()
+                ]
+            except OSError:
+                return removed
+            kept_lines: list[str] = []
+            for ln in old_lines:
+                try:
+                    r = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if r.get("source") == source:
+                    removed += 1  # 文件为权威计数 (_records 与文件重叠, 不重复计)
+                    continue
+                kept_lines.append(ln)
+            try:
+                tmp = self._path.with_suffix(self._path.suffix + ".tmp")
+                tmp.write_text(
+                    "\n".join(kept_lines) + ("\n" if kept_lines else ""), encoding="utf-8"
+                )
+                os.replace(tmp, self._path)
+            except OSError as e:
+                logger.warning("t_signal_outcomes.jsonl purge write failed: %s", e)
+        return removed
+
+    def stats(self, days: int = 5) -> list[dict[str, Any]]:
+        """近 N 天各 (标的, 策略) 胜率统计; 无方向信号 (hit=None) 不计入。"""
+        cutoff = (time.time() - days * 86400) * 1000
+        agg: dict[tuple[str, str], dict[str, Any]] = {}
+        with self._lock:
+            records = list(self._records)
+        for rec in records:
+            if int(rec.get("ts_ms") or 0) < cutoff:
+                continue
+            if rec.get("hit") is None:
+                continue
+            key = (str(rec.get("symbol")), str(rec.get("kind")))
+            e = agg.setdefault(key, {
+                "symbol": key[0], "kind": key[1], "kind_label": KIND_LABELS.get(key[1], key[1]),
+                "n": 0, "wins": 0, "r15_sum": 0.0, "r15_n": 0,
+            })
+            e["n"] += 1
+            e["wins"] += 1 if rec["hit"] else 0
+            if rec.get("r15") is not None:
+                e["r15_sum"] += float(rec["r15"])
+                e["r15_n"] += 1
+        out: list[dict[str, Any]] = []
+        for e in agg.values():
+            e["hit_rate"] = round(e["wins"] / e["n"], 3) if e["n"] else None
+            e["avg_r15"] = round(e["r15_sum"] / e["r15_n"], 3) if e["r15_n"] else None
+            e["damped"] = bool(
+                e["n"] >= 8 and e["hit_rate"] is not None and e["hit_rate"] < 0.35
+            )
+            del e["r15_sum"], e["r15_n"]
+            out.append(e)
+        out.sort(key=lambda x: -x["n"])
+        return out
+
+    def weight(self, symbol: str, kind: str, min_n: int = 8) -> float:
+        """自适应打分权重: 胜率过低降权 (噪音策略静默化), 过高小幅加权。"""
+        for st in self.stats(days=10):
+            if st["symbol"] == symbol and st["kind"] == kind and st["n"] >= min_n:
+                if st["hit_rate"] is not None and st["hit_rate"] < 0.35:
+                    return 0.3
+                if st["hit_rate"] is not None and st["hit_rate"] > 0.6:
+                    return 1.15
+                break
+        return 1.0
 
 
 # ================================================================
@@ -904,54 +1443,212 @@ class PositionTStore:
 
 
 # ================================================================
-# 当日分时 K (easyquotation 每轮拉一次攒点, 不依赖项目 TickFlow 分钟 K)
+# 分钟 bar 归约 (1 分钟 OHLC + 分钟量差分 + 跨日持久化)
 # ================================================================
 
 
 class IntradayKlineStore:
-    """当日内 K 缓存 — 每个标的独立 deque, 按 ts_ms 排序。
+    """分钟 bar 缓存 — 每个标的独立 deque, 按 ts_ms 排序。
 
     设计要点:
       - 不依赖项目 TickFlow 分钟 K (kline_minute parquet); 用户用免费行情时也能用。
-      - 数据点由统一行情驱动链路写入 (on_realtime_df / _tick)；同分钟覆盖
-        (行情 volume 是全日累计量, 覆盖为正确行为)。
+      - 数据点由统一行情驱动链路写入 (on_realtime_df / _tick)；同一分钟合并
+        为一根 OHLC bar (行情 volume 是全日累计量, 分钟量 = 相邻累计量差分)。
       - 仅保留当日数据: 凌晨 0 点清空 (进程持续运行也能跨日); 进程重启后清空。
+      - 可选跨日持久化 (data_dir 注入时启用): 每标的一天一个 JSONL
+        (user_data/t_minute_bars/<symbol>.jsonl), 保留最近 8 个交易日,
+        供真量比的「过去 5 日同时段分钟均量」查询; mock 虚拟行情不落盘。
     """
 
-    MAX_POINTS = 480  # 4 小时 * 60 分钟 * 2 (每 30s 一个点) 上限
+    MAX_POINTS = 480  # 日内上限 (1 分钟 bar ≈ 240 根, 留冗余)
+    PERSIST_DAYS = 8  # 持久化保留的交易日数
 
-    def __init__(self) -> None:
+    def __init__(self, data_dir: Path | None = None) -> None:
         self._lock = threading.Lock()
         self._bars: dict[str, deque[dict[str, Any]]] = {}
         self._current_date = ""
+        # 分钟量差分依赖上一笔累计量
+        self._last_cum: dict[str, float] = {}
+        # 持久化 (data_dir=None 时禁用, 兼容旧构造)
+        self._persist_dir = (data_dir / "user_data" / "t_minute_bars") if data_dir else None
+        self._persist_cache: dict[str, dict[str, dict[int, dict[str, Any]]]] = {}
+        self._persist_loaded: set[str] = set()
 
-    def append(self, symbol: str, ts_ms: int, price: float, volume: float | None = None) -> None:
-        if price is None or price <= 0:
+    # ── 写入 ─────────────────────────────────────────────────
+    def append(
+        self,
+        symbol: str,
+        ts_ms: int,
+        price: float,
+        volume: float | None = None,
+        persist: bool = False,
+    ) -> None:
+        """写入一笔快照; 同一分钟合并进同一根 bar。
+
+        volume: 全日累计成交量 (手); 分钟量 v = 当前累计 - 上一分钟末累计,
+        在下一分钟首笔到达时定稿 (本分钟内为渐进近似值)。
+        persist: 仅 real 链路传 True; mock 虚拟时间不落盘, 不污染历史。
+        """
+        price_f = _safe_float(price)
+        if price_f is None or price_f <= 0:
             return
+        cum = _safe_float(volume)
         today = datetime.now().strftime("%Y-%m-%d")
         with self._lock:
             if today != self._current_date:
                 # 跨日: 清空, 重新开始
                 self._bars.clear()
+                self._last_cum.clear()
                 self._current_date = today
             dq = self._bars.setdefault(symbol, deque(maxlen=self.MAX_POINTS))
-            # 同一分钟已有更新就覆盖 (避免重复)
-            bar = {
-                "ts_ms": ts_ms,
-                "price": float(price),
-                "volume": float(volume) if volume is not None else None,
-            }
-            if dq and dq[-1]["ts_ms"] // 60000 == ts_ms // 60000:
-                dq[-1] = bar
+            minute = ts_ms // 60_000
+            bar = dq[-1] if dq else None
+
+            if bar is not None and bar["ts_ms"] // 60_000 == minute:
+                # 同一分钟: 合并 OHLC, 更新累计量
+                bar["ts_ms"] = int(ts_ms)
+                bar["price"] = float(price_f)
+                bar["c"] = float(price_f)
+                bar["h"] = max(float(bar["h"]), float(price_f))
+                bar["l"] = min(float(bar["l"]), float(price_f))
+                if cum is not None:
+                    bar["volume"] = float(cum)
+                    prev_cum = self._last_cum.get(symbol)
+                    if prev_cum is not None and cum >= prev_cum:
+                        bar["v"] = float(cum - prev_cum)
             else:
-                dq.append(bar)
+                # 新分钟: 上一分钟量定稿 = 当前累计 - 上一分钟末累计
+                if bar is not None and cum is not None:
+                    prev_cum = self._last_cum.get(symbol)
+                    if prev_cum is not None and cum >= prev_cum:
+                        bar["v"] = float(cum - prev_cum)
+                v = None
+                if cum is not None:
+                    prev_cum = self._last_cum.get(symbol)
+                    if prev_cum is not None and cum >= prev_cum:
+                        # 新分钟首笔的渐进分钟量 (同分钟后续快照继续放大)
+                        v = float(cum - prev_cum)
+                    self._last_cum[symbol] = float(cum)
+                dq.append({
+                    "ts_ms": int(ts_ms),
+                    "price": float(price_f),
+                    "volume": float(cum) if cum is not None else None,
+                    "o": float(price_f),
+                    "h": float(price_f),
+                    "l": float(price_f),
+                    "c": float(price_f),
+                    "v": v,
+                })
+                if persist and self._persist_dir is not None:
+                    self._persist_bar_locked(symbol, dq[-1])
+
+    # ── 读取 ─────────────────────────────────────────────────
+    def clear_memory(self) -> int:
+        """清空全部内存分钟 bar (不删持久化文件), 返回清除的 bar 数。
+
+        mock 测试清理用: 内存 bar 不区分 real/mock 来源, 全清后 real 链路
+        下一轮 tick 自动重建 (约 1 分钟内恢复); 磁盘上的 real 历史不受影响。
+        """
+        with self._lock:
+            n = sum(len(dq) for dq in self._bars.values())
+            self._bars.clear()
+            self._last_cum.clear()
+            return n
 
     def list_today(self, symbol: str) -> list[dict[str, Any]]:
         with self._lock:
             dq = self._bars.get(symbol)
             if not dq:
                 return []
-            return list(dq)
+            return [dict(b) for b in dq]
+
+    def same_minute_vol_avg(self, symbol: str, minute_of_day: int, days: int = 5) -> float | None:
+        """过去 N 个交易日中该分钟量的均值 (不含今日); 无历史返回 None。
+
+        minute_of_day: 0-1439, 由 bar ts 推导 (本地时区)。
+        """
+        if self._persist_dir is None:
+            return None
+        with self._lock:
+            history = self._load_persist_locked(symbol)
+            days_sorted = sorted(d for d in history if d != self._current_date and history[d])
+            vals: list[float] = []
+            for d in reversed(days_sorted):
+                if len(vals) >= days:
+                    break
+                bar = history[d].get(minute_of_day)
+                if bar and bar.get("v") is not None and float(bar["v"]) > 0:
+                    vals.append(float(bar["v"]))
+            if not vals:
+                return None
+            return sum(vals) / len(vals)
+
+    # ── 持久化 ───────────────────────────────────────────────
+    def _persist_bar_locked(self, symbol: str, bar: dict[str, Any]) -> None:
+        """(调用方持锁) 今日 bar 写入缓存并全量重写当日文件 (量小: ≤240 行/天)。"""
+        assert self._persist_dir is not None
+        day = self._current_date
+        try:
+            dt = datetime.fromtimestamp(int(bar["ts_ms"]) / 1000)
+            minute_of_day = dt.hour * 60 + dt.minute
+        except (OSError, OverflowError, ValueError):
+            return
+        sym_cache = self._persist_cache.setdefault(symbol, {})
+        day_map = sym_cache.setdefault(day, {})
+        day_map[minute_of_day] = {
+            "ts_ms": int(bar["ts_ms"]),
+            "o": bar.get("o"), "h": bar.get("h"), "l": bar.get("l"), "c": bar.get("c"),
+            "v": bar.get("v"),
+        }
+        path = self._persist_dir / f"{symbol}.jsonl"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            lines = [
+                json.dumps({"d": day, **b}, ensure_ascii=False)
+                for _, b in sorted(day_map.items())
+            ]
+            tmp = path.with_suffix(".jsonl.tmp")
+            tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as e:
+            logger.warning("t_minute_bars persist failed (%s): %s", symbol, e)
+
+    def _load_persist_locked(self, symbol: str) -> dict[str, dict[int, dict[str, Any]]]:
+        """(调用方持锁) 惰性加载该标的的历史 bar; 超 PERSIST_DAYS 天裁剪。"""
+        if symbol in self._persist_loaded or self._persist_dir is None:
+            return self._persist_cache.setdefault(symbol, {})
+        self._persist_loaded.add(symbol)
+        path = self._persist_dir / f"{symbol}.jsonl"
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            lines = []
+        history: dict[str, dict[int, dict[str, Any]]] = self._persist_cache.setdefault(symbol, {})
+        for ln in lines:
+            try:
+                rec = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            d = str(rec.get("d") or "")
+            if not d:
+                continue
+            try:
+                ts = int(rec.get("ts_ms") or 0)
+                dt = datetime.fromtimestamp(ts / 1000)
+                minute = dt.hour * 60 + dt.minute
+            except (OSError, OverflowError, ValueError):
+                continue
+            history.setdefault(d, {})[minute] = {
+                "ts_ms": ts,
+                "o": rec.get("o"), "h": rec.get("h"), "l": rec.get("l"), "c": rec.get("c"),
+                "v": rec.get("v"),
+            }
+        # 裁剪: 只留最近 PERSIST_DAYS 天
+        days_sorted = sorted(history)
+        if len(days_sorted) > self.PERSIST_DAYS:
+            for d in days_sorted[: -self.PERSIST_DAYS]:
+                del history[d]
+        return history
 
 
 # ================================================================
@@ -959,10 +1656,17 @@ class IntradayKlineStore:
 # ================================================================
 
 class FeishuPusher:
-    """通过 webhook_adapter.send_feishu_card 推送卡片; fire-and-forget。"""
+    """通过 webhook_adapter.send_feishu_card 推送卡片; fire-and-forget。
+
+    on_fail: 可选回调 (推送失败时调用, 参数为失败的信号组), 供 poller
+    回滚信号闸门快照 — 推送失败不再导致信号永久丢失。
+    注意: webhook 未配置不算失败 (用户没开推送, 回滚会导致条件持续期间
+    每轮重复触发落库, 得不偿失)。
+    """
 
     def __init__(self) -> None:
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="t-signal-feishu")
+        self.on_fail: Any = None  # Callable[[list[TSignal]], None] | None
 
     def push(self, signals: list[TSignal]) -> None:
         if not signals:
@@ -986,21 +1690,27 @@ class FeishuPusher:
         url = preferences.get_feishu_webhook_url()
         secret = preferences.get_feishu_webhook_secret()
         if not url:
-            return  # 未配置就不推 (主流程不报错)
+            return  # 未配置就不推 (主流程不报错, 也不回滚)
 
         first = group[0]
         ts = datetime.fromtimestamp(first.ts_ms / 1000).strftime("%H:%M:%S")
         sign = "+" if first.change_pct > 0 else ""
         mock_tag = "[MOCK] " if first.source == "mock" else ""
+        score_tag = f" · 共振 {first.score:.0f} 分" if first.score else ""
         title = f"{mock_tag}[T 信号] {first.name} ({symbol}) {sign}{first.change_pct:.2f}%"
-        subtitle = f"{ts} · 现价 {first.price:.2f} · {KIND_LABELS[first.kind]}"
+        subtitle = f"{ts} · 现价 {first.price:.2f} · {KIND_LABELS.get(first.kind, first.kind)}{score_tag}"
         lines = [
-            f"- **{KIND_LABELS[s.kind]}** ({s.severity})\n  {s.detail}"
+            f"- **{KIND_LABELS.get(s.kind, s.kind)}** ({s.severity})\n  {s.detail}"
             for s in group
         ]
         body = "\n".join(lines)
         # 失败静默 (webhook_adapter 内部有重试 + WARNING 日志)
-        send_feishu_card(url, title, subtitle, body, secret)
+        ok = send_feishu_card(url, title, subtitle, body, secret)
+        if not ok and self.on_fail is not None:
+            try:
+                self.on_fail(group)
+            except Exception as e:  # 回滚失败不影响主流程
+                logger.warning("t-signal push rollback callback failed: %s", e)
 
 
 # ================================================================
@@ -1008,19 +1718,23 @@ class FeishuPusher:
 # ================================================================
 
 class TSignalPoller:
-    """单例: 后台线程轮询持仓 T 列表 → 评估 → cooldown → 推送 → 落盘 + 攒日内 K。"""
+    """单例: 后台线程轮询持仓 T 列表 → 评估 → 共振打分 → 闸门 → 推送 → 落盘 + 攒分钟 bar。"""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._running = False
         self._thread: threading.Thread | None = None
         self._fetcher = QuoteFetcher()
-        self._evaluator = SignalEvaluator()
+        self._intraday = IntradayKlineStore(settings.data_dir)
+        self._evaluator = SignalEvaluator(bar_store=self._intraday)
         self._gate = SignalGate()
         self._store = SignalStore(settings.data_dir)
         self._positions = PositionTStore()
-        self._intraday = IntradayKlineStore()
+        self._outcomes = OutcomeTracker(settings.data_dir)
         self._pusher = FeishuPusher()
+        self._pusher.on_fail = self._on_push_fail
+        # 推送失败回滚: (闸门快照, 回滚信号数); 由 _score_and_gate 在放行后写入
+        self._pending_rollback: tuple[dict, int] | None = None
         # 今日信号计数会被内部轮询线程与调度器线程并发读写，用锁保护
         self._signals_lock = threading.Lock()
         self._signals_today = 0
@@ -1038,6 +1752,33 @@ class TSignalPoller:
 
     def signal_store(self) -> SignalStore:
         return self._store
+
+    def outcomes(self) -> OutcomeTracker:
+        return self._outcomes
+
+    def clear_mock_test_data(self) -> dict[str, int]:
+        """清空 mock 测试产生的全部运行时状态与落盘记录 (测试页一键清空联动)。
+
+        - 信号库/胜率库中 source=mock 的记录 (t_signals.jsonl / outcomes)
+        - 闸门与评估器进程内状态: 同一交易日重跑 mock 时, 残留的 active
+          不会吞掉首报 (价格走势相同 → 条件一直成立 → 永远静默)
+        - 内存分钟 bar (real 与 mock 混存无法区分, 全清后 real 下轮自动重建;
+          磁盘持久化的 real 历史不动, 不影响真量比)
+        """
+        removed_signals = self._store.purge_source("mock")
+        removed_outcomes = self._outcomes.purge_source("mock")
+        self._gate.reset()
+        self._evaluator.reset_runtime()
+        memory_bars = self._intraday.clear_memory()
+        logger.info(
+            "t_signal: 已清理 mock 测试数据 (信号 %d 条, 胜率记录 %d 条, 内存 bar %d 根)",
+            removed_signals, removed_outcomes, memory_bars,
+        )
+        return {
+            "signals": removed_signals,
+            "outcomes": removed_outcomes,
+            "memory_bars": memory_bars,
+        }
 
     def _count_signals(self, n: int) -> None:
         """今日信号计数（跨日重置），线程安全。"""
@@ -1138,20 +1879,19 @@ class TSignalPoller:
         if not quotes:
             return  # 整批失败, 但 mark_tick_result 已记录失败状态, 可以 return
 
-        # ── 攒日内 K: 每个标的最后一个价格作为最新点 ──
-        # 同一分钟内的多次拉取覆盖到同一个 bar（volume 为全日累计量，覆盖即最新），与 _store 同模式
+        # ── 攒分钟 bar: 同一分钟合并为 OHLC, 分钟量=累计量差分; real 链路持久化 ──
         for sym, raw in quotes.items():
             now_price = self._safe_float(raw.get("now"))
             if now_price is None and sym.endswith(".HK"):
                 now_price = self._safe_float(raw.get("price"))
             volume = self._safe_float(raw.get("volume"))
             if now_price is not None:
-                self._intraday.append(sym, now_ms, now_price, volume)
+                self._intraday.append(sym, now_ms, now_price, volume, persist=True)
 
         signals = self._evaluator.evaluate(quotes, cfg, now_ms)
 
-        # 边沿闸门过滤 (替代纯时间冷却) + 落盘 + 计数
-        accepted = self._gate_filter_signals(signals, cfg)
+        # 共振打分 + 边沿闸门过滤 + 落盘 + 计数 + 胜率登记
+        accepted = self._score_and_gate(signals, cfg)
 
         # 今日计数
         self._count_signals(len(accepted))
@@ -1160,18 +1900,26 @@ class TSignalPoller:
         if accepted and cfg["auto_push_to_feishu"]:
             self._pusher.push(accepted)
 
+        # 胜率回看: 用最新分钟 bar 标注历史信号前向收益 (real 时钟)
+        self._outcomes.settle(self._intraday, now_ms)
+
     # ── 统一行情模块接入 ───────────────────────────────────────
     # 当 free_realtime 模块的 position_t 开关开启时，由统一调度器驱动评估，
     # 不再使用内部 _tick 自轮询路径（避免重复拉取与节奏冲突）。
     def on_realtime_df(self, df, source: str = "real") -> None:
-        """从统一行情调度器接收标准化 DataFrame 并评估三件套信号。
+        """从统一行情调度器接收标准化 DataFrame 并评估信号。
 
         与 _tick 共用评估/落盘/推送逻辑，仅替换数据源 (调度器→本模块)。
         source: "real"（主调度器）或 "mock"（测试页 mock 循环）。
         线程：由调度器后台线程调用，无需另起线程。
+        双链路互斥: 调度器开始喂数据时自动停掉 /start 兜底自轮询线程,
+        避免同标的重复请求外部行情源 (仅靠 cooldown 去重信号、不去重请求)。
         """
         if df is None or df.is_empty():
             return
+        if self._running:
+            logger.info("t_signal: 统一行情调度器已喂数据, 自动停掉兜底自轮询线程")
+            self.stop()
         cfg = load_config()
         # 与 _tick 不同：trading_hours_only 由统一调度器负责，此处不再二次过滤
         # 仅校验：统一行情模块下 position_t 全局开关必须开启
@@ -1217,20 +1965,22 @@ class TSignalPoller:
             succeeded=set(quotes.keys()),
             ts_ms=now_ms,
         )
-        # 日内 K 攒点（与 _tick 同模式：同分钟覆盖）
+        # 分钟 bar 攒点 (real 持久化; mock 虚拟时间不落盘, 不污染真量比历史)
         for sym, raw in quotes.items():
             now_price = _safe_float(raw.get("now"))
             volume = _safe_float(raw.get("volume"))
             if now_price is not None:
-                self._intraday.append(sym, now_ms, now_price, volume)
+                self._intraday.append(sym, now_ms, now_price, volume, persist=(source == "real"))
 
-        signals = self._evaluator.evaluate(quotes, cfg, now_ms)
+        # mock 链路跳过语境修正层 (regime/时段/买卖流为真实微观结构设计,
+        # 对合成随机游走只有噪声抑制效果; 阈值处单策略 60 分可直接过共振线)
+        signals = self._evaluator.evaluate(quotes, cfg, now_ms, context=(source == "real"))
         # mock 链路：虚拟行情产生的信号打 source 标记（落库/推送均可区分）
         if source != "real":
             for s in signals:
                 s.source = source
-        # 边沿闸门过滤 (替代纯时间冷却) + 落盘 + 计数
-        accepted = self._gate_filter_signals(signals, cfg)
+        # 共振打分 + 边沿闸门过滤 + 落盘 + 计数 + 胜率登记
+        accepted = self._score_and_gate(signals, cfg)
 
         # 今日计数
         self._count_signals(len(accepted))
@@ -1238,28 +1988,102 @@ class TSignalPoller:
         if accepted and cfg["auto_push_to_feishu"]:
             self._pusher.push(accepted)
 
-    def _gate_filter_signals(self, signals: list[TSignal], cfg: dict[str, Any]) -> list[TSignal]:
-        """边沿触发的推送闸门（替代纯时间冷却）。
+        # 胜率回看: 仅 real 时钟 (mock 虚拟时间会让真实 pending 信号被错误标注)
+        if source == "real":
+            self._outcomes.settle(self._intraday, now_ms)
 
-        - 条件由无到有 → 推 1 次 (fire)
-        - 条件持续 → 静默；仅价格异动偏离跨新档 (|涨跌幅| 再深一个阈值) 重报
-        - 条件解除 → 静默复位，不推送
-        cooldown_seconds 配置继续作为防抖间隔 (再放行最小间隔)。
+    def _score_and_gate(self, signals: list[TSignal], cfg: dict[str, Any]) -> list[TSignal]:
+        """共振打分 + 边沿触发的推送闸门。
+
+        共振聚合 (按 symbol+side 分组):
+          total = 最高分候选 + 0.35 × 其余候选分 (0-100 封顶);
+          total >= signal_score_threshold 才推送 (阈值处单策略 60 分恰好可推,
+          弱信号被抑制; 多策略同向共振时总分放大 — 信号数量减半、质量上升)。
+
+        边沿闸门:
+          - 条件由无到有 → 推 1 次 (fire)
+          - 条件持续 → 静默；仅涨跌幅偏离跨新档 (|涨跌幅| 再深一个阈值) 重报
+          - 条件解除 → 静默复位，不推送
+          - cooldown_seconds 配置继续作为防抖间隔 (再放行最小间隔)
+          - 传 day: 跨交易日自动复位, 今日首报不再被昨日残留状态吞掉
+
+        自适应降权: 候选打分先乘 OutcomeTracker.weight (胜率过低的标的×策略组合静默化)。
         """
         cooldown = int(cfg["cooldown_seconds"])
         threshold = float(cfg.get("price_change_pct_threshold") or 0.0)
-        accepted: list[TSignal] = []
-        seen: set[tuple[str, str]] = set()
+        score_th = float(cfg.get("signal_score_threshold", 60))
+        day = datetime.now().strftime("%Y-%m-%d")
+
+        # 胜率反馈: 低胜率 (标的,策略) 组合自动降权
         for s in signals:
-            key = (s.symbol, s.kind)
+            s.score = round(_clamp(s.score * self._outcomes.weight(s.symbol, s.kind)), 1)
+
+        # 按 (symbol, side) 聚合共振
+        groups: dict[tuple[str, str], list[TSignal]] = {}
+        for s in signals:
+            groups.setdefault((s.symbol, s.side), []).append(s)
+        aggregated: list[TSignal] = []
+        for (sym, side), group in groups.items():
+            ranked = sorted(group, key=lambda c: -c.score)
+            top = ranked[0]
+            total = round(_clamp(top.score + 0.35 * sum(c.score for c in ranked[1:])), 1)
+            if score_th > 0 and total < score_th:
+                continue
+            detail = "；".join(c.detail for c in ranked[:2])
+            aggregated.append(TSignal(
+                kind=top.kind,
+                symbol=sym,
+                name=top.name,
+                ts_ms=top.ts_ms,
+                price=top.price,
+                prev_close=top.prev_close,
+                change_pct=top.change_pct,
+                detail=detail,
+                severity="high" if total >= 80 else KIND_SEVERITY.get(top.kind, "medium"),
+                source=top.source,
+                side=side,
+                score=total,
+                kinds=[c.kind for c in ranked],
+            ))
+
+        # 边沿闸门 (替代纯时间冷却) + 落盘 + 胜率登记
+        accepted: list[TSignal] = []
+        seen: set[tuple[str, str, str]] = set()
+        snapshot = self._gate.snapshot()
+        self._pending_rollback = (snapshot, 0)
+        for s in aggregated:
+            key = (s.symbol, s.kind, s.side)
             seen.add(key)
             level = int(abs(s.change_pct) / threshold) if (s.kind == KIND_PRICE and threshold > 0) else 0
-            if self._gate.feed(key, True, level=level, min_refire_sec=cooldown):
+            if self._gate.feed(key, True, level=level, min_refire_sec=cooldown, day=day):
                 accepted.append(s)
                 self._store.append(s)
-        # 本轮未出现的 (symbol, kind) 视为条件解除 → 静默复位
+                self._outcomes.track(s.to_dict())
+        # 本轮未出现的 (symbol, kind, side) 视为条件解除 → 静默复位
         self._gate.sweep(seen)
+        self._pending_rollback = (snapshot, len(accepted)) if accepted else None
         return accepted
+
+    def _on_push_fail(self, group: list[TSignal]) -> None:
+        """飞书推送失败回调: 恢复闸门快照, 条件保持成立时下一轮会重新放行。
+
+        说明: 信号记录保留 (确实触发过, 不删库); 回滚只针对闸门, 避免
+        「闸门已置位但用户永远收不到通知」的单边丢失。
+        竞态: 若失败回调晚于下一轮放行, restore 会覆盖新状态 — 概率低
+        (推送超时远小于轮询间隔), 且后果仅是多推一次, 可接受。
+        """
+        pending = self._pending_rollback
+        if pending is None:
+            return
+        snapshot, n = pending
+        if n <= 0:
+            return
+        self._gate.restore(snapshot)
+        self._pending_rollback = None
+        logger.warning(
+            "t-signal: 飞书推送失败, 已回滚闸门快照 (%d 条信号), 下一轮条件仍成立时将重推",
+            n,
+        )
 
 
 # ── 模块单例 ─────────────────────────────────────────────────────
@@ -1281,7 +2105,19 @@ def get_status() -> dict[str, Any]:
 
 @router.post("/start")
 def post_start() -> dict[str, Any]:
-    """启动后台轮询; 没有 enabled 的持仓 T 标的也可以启动 (加标后即生效)。"""
+    """启动兜底自轮询; 统一行情 position_t 开关开启时 409 (双链路互斥)。"""
+    # 双链路互斥: 调度器已接管时拒绝手动自轮询, 否则同标的重复请求外部行情源
+    try:
+        if fr_config.get_module_enabled("position_t"):
+            raise HTTPException(
+                status_code=409,
+                detail="统一行情调度器已接管持仓 T (模块开关已开启), 无需手动启动自轮询; "
+                       "如需兜底自轮询, 请先在「A 股免费实时行情」设置中关闭持仓 T 开关",
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        pass  # fr_config 不可用时放行 (兜底路径本就为调度器不可用而设计)
     try:
         return POLLER.start()
     except RuntimeError as e:
@@ -1310,14 +2146,39 @@ def put_config(payload: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def _day_of_ts(ts_ms: int) -> str:
+    try:
+        return datetime.fromtimestamp(ts_ms / 1000).strftime("%Y-%m-%d")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
 @router.get("/recent")
-def get_recent(limit: int = 50, symbol: str | None = None) -> dict[str, Any]:
-    """最近 N 条信号, 时间倒序。可选 ?symbol= 过滤单票。"""
-    items = POLLER._store.list_recent(min(limit, 500))
+def get_recent(limit: int = 50, symbol: str | None = None, today: int = 0) -> dict[str, Any]:
+    """最近 N 条信号, 时间倒序。可选 ?symbol= 过滤单票, ?today=1 仅当日。
+
+    前端按当日轮询展示, 传 today=1 可把过滤下推到服务端, 省去拉全量历史。
+    """
+    items = POLLER.signal_store().list_recent(min(limit, 500))
     if symbol:
         sym = symbol.strip().upper()
         items = [it for it in items if str(it.get("symbol") or "").upper() == sym]
+    if today:
+        t = datetime.now().strftime("%Y-%m-%d")
+        items = [it for it in items if _day_of_ts(int(it.get("ts_ms") or 0)) == t]
     return {"items": items, "count": len(items)}
+
+
+@router.get("/stats")
+def get_stats(days: int = 5) -> dict[str, Any]:
+    """策略胜率统计: 近 N 天各 (标的, 策略) 命中率与平均 +15 分钟前向收益。
+
+    hit 定义: 信号后 +15 分钟价格变动方向与 side 一致且幅度 >= 0.3%。
+    无方向信号 (量比) 不计入; damped=True 表示该组合已被自动降权。
+    """
+    days = min(max(days, 1), 30)
+    items = POLLER.outcomes().stats(days=days)
+    return {"days": days, "items": items, "count": len(items)}
 
 
 # ── 持仓 T 列表 CRUD ──────────────────────────────────────────
@@ -1369,9 +2230,10 @@ def update_position(symbol: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 @router.get("/positions/{symbol}/intraday")
 def get_position_intraday(symbol: str) -> dict[str, Any]:
-    """单票当日内分时点 (来自 IntradayKlineStore, 当日数据)。
+    """单票当日内分钟 bar (来自 IntradayKlineStore, 当日数据)。
 
-    数据粒度: 约每 3s 一个点 (取决于 interval_sec); 跨分钟时合并到同一分钟。
+    数据粒度: 1 分钟一根 bar (同一分钟内多次拉取合并为 OHLC);
+    字段 o/h/l/c 为分钟开高低收, v 为分钟成交量 (累计量差分, 渐进近似)。
     """
     sym = symbol.strip().upper()
     bars = POLLER.intraday().list_today(sym)

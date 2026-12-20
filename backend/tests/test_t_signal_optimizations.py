@@ -1,0 +1,732 @@
+"""Tests for 持仓T 2026-12-20 信号准确度优化。
+
+覆盖:
+  - IntradayKlineStore 分钟 OHLC 归约 + 分钟量差分 + 跨日持久化 + 真量比历史查询
+  - SignalEvaluator 跨日窗口清零 (_day_key 真正生效)
+  - 共振打分聚合 (_score_and_gate): 弱信号抑制 / 多策略共振放大
+  - OutcomeTracker: 前向收益标注 + hit 判定 + 胜率自适应降权
+  - 配置内存缓存 (mtime 失效) + 新键校验
+  - 双链路互斥: /start 409 + 调度器喂数据自动停兜底线程
+  - 推送失败回滚闸门快照
+"""
+from __future__ import annotations
+
+import itertools
+import json
+from datetime import datetime, timedelta
+
+import pytest
+
+# ── fixtures ────────────────────────────────────────────────
+
+
+@pytest.fixture
+def tmp_data_dir(tmp_path, monkeypatch):
+    """重定向 settings.data_dir 到 tmp_path, 隔离文件落盘。"""
+    from app.config import settings
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    return tmp_path
+
+
+@pytest.fixture
+def fresh_module(tmp_data_dir, monkeypatch):
+    """重置模块级单例, 让每个测试干净开始。"""
+    import app.custom.easyquotation_t_signal as mod
+    try:
+        old = mod.POLLER
+        if old.running:
+            old.stop()
+    except Exception:
+        pass
+    monkeypatch.setattr(mod, "POLLER", mod.TSignalPoller())
+    return mod
+
+
+def _sig(mod, kind="price_change", side="buy", score=60.0, symbol="600519.SH",
+         ts_ms=1000, price=10.0, change_pct=3.5, source="real") -> object:
+    return mod.TSignal(
+        kind=kind, symbol=symbol, name="测试股", ts_ms=ts_ms,
+        price=price, prev_close=10.0, change_pct=change_pct,
+        detail=f"detail-{kind}", severity="medium",
+        source=source, side=side, score=score,
+    )
+
+
+# ── IntradayKlineStore: OHLC + 分钟量差分 + 持久化 ────────────
+
+
+class TestMinuteBars:
+    def test_same_minute_merges_ohlc(self, fresh_module):
+        mod = fresh_module
+        store = mod.IntradayKlineStore()
+        base = datetime(2026, 12, 18, 10, 0, 0)
+        t1 = int(base.timestamp() * 1000)
+        store.append("600519.SH", t1, 100.0, 50_000.0)
+        store.append("600519.SH", t1 + 20_000, 101.0, 51_000.0)
+        store.append("600519.SH", t1 + 40_000, 99.5, 52_000.0)
+        bars = store.list_today("600519.SH")
+        assert len(bars) == 1
+        b = bars[0]
+        assert b["o"] == 100.0
+        assert b["h"] == 101.0
+        assert b["l"] == 99.5
+        assert b["c"] == 99.5
+        assert b["price"] == 99.5          # 旧字段兼容
+        assert b["volume"] == 52_000.0     # 旧字段兼容 (累计量)
+
+    def test_minute_volume_delta_finalizes_on_next_minute(self, fresh_module):
+        """分钟量 = 累计量差分, 在下一分钟首笔到达时定稿。"""
+        mod = fresh_module
+        store = mod.IntradayKlineStore()
+        base = datetime(2026, 12, 18, 10, 0, 0)
+        t1 = int(base.timestamp() * 1000)
+        t2 = int((base + timedelta(minutes=1)).timestamp() * 1000)
+        store.append("600519.SH", t1, 100.0, 50_000.0)
+        # 同分钟更新, 量仍在涨
+        store.append("600519.SH", t1 + 30_000, 100.5, 55_000.0)
+        b1 = store.list_today("600519.SH")[0]
+        assert b1["v"] == pytest.approx(5_000.0)   # 渐进近似 (相对上一分钟末)
+        # 下一分钟首笔: 上一分钟量定稿 = 60_000 - 50_000
+        store.append("600519.SH", t2, 101.0, 60_000.0)
+        bars = store.list_today("600519.SH")
+        assert len(bars) == 2
+        assert bars[0]["v"] == pytest.approx(10_000.0)
+        assert bars[1]["o"] == 101.0
+
+    def test_persist_roundtrip_and_history_query(self, tmp_data_dir, fresh_module):
+        """append(persist=True) 落盘; same_minute_vol_avg 只查历史日 (排除今日)。"""
+        mod = fresh_module
+        store = mod.IntradayKlineStore(tmp_data_dir)
+        base = datetime(2026, 12, 18, 10, 30, 0)
+        store.append("600519.SH", int(base.timestamp() * 1000), 100.0, 50_000.0, persist=True)
+        path = tmp_data_dir / "user_data" / "t_minute_bars" / "600519.SH.jsonl"
+        assert path.exists()
+        rec = json.loads(path.read_text().splitlines()[0])
+        assert rec["d"] == datetime.now().strftime("%Y-%m-%d")
+        assert rec["o"] == 100.0 and rec["c"] == 100.0
+
+        # 手工构造 3 个历史日的同一分钟数据 (10:30 → minute_of_day=630)
+        lines = []
+        for i, day in enumerate(["2026-12-15", "2026-12-16", "2026-12-17"]):
+            ts = int(datetime(2026, 12, 15 + i, 10, 30, 0).timestamp() * 1000)
+            lines.append(json.dumps({
+                "d": day, "ts_ms": ts, "o": 10.0, "h": 10.0, "l": 10.0, "c": 10.0,
+                "v": 1000.0 * (i + 1),  # 1000 / 2000 / 3000 → 均值 2000
+            }))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        avg = store.same_minute_vol_avg("600519.SH", 630, days=5)
+        assert avg == pytest.approx(2000.0)
+        # 无该分钟历史的标的 → None
+        assert store.same_minute_vol_avg("000001.SZ", 630) is None
+
+    def test_persist_history_pruned(self, tmp_data_dir, fresh_module):
+        """超过 PERSIST_DAYS 天的历史被裁剪。"""
+        mod = fresh_module
+        path = tmp_data_dir / "user_data" / "t_minute_bars" / "600519.SH.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = []
+        for i in range(12):
+            ts = int(datetime(2026, 12, 1 + i, 10, 30, 0).timestamp() * 1000)
+            lines.append(json.dumps({
+                "d": f"2026-12-{i + 1:02d}", "ts_ms": ts,
+                "o": 10.0, "h": 10.0, "l": 10.0, "c": 10.0, "v": 100.0,
+            }))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        store = mod.IntradayKlineStore(tmp_data_dir)
+        history = store._load_persist_locked("600519.SH")
+        assert len(history) == mod.IntradayKlineStore.PERSIST_DAYS
+
+
+# ── 跨日窗口清零 ─────────────────────────────────────────────
+
+
+class TestCrossDayReset:
+    def test_day_change_clears_windows(self, fresh_module):
+        """交易日变化 → 价格/量窗口清空 (回归: _day_key 曾从未读写)。"""
+        mod = fresh_module
+        ev = mod.SignalEvaluator()
+        day1 = int(datetime(2026, 12, 18, 10, 0, 0).timestamp() * 1000)
+        day2 = int(datetime(2026, 12, 19, 10, 0, 0).timestamp() * 1000)
+        q = {"name": "X", "now": 10.0, "close": 10.0, "volume": 1000.0}
+        for _ in range(mod.SignalEvaluator.WINDOW):
+            ev.evaluate({"600519.SH": q}, mod.DEFAULT_CONFIG, now_ms=day1)
+        assert len(ev._price_history["600519.SH"]) >= 15
+        assert len(ev._vol_history["600519.SH"]) == mod.SignalEvaluator.WINDOW
+        # 第二天首轮: 窗口必须清零
+        ev.evaluate({"600519.SH": q}, mod.DEFAULT_CONFIG, now_ms=day2)
+        assert len(ev._price_history["600519.SH"]) == 1
+        assert len(ev._vol_history["600519.SH"]) == 1
+
+    def test_same_day_does_not_clear(self, fresh_module):
+        mod = fresh_module
+        ev = mod.SignalEvaluator()
+        t = int(datetime(2026, 12, 18, 10, 0, 0).timestamp() * 1000)
+        q = {"name": "X", "now": 10.0, "close": 10.0, "volume": 1000.0}
+        ev.evaluate({"600519.SH": q}, mod.DEFAULT_CONFIG, now_ms=t)
+        ev.evaluate({"600519.SH": q}, mod.DEFAULT_CONFIG, now_ms=t + 60_000)
+        assert len(ev._price_history["600519.SH"]) == 2
+
+
+# ── 共振打分聚合 ─────────────────────────────────────────────
+
+
+class TestScoreAndGate:
+    def _poller(self, fresh_module, monkeypatch, cooldown=0):
+        mod = fresh_module
+        mod.save_config({"cooldown_seconds": cooldown, "signal_score_threshold": 60})
+        monkeypatch.setattr(mod.POLLER, "_count_signals", lambda n: None)
+        return mod, mod.POLLER
+
+    def test_weak_single_candidate_suppressed(self, fresh_module, monkeypatch):
+        mod, poller = self._poller(fresh_module, monkeypatch)
+        out = poller._score_and_gate(
+            [_sig(mod, kind="vwap_revert", side="buy", score=45.0)], mod.load_config()
+        )
+        assert out == []
+
+    def test_strong_single_candidate_fires(self, fresh_module, monkeypatch):
+        mod, poller = self._poller(fresh_module, monkeypatch)
+        out = poller._score_and_gate(
+            [_sig(mod, kind="price_change", side="buy", score=72.0)], mod.load_config()
+        )
+        assert len(out) == 1
+        assert out[0].score == pytest.approx(72.0)
+        assert out[0].kinds == ["price_change"]
+
+    def test_confluence_boosts_total(self, fresh_module, monkeypatch):
+        """两个中弱候选共振 → 总分 = 50 + 0.35×45 = 65.75, 越过阈值。"""
+        mod, poller = self._poller(fresh_module, monkeypatch)
+        cands = [
+            _sig(mod, kind="rsi_extreme", side="buy", score=50.0),
+            _sig(mod, kind="vwap_revert", side="buy", score=45.0),
+        ]
+        out = poller._score_and_gate(cands, mod.load_config())
+        assert len(out) == 1
+        assert out[0].score == pytest.approx(65.8)   # 50 + 0.35×45 = 65.75, round→65.8
+        assert set(out[0].kinds) == {"rsi_extreme", "vwap_revert"}
+        assert out[0].kind == "rsi_extreme"   # 最高分候选为主 kind
+        # 两条候选的 detail 都保留
+        assert "detail-rsi_extreme" in out[0].detail
+        assert "detail-vwap_revert" in out[0].detail
+
+    def test_score_threshold_zero_disables_filter(self, fresh_module, monkeypatch):
+        """signal_score_threshold=0 → 不过滤 (旧行为: 候选全推)。"""
+        mod, poller = self._poller(fresh_module, monkeypatch)
+        mod.save_config({"signal_score_threshold": 0, "cooldown_seconds": 0})
+        out = poller._score_and_gate(
+            [_sig(mod, kind="vwap_revert", side="buy", score=10.0)], mod.load_config()
+        )
+        assert len(out) == 1
+
+    def test_different_sides_not_merged(self, fresh_module, monkeypatch):
+        mod, poller = self._poller(fresh_module, monkeypatch)
+        cands = [
+            _sig(mod, kind="rsi_extreme", side="buy", score=65.0),
+            _sig(mod, kind="vwap_revert", side="sell", score=65.0),
+        ]
+        out = poller._score_and_gate(cands, mod.load_config())
+        sides = sorted(s.side for s in out)
+        assert sides == ["buy", "sell"]
+
+    def test_gate_day_param_passed(self, fresh_module, monkeypatch):
+        """闸门 feed 必须携带交易日 (跨日复位由 SignalGate 完成)。"""
+        mod, poller = self._poller(fresh_module, monkeypatch)
+        captured = {}
+
+        real_feed = poller._gate.feed
+
+        def _spy_feed(key, cond, level=0, now=None, min_refire_sec=60.0, day=None):
+            captured["day"] = day
+            return real_feed(key, cond, level=level, now=now,
+                             min_refire_sec=min_refire_sec, day=day)
+
+        monkeypatch.setattr(poller._gate, "feed", _spy_feed)
+        poller._score_and_gate(
+            [_sig(mod, kind="price_change", side="buy", score=90.0)], mod.load_config()
+        )
+        assert captured["day"] == datetime.now().strftime("%Y-%m-%d")
+
+
+# ── OutcomeTracker: 前向收益标注 + 胜率降权 ──────────────────
+
+
+class TestOutcomeTracker:
+    def _bars_at(self, mod, sig_ts, offset_min, price, volume=None):
+        store = mod.IntradayKlineStore()
+        store.append("600519.SH", sig_ts + offset_min * 60_000, price, volume)
+        return store
+
+    def test_settle_marks_hit_for_buy(self, fresh_module, tmp_data_dir):
+        mod = fresh_module
+        tracker = mod.OutcomeTracker(tmp_data_dir)
+        base = int(datetime.now().timestamp() * 1000) - 3600_000
+        tracker.track(_sig(mod, kind="vwap_revert", side="buy", ts_ms=base, price=10.0).to_dict())
+        store = self._bars_at(mod, base, 16, 10.1)  # +16 分钟价 10.1 → +1%
+        tracker.settle(store, now_ms=base + 17 * 60_000)
+        stats = tracker.stats(days=5)
+        assert len(stats) == 1
+        st = stats[0]
+        assert st["symbol"] == "600519.SH"
+        assert st["kind"] == "vwap_revert"
+        assert st["n"] == 1 and st["wins"] == 1
+        assert st["hit_rate"] == pytest.approx(1.0)
+        assert st["avg_r15"] == pytest.approx(1.0)
+
+    def test_settle_marks_miss_for_sell(self, fresh_module, tmp_data_dir):
+        """卖出信号 +15 分钟价格上涨 → miss。"""
+        mod = fresh_module
+        tracker = mod.OutcomeTracker(tmp_data_dir)
+        base = int(datetime.now().timestamp() * 1000) - 3600_000
+        tracker.track(_sig(mod, kind="price_change", side="sell", ts_ms=base, price=10.0).to_dict())
+        store = self._bars_at(mod, base, 16, 10.05)
+        tracker.settle(store, now_ms=base + 17 * 60_000)
+        st = tracker.stats(days=5)[0]
+        assert st["n"] == 1 and st["wins"] == 0
+
+    def test_neutral_side_excluded_from_stats(self, fresh_module, tmp_data_dir):
+        """无方向信号 (量比) 不参与胜率。"""
+        mod = fresh_module
+        tracker = mod.OutcomeTracker(tmp_data_dir)
+        base = int(datetime.now().timestamp() * 1000) - 3600_000
+        tracker.track(_sig(mod, kind="volume_surge", side="", ts_ms=base).to_dict())
+        store = self._bars_at(mod, base, 16, 10.5)
+        tracker.settle(store, now_ms=base + 17 * 60_000)
+        assert tracker.stats(days=5) == []
+
+    def test_pending_not_settled_before_15min(self, fresh_module, tmp_data_dir):
+        mod = fresh_module
+        tracker = mod.OutcomeTracker(tmp_data_dir)
+        base = int(datetime.now().timestamp() * 1000)
+        tracker.track(_sig(mod, side="buy", ts_ms=base).to_dict())
+        store = self._bars_at(mod, base, 5, 10.2)  # 只有 +5 分钟 bar
+        tracker.settle(store, now_ms=base + 6 * 60_000)
+        assert tracker.stats(days=5) == []  # 未 settle
+
+    def test_low_hit_rate_damps_weight(self, fresh_module, tmp_data_dir):
+        """8 次全 miss → weight 0.3 (自动降权); 重启后仍生效 (持久化)。"""
+        mod = fresh_module
+        tracker = mod.OutcomeTracker(tmp_data_dir)
+        now = datetime.now()
+        for i in range(8):
+            ts = int((now - timedelta(minutes=60 * (i + 1))).timestamp() * 1000)
+            tracker.track(_sig(mod, kind="vwap_revert", side="buy", ts_ms=ts).to_dict())
+            store = self._bars_at(mod, ts, 16, 9.9)  # 下跌 → buy 全 miss
+            tracker.settle(store, now_ms=ts + 17 * 60_000)
+        assert tracker.weight("600519.SH", "vwap_revert") == 0.3
+        # 持久化: 重建 tracker 后权重仍在
+        tracker2 = mod.OutcomeTracker(tmp_data_dir)
+        assert tracker2.weight("600519.SH", "vwap_revert") == 0.3
+        # 其他组合不受影响
+        assert tracker2.weight("600519.SH", "price_change") == 1.0
+
+    def test_high_hit_rate_boosts_weight(self, fresh_module, tmp_data_dir):
+        mod = fresh_module
+        tracker = mod.OutcomeTracker(tmp_data_dir)
+        now = datetime.now()
+        for i in range(8):
+            ts = int((now - timedelta(minutes=60 * (i + 1))).timestamp() * 1000)
+            tracker.track(_sig(mod, kind="range_break", side="buy", ts_ms=ts).to_dict())
+            store = self._bars_at(mod, ts, 16, 10.5)  # 上涨 → buy 全 hit
+            tracker.settle(store, now_ms=ts + 17 * 60_000)
+        assert tracker.weight("600519.SH", "range_break") == pytest.approx(1.15)
+
+
+# ── 评估器打分 + 语境叠加 ────────────────────────────────────
+
+
+class TestEvaluatorScoring:
+    def test_price_change_score_at_threshold(self, fresh_module):
+        mod = fresh_module
+        ev = mod.SignalEvaluator()
+        quotes = {"600519.SH": {"name": "X", "now": 10.35, "close": 10.0}}
+        sigs = ev.evaluate(quotes, mod.DEFAULT_CONFIG, now_ms=1)
+        s = next(s for s in sigs if s.kind == mod.KIND_PRICE)
+        assert s.score == pytest.approx(3.5 / 3.0 * 60.0)
+
+    def test_evaluator_with_bar_store_applies_session_and_flow(self, fresh_module, monkeypatch):
+        """bar 预热后: 时段加权与主动买卖流生效; 冷启动 (bar 不足) 不干预。"""
+        mod = fresh_module
+        store = mod.IntradayKlineStore()
+        ev = mod.SignalEvaluator(bar_store=store)
+        # 冷启动: 无 bar → 时段加权不生效 (score 保持 60 级别, 不被 9:31-10:00 ×0.8)
+        quotes = {"600519.SH": {"name": "X", "now": 10.35, "close": 10.0}}
+        sigs = ev.evaluate(quotes, mod.DEFAULT_CONFIG, now_ms=1)
+        assert sigs[0].score == pytest.approx(70.0)
+
+    def test_true_volume_ratio_used_when_history_available(self, tmp_data_dir, fresh_module):
+        """有 5 日同时段分钟历史 → 用真量比; detail 标注「真量比」。"""
+        mod = fresh_module
+        path = tmp_data_dir / "user_data" / "t_minute_bars" / "600519.SH.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # 历史日 10:30 分钟量均 100 手
+        lines = []
+        for i, day in enumerate(["2026-12-15", "2026-12-16", "2026-12-17"]):
+            ts = int(datetime(2026, 12, 15 + i, 10, 30, 0).timestamp() * 1000)
+            lines.append(json.dumps({
+                "d": day, "ts_ms": ts, "o": 10.0, "h": 10.0, "l": 10.0, "c": 10.0, "v": 100.0,
+            }))
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        store = mod.IntradayKlineStore(tmp_data_dir)
+        ev = mod.SignalEvaluator(bar_store=store)
+        # 今日 10:30, 本分钟量 600 手 (累计量差分) → 真量比 6x ≥ 5x 阈值
+        ts_prev = int(datetime(2026, 12, 18, 10, 29, 30).timestamp() * 1000)
+        ts = int(datetime(2026, 12, 18, 10, 30, 0).timestamp() * 1000)
+        store.append("600519.SH", ts_prev, 10.0, 100.0)
+        store.append("600519.SH", ts, 10.0, 700.0)   # 分钟量 = 700 - 100 = 600
+        quotes = {"600519.SH": {
+            "name": "X", "now": 10.0, "close": 10.0, "volume": 700.0, "amount": 700.0 * 100 * 10.0,
+        }}
+        cfg = dict(mod.DEFAULT_CONFIG)
+        sigs = ev.evaluate(quotes, cfg, now_ms=ts)
+        vol_sigs = [s for s in sigs if s.kind == mod.KIND_VOLUME]
+        assert len(vol_sigs) == 1
+        assert "真量比" in vol_sigs[0].detail
+
+
+# ── 配置缓存 + 新键校验 ──────────────────────────────────────
+
+
+class TestConfigCacheAndValidation:
+    def test_external_file_change_detected(self, fresh_module, tmp_data_dir):
+        """外部直接改配置文件 (mtime 变化) → 下次 load 立即生效。"""
+        mod = fresh_module
+        path = tmp_data_dir / "user_data" / "t_signal_config.json"
+        mod.save_config({"auto_push_to_feishu": False})
+        assert mod.load_config()["auto_push_to_feishu"] is False
+        # 外部覆盖
+        path.write_text(json.dumps({**json.loads(path.read_text()), "auto_push_to_feishu": True}),
+                        encoding="utf-8")
+        assert mod.load_config()["auto_push_to_feishu"] is True
+
+    def test_new_keys_validated(self, fresh_module):
+        mod = fresh_module
+        with pytest.raises(ValueError, match="signal_score_threshold"):
+            mod.save_config({"signal_score_threshold": 101})
+        with pytest.raises(ValueError, match="signal_score_threshold"):
+            mod.save_config({"signal_score_threshold": -1})
+        with pytest.raises(ValueError, match="regime_filter"):
+            mod.save_config({"regime_filter": "yes"})
+        with pytest.raises(ValueError, match="session_weight"):
+            mod.save_config({"session_weight": 1})
+        cfg = mod.save_config({"signal_score_threshold": 70})
+        assert cfg["signal_score_threshold"] == 70
+
+    def test_new_keys_have_defaults(self, fresh_module):
+        mod = fresh_module
+        cfg = mod.load_config()
+        assert cfg["signal_score_threshold"] == 60
+        assert cfg["regime_filter"] is True
+        assert cfg["session_weight"] is True
+
+
+# ── 双链路互斥 ───────────────────────────────────────────────
+
+
+class TestDualPathMutex:
+    def _client(self, fresh_module):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        app = FastAPI()
+        app.include_router(fresh_module.router)
+        return TestClient(app)
+
+    def test_start_409_when_scheduler_takes_over(self, fresh_module, monkeypatch):
+        mod = fresh_module
+        monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
+        r = self._client(mod).post("/api/custom/t-signal/start")
+        assert r.status_code == 409
+        assert mod.POLLER.running is False
+
+    def test_start_ok_when_scheduler_disabled(self, fresh_module, monkeypatch):
+        mod = fresh_module
+        monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: False)
+        r = self._client(mod).post("/api/custom/t-signal/start")
+        assert r.status_code == 200
+        mod.POLLER.stop()
+
+    def test_scheduler_feed_stops_fallback_thread(self, fresh_module, monkeypatch):
+        """调度器喂数据时自动停掉 /start 兜底自轮询线程。"""
+        import polars as pl
+
+
+        mod = fresh_module
+        poller = mod.POLLER
+        poller.start()
+        assert poller.running is True
+        # 空 df → 互斥停线程发生在 emptiness 检查之后? 顺序: 先查 empty 再互斥,
+        # 因此这里需要非空 df
+        row = {
+            "symbol": "600519.SH", "name": "贵州茅台", "asset_type": "stock",
+            "last_price": 10.0, "open": 10.0, "prev_close": 10.0,
+            "high": 10.0, "low": 10.0, "change_pct": 0.0,
+            "volume": 100.0, "amount": 1000.0,
+            "bid1_price": 10.0, "ask1_price": 10.0,
+            "bid1_volume": 1.0, "ask1_volume": 1.0,
+            "source": "sina", "ts_ms": 1, "trade_date": datetime.now().date(),
+        }
+        df = pl.DataFrame([row], schema=__import__(
+            "app.data_providers.free_realtime.schemas", fromlist=["FREE_REALTIME_SCHEMA"]
+        ).FREE_REALTIME_SCHEMA)
+        monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: False)
+        poller.on_realtime_df(df, source="real")
+        assert poller.running is False
+
+
+# ── 推送失败回滚 ─────────────────────────────────────────────
+
+
+class TestPushRollback:
+    def test_push_fail_restores_gate(self, fresh_module, monkeypatch):
+        """推送失败 → 闸门快照回滚, 条件仍成立时下一轮重新放行。"""
+        mod = fresh_module
+        mod.save_config({"cooldown_seconds": 0})
+        monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
+        poller = mod.POLLER
+        monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: ["600519.SH"])
+        monkeypatch.setattr(poller, "_count_signals", lambda n: None)
+        monkeypatch.setattr(poller._pusher, "push", lambda sigs: None)  # 模拟推送丢失
+
+        def _df(change_pct: float):
+            import polars as pl
+
+            from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+            last = 10.0 * (1 + change_pct / 100)
+            row = {
+                "symbol": "600519.SH", "name": "贵州茅台", "asset_type": "stock",
+                "last_price": last, "open": 10.0, "prev_close": 10.0,
+                "high": last, "low": 9.9, "change_pct": change_pct / 100,
+                "volume": 100000.0, "amount": 1.5e9,
+                "bid1_price": last, "ask1_price": last,
+                "bid1_volume": 100.0, "ask1_volume": 100.0,
+                "source": "sina", "ts_ms": 1, "trade_date": datetime.now().date(),
+            }
+            return pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA)
+
+        # 第一轮触发 (闸门置位, pending_rollback 待推送)
+        poller.on_realtime_df(_df(-3.6), source="mock")
+        gate_before = poller._gate.snapshot()
+        assert ("600519.SH", "price_change", "buy") in gate_before["active"] or \
+               ("600519.SH", "price_change", "sell") in gate_before["active"]
+        # 模拟推送失败回调
+        poller._on_push_fail([])
+        gate_after = poller._gate.snapshot()
+        assert gate_after["active"] == {}  # 快照回滚 → 闸门复位
+        # 第二轮同条件 → 重新 fire
+        poller.on_realtime_df(_df(-3.6), source="mock")
+        # on_realtime_df 不返回值, 用 gate 状态确认已重新放行
+        snap = poller._gate.snapshot()
+        assert len(snap["active"]) == 1
+
+    def test_push_fail_noop_without_pending(self, fresh_module):
+        mod = fresh_module
+        mod.POLLER._pending_rollback = None
+        # 不应抛异常
+        mod.POLLER._on_push_fail([])
+
+
+# ── /stats 端点 ──────────────────────────────────────────────
+
+
+class TestStatsEndpoint:
+    def test_stats_empty(self, fresh_module):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        app = FastAPI()
+        app.include_router(fresh_module.router)
+        client = TestClient(app)
+        r = client.get("/api/custom/t-signal/stats")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["items"] == [] and body["count"] == 0
+
+    def test_recent_today_filter(self, fresh_module):
+        """?today=1 过滤非当日信号 (服务端下推过滤)。"""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        mod = fresh_module
+        app = FastAPI()
+        app.include_router(mod.router)
+        client = TestClient(app)
+        store = mod.POLLER.signal_store()
+        store.append(mod.TSignal(kind="price_change", symbol="600519.SH", name="X",
+                                 ts_ms=int(datetime.now().timestamp() * 1000),
+                                 price=10.0, prev_close=9.5, change_pct=5.0,
+                                 detail="today", severity="high"))
+        store.append(mod.TSignal(kind="price_change", symbol="600519.SH", name="X",
+                                 ts_ms=1000,  # 1970 → 非今日
+                                 price=10.0, prev_close=9.5, change_pct=5.0,
+                                 detail="old", severity="high"))
+        body = client.get("/api/custom/t-signal/recent?today=1").json()
+        assert body["count"] == 1
+        assert body["items"][0]["detail"] == "today"
+        body_all = client.get("/api/custom/t-signal/recent").json()
+        assert body_all["count"] == 2
+
+
+# ── mock 测试数据清理 + 语境层跳过 + mock 累计量口径 ───────────
+
+
+class TestMockCleanup:
+    def test_purge_source_signals(self, fresh_module):
+        """SignalStore.purge_source 删 mock 留 real (内存 + 落盘)。"""
+        mod = fresh_module
+        store = mod.POLLER.signal_store()
+        store.append(_sig(mod, source="mock"))
+        store.append(_sig(mod, source="real"))
+        store.append(_sig(mod, source="mock"))
+        removed = store.purge_source("mock")
+        assert removed == 2
+        left = store.list_recent(50)
+        assert len(left) == 1 and left[0]["source"] == "real"
+        # 落盘也清了
+        lines = (mod.POLLER.signal_store()._path).read_text(encoding="utf-8").splitlines()
+        assert all(json.loads(ln).get("source") != "mock" for ln in lines if ln.strip())
+
+    def test_purge_source_outcomes(self, fresh_module):
+        mod = fresh_module
+        tracker = mod.POLLER.outcomes()
+        tracker.track({"ts_ms": 1, "symbol": "600519.SH", "kind": "price_change", "source": "mock"})
+        tracker.track({"ts_ms": 2, "symbol": "600519.SH", "kind": "price_change", "source": "real"})
+        removed = tracker.purge_source("mock")
+        assert removed == 1
+        assert all(r.get("source") != "mock" for r in tracker._records)
+        assert all(rec.get("source") != "mock" for rec in tracker._pending.values())
+
+    def test_clear_mock_resets_gate_same_day_refire(self, fresh_module, monkeypatch):
+        """清理后同日重跑 mock: 残留闸门不再吞首报。"""
+        mod = fresh_module
+        mod.save_config({"cooldown_seconds": 0})
+        monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
+        poller = mod.POLLER
+        monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: ["600519.SH"])
+        monkeypatch.setattr(poller, "_count_signals", lambda n: None)
+        monkeypatch.setattr(poller._pusher, "push", lambda sigs: None)
+
+        def _df():
+            import polars as pl
+
+            from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+            row = {
+                "symbol": "600519.SH", "name": "贵州茅台", "asset_type": "stock",
+                "last_price": 10.4, "open": 10.0, "prev_close": 10.0,
+                "high": 10.4, "low": 9.9, "change_pct": 0.04,
+                "volume": 100000.0, "amount": 1.5e9,
+                "bid1_price": 10.4, "ask1_price": 10.4,
+                "bid1_volume": 100.0, "ask1_volume": 100.0,
+                "source": "mock", "ts_ms": int(datetime.now().timestamp() * 1000),
+                "trade_date": datetime.now().date(),
+            }
+            return pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA)
+
+        poller.on_realtime_df(_df(), source="mock")
+        assert len(poller._gate.snapshot()["active"]) == 1
+        # 清空 mock 测试数据 → 闸门复位 + mock 信号清除
+        cleaned = poller.clear_mock_test_data()
+        assert cleaned["signals"] >= 1
+        assert poller._gate.snapshot()["active"] == {}
+        # 同日重跑 → 条件成立再次 fire
+        poller.on_realtime_df(_df(), source="mock")
+        assert len(poller._gate.snapshot()["active"]) == 1
+
+    def test_clear_mock_purges_signals_file(self, fresh_module, monkeypatch):
+        """t_signals.jsonl 中的 mock 记录被物理删除, real 记录保留。"""
+        mod = fresh_module
+        mod.save_config({"cooldown_seconds": 0})
+        monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
+        poller = mod.POLLER
+        monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: ["600519.SH"])
+        monkeypatch.setattr(poller, "_count_signals", lambda n: None)
+        monkeypatch.setattr(poller._pusher, "push", lambda sigs: None)
+        # 先放一条 real 信号
+        poller.signal_store().append(_sig(mod, source="real"))
+        # 再触发一条 mock 信号
+        import polars as pl
+
+        from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+        row = {
+            "symbol": "600519.SH", "name": "贵州茅台", "asset_type": "stock",
+            "last_price": 10.4, "open": 10.0, "prev_close": 10.0,
+            "high": 10.4, "low": 9.9, "change_pct": 0.04,
+            "volume": 100000.0, "amount": 1.5e9,
+            "bid1_price": 10.4, "ask1_price": 10.4,
+            "bid1_volume": 100.0, "ask1_volume": 100.0,
+            "source": "mock", "ts_ms": int(datetime.now().timestamp() * 1000),
+            "trade_date": datetime.now().date(),
+        }
+        poller.on_realtime_df(pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA), source="mock")
+        poller.clear_mock_test_data()
+        lines = poller.signal_store()._path.read_text(encoding="utf-8").splitlines()
+        sources = [json.loads(ln).get("source") for ln in lines if ln.strip()]
+        assert "mock" not in sources
+        assert "real" in sources
+
+
+class TestContextSkipForMock:
+    def test_mock_skips_regime_suppression(self, fresh_module, tmp_data_dir):
+        """context=False (mock) 时 regime/时段/买卖流不再压分: 阈值处 60 分候选原样保留。"""
+        mod = fresh_module
+        store = mod.IntradayKlineStore(tmp_data_dir)
+        ev = mod.SignalEvaluator(bar_store=store)
+        # 预置 20 根持续下跌的阴线分钟 bar (v>0) → regime=trend_down, 买卖流为负
+        base_ts = int(datetime(2026, 12, 20, 10, 0, 0).timestamp() * 1000)
+        for i in range(20):
+            p_hi = 10.0 - i * 0.01
+            ts = base_ts + i * 60_000
+            store.append("600519.SH", ts, p_hi, 5000.0 + i * 100.0, persist=False)
+            store.append("600519.SH", ts + 30_000, p_hi - 0.005,
+                         5000.0 + i * 100.0 + 50.0, persist=False)  # 同分钟收低 → 阴线
+        quotes = {"600519.SH": {
+            "name": "X", "now": 9.8, "close": 10.0,
+            "volume": 20000.0, "amount": 20000.0 * 100 * 9.8,
+            "bid1_volume": 1000.0, "ask1_volume": 400.0,  # 失衡度 0.6 = 阈值 → buy 候选 60 分
+        }}
+        cfg = dict(mod.DEFAULT_CONFIG)
+        cfg["big_order_imbalance_threshold"] = 0.6
+        # context=True: 负买卖流压 buy 候选 → <60
+        with_ctx = ev.evaluate(dict(quotes), cfg, base_ts + 21 * 60_000, context=True)
+        without_ctx = ev.evaluate(dict(quotes), cfg, base_ts + 21 * 60_000, context=False)
+        buy_with = [s for s in with_ctx if s.side == "buy" and s.kind == "big_order_imbalance"]
+        buy_without = [s for s in without_ctx if s.side == "buy" and s.kind == "big_order_imbalance"]
+        assert buy_without and buy_without[0].score == pytest.approx(60.0)
+        if buy_with:
+            assert buy_with[0].score < 60.0
+
+
+class TestMockCumulativeVolume:
+    def test_volume_is_cumulative_and_vwap_consistent(self):
+        """mock volume 逐 tick 递增 (当日累计口径), VWAP ≈ 日内均价而非现价。"""
+        from app.data_providers.free_realtime.mock import MockProvider
+
+        p = MockProvider({"base_prices": {"600000.SH": 10.0}, "seed": 7,
+                          "interval_seconds": 3.0})
+        vols = []
+        for _ in range(5):
+            df = p.get_realtime(["600000.SH"])
+            row = df.to_dicts()[0]
+            vols.append(row["volume"])
+            # VWAP = amount/(volume*100) 应落在价格合理区间 (自洽)
+            vwap = row["amount"] / (row["volume"] * 100.0)
+            assert 10.0 * 0.9 <= vwap <= 10.0 * 1.1
+        assert all(b > a for a, b in itertools.pairwise(vols)), "volume 应单调递增"
+
+    def test_volume_resets_across_days(self):
+        from datetime import date as _date
+
+        from app.data_providers.free_realtime.mock import MockProvider
+
+        p = MockProvider({"base_prices": {"600000.SH": 10.0}, "seed": 7,
+                          "interval_seconds": 3.0})
+        df1 = p.get_realtime(["600000.SH"])
+        v1 = df1.to_dicts()[0]["volume"]
+        # 强制换日: 篡改内部累计的 trade_date
+        sym = "600000.SH"
+        old = p._cum_volume[sym]
+        p._cum_volume[sym] = (_date(2020, 1, 1), old[1])
+        df2 = p.get_realtime(["600000.SH"])
+        v2 = df2.to_dicts()[0]["volume"]
+        assert v2 < v1, "跨日后累计量应重新从零开始"

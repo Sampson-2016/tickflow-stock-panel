@@ -3399,15 +3399,19 @@ export const api = {
       trading_hours_only: boolean
       auto_push_to_feishu: boolean
       strategies: string[]
+      signal_score_threshold: number
+      regime_filter: boolean
+      session_weight: boolean
     }>('/api/custom/t-signal/config'),
   tSignalPutConfig: (patch: Record<string, unknown>) =>
     request<Record<string, unknown>>('/api/custom/t-signal/config', {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),
-  tSignalRecent: (limit = 50, symbol?: string) => {
+  tSignalRecent: (limit = 50, symbol?: string, todayOnly = false) => {
     const params = new URLSearchParams({ limit: String(limit) })
     if (symbol) params.set('symbol', symbol)
+    if (todayOnly) params.set('today', '1')
     return request<{
       items: Array<{
         kind: 'price_change' | 'volume_surge' | 'big_order_imbalance' | 'vwap_revert' | 'rsi_extreme' | 'range_break'
@@ -3421,10 +3425,28 @@ export const api = {
         severity: 'high' | 'medium'
         side?: 'buy' | 'sell' | ''
         source?: string
+        score?: number
+        kinds?: string[]
       }>
       count: number
     }>(`/api/custom/t-signal/recent?${params.toString()}`)
   },
+  // 策略胜率统计 (信号后 +15 分钟方向命中 ±0.3% 记 hit; damped=已自动降权)
+  tSignalStats: (days = 5) =>
+    request<{
+      days: number
+      items: Array<{
+        symbol: string
+        kind: 'price_change' | 'volume_surge' | 'big_order_imbalance' | 'vwap_revert' | 'rsi_extreme' | 'range_break'
+        kind_label: string
+        n: number
+        wins: number
+        hit_rate: number | null
+        avg_r15: number | null
+        damped: boolean
+      }>
+      count: number
+    }>(`/api/custom/t-signal/stats?days=${days}`),
   tSignalListPositions: () =>
     request<{
       items: Array<{

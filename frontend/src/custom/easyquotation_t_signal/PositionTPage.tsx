@@ -22,6 +22,7 @@ import { AddPositionDialog } from './AddPositionDialog'
 import {
   tSignalApi,
   type TSignalConfig,
+  type TSignalStatItem,
 } from './api'
 
 const QK = ['t-signal'] as const
@@ -36,6 +37,7 @@ interface ConfigDraft {
   volume_ratio_threshold: string
   big_order_imbalance_threshold: string
   cooldown_seconds: string
+  signal_score_threshold: string
   strategies: string[]
 }
 const toDraft = (c: TSignalConfig): ConfigDraft => ({
@@ -43,6 +45,7 @@ const toDraft = (c: TSignalConfig): ConfigDraft => ({
   volume_ratio_threshold: String(c.volume_ratio_threshold),
   big_order_imbalance_threshold: String(Math.round(c.big_order_imbalance_threshold * 100)),
   cooldown_seconds: String(c.cooldown_seconds),
+  signal_score_threshold: String(c.signal_score_threshold ?? 60),
   strategies: [...(c.strategies ?? [])],
 })
 
@@ -75,6 +78,7 @@ function ConfigCard({ config }: { config: TSignalConfig }) {
       volume_ratio_threshold: Number(draft.volume_ratio_threshold),
       big_order_imbalance_threshold: Number(draft.big_order_imbalance_threshold) / 100,
       cooldown_seconds: Number(draft.cooldown_seconds),
+      signal_score_threshold: Number(draft.signal_score_threshold),
       strategies: draft.strategies,
     })
   }
@@ -151,6 +155,15 @@ function ConfigCard({ config }: { config: TSignalConfig }) {
             type="number" step="1" min="0" max="3600"
             value={draft.cooldown_seconds}
             onChange={(e) => setDraft({ ...draft, cooldown_seconds: e.target.value })}
+            className="mt-1 w-full bg-elevated border border-border rounded-btn px-2 py-1.5 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-accent"
+          />
+        </label>
+        <label className="block">
+          <span className="text-xs text-muted">共振评分阈值 (0-100, 0=不过滤)</span>
+          <input
+            type="number" step="5" min="0" max="100"
+            value={draft.signal_score_threshold}
+            onChange={(e) => setDraft({ ...draft, signal_score_threshold: e.target.value })}
             className="mt-1 w-full bg-elevated border border-border rounded-btn px-2 py-1.5 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-accent"
           />
         </label>
@@ -309,11 +322,17 @@ export function PositionTPage() {
   // 分时图轮询节奏：跟随免费实时行情调度器/测试页循环（与超买超卖页同口径），
   // 不再用 t-signal 全局轮询状态做门控
   const intradayRefetchMs = useFreeRealtimeIntradayRefetchMs()
-  // 今日信号列表（全部标的，real/mock 都含）；同时供分时图 B/S 标记取数
+  // 今日信号列表（全部标的，real/mock 都含；today=1 由服务端过滤当日，省流量）
   const signalsQ = useQuery({
     queryKey: signalsKey(),
-    queryFn: () => tSignalApi.recent(300),
+    queryFn: () => tSignalApi.recent(300, undefined, true),
     refetchInterval: intradayRefetchMs || 8000,
+  })
+  // 策略胜率统计（近 5 天，+15 分钟方向命中口径；60s 轮询一次即可）
+  const statsQ = useQuery({
+    queryKey: [...QK, 'stats'],
+    queryFn: () => tSignalApi.stats(5),
+    refetchInterval: 60_000,
   })
   const todaySignals = useMemo(() => {
     const today = new Date().toDateString()
@@ -474,6 +493,33 @@ export function PositionTPage() {
                       今日信号 ({todaySignals.length})
                     </h2>
                   </div>
+                  {/* 策略胜率 chips（近 5 天，+15 分钟方向命中；damped=已自动降权） */}
+                  {(statsQ.data?.items ?? []).filter((st) => st.n > 0).length > 0 && (
+                    <div className="px-4 py-1.5 border-b border-border flex flex-wrap gap-1.5 flex-shrink-0">
+                      {(statsQ.data?.items ?? [])
+                        .filter((st: TSignalStatItem) => st.n > 0)
+                        .slice(0, 6)
+                        .map((st) => (
+                          <span
+                            key={`${st.symbol}-${st.kind}`}
+                            title={`${st.symbol} · ${st.kind_label} · 近 5 天 ${st.n} 条有向信号 · 平均+15分钟收益 ${st.avg_r15 ?? '-'}%${st.damped ? ' · 已自动降权' : ''}`}
+                            className={`inline-flex items-center gap-1 px-1.5 rounded text-[10px] ${
+                              st.damped
+                                ? 'bg-muted/40 text-muted line-through'
+                                : (st.hit_rate ?? 0) >= 0.5
+                                  ? 'bg-up/10 text-up'
+                                  : 'bg-muted/30 text-secondary'
+                            }`}
+                          >
+                            {st.kind_label}
+                            <span className="font-mono">
+                              {st.hit_rate != null ? `${Math.round(st.hit_rate * 100)}%` : '-'}
+                            </span>
+                            <span className="text-muted">({st.n})</span>
+                          </span>
+                        ))}
+                    </div>
+                  )}
                   <div className="overflow-auto">
                     {todaySignals.length === 0 ? (
                       <div className="px-3 py-4 text-xs text-muted">今日暂无信号</div>
@@ -510,6 +556,19 @@ export function PositionTPage() {
                                 <span className="ml-1.5 px-1 rounded bg-muted/40 text-muted text-[10px]">
                                   {strategyLabel}
                                 </span>
+                                {/* 共振总分（聚合信号才有 score） */}
+                                {typeof s.score === 'number' && s.score > 0 && (
+                                  <span
+                                    className={`ml-1 px-1 rounded font-mono text-[10px] ${
+                                      s.score >= 80
+                                        ? 'bg-up/10 text-up'
+                                        : 'bg-accent/10 text-accent'
+                                    }`}
+                                    title={s.kinds?.length ? `共振策略: ${s.kinds.join(', ')}` : '共振总分'}
+                                  >
+                                    {Math.round(s.score)}分
+                                  </span>
+                                )}
                                 <span className="block text-muted truncate" title={s.detail}>{s.detail}</span>
                               </span>
                             </button>

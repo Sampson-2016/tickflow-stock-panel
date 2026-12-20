@@ -11,7 +11,6 @@ import json
 import sys
 import types
 from datetime import datetime
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -263,8 +262,9 @@ class TestOnRealtimeDf:
 
         captured: dict = {}
 
-        def _spy(quotes, cfg, now_ms):
+        def _spy(quotes, cfg, now_ms, context=True):
             captured.update(quotes)
+            captured["_context"] = context
             return []
 
         monkeypatch.setattr(poller._evaluator, "evaluate", _spy)
@@ -701,10 +701,10 @@ class TestMissingDependency:
         # 重新 import 模块
         if "app.custom.easyquotation_t_signal" in sys.modules:
             monkeypatch.delitem(sys.modules, "app.custom.easyquotation_t_signal")
-        import app.custom.easyquotation_t_signal as mod
-
         # 路由仍可注册
         from fastapi import FastAPI
+
+        import app.custom.easyquotation_t_signal as mod
         app = FastAPI()
         app.include_router(mod.router)
         # status 端点正常响应（不再有 easyquotation_installed 字段）

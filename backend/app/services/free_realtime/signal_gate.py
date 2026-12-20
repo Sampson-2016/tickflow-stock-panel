@@ -103,3 +103,10 @@ class SignalGate:
             self._active = dict(snap["active"])
             self._last_fire = dict(snap["last_fire"])
             self._day = snap.get("day")
+
+    def reset(self) -> None:
+        """清空全部状态 (测试数据清理): active/last_fire 全部作废,
+        下轮条件成立即重新走 fire。"""
+        with self._lock:
+            self._active.clear()
+            self._last_fire.clear()
