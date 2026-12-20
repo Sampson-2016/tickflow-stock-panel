@@ -823,6 +823,63 @@ export interface AbnormalWindowInfo {
   closeness: number
 }
 
+// ===== ZT Pool (涨停监控) =====
+
+/** 涨停/炸板/跌停池单行 — 口径见 docs/zt-pool-monitor.md */
+export interface ZtPoolRow {
+  /** 完整代码 (如 002045.SZ) */
+  symbol: string
+  code: string
+  name: string
+  /** 最新价 (元) */
+  price: number | null
+  /** 涨跌幅 (百分数制, 9.97 = 9.97%) */
+  change_pct: number | null
+  /** 成交额 (元) */
+  amount: number | null
+  float_mv: number | null
+  total_mv: number | null
+  /** 换手率 (百分数制) */
+  turnover: number | null
+  /** 封板资金 (元) */
+  seal_amount: number | null
+  first_seal_time: string | null
+  last_seal_time: string | null
+  /** 炸板次数 */
+  reopen_count: number | null
+  /** 连板数 (1=首板) */
+  boards: number | null
+  zt_days: number | null
+  zt_count: number | null
+  industry: string | null
+}
+
+export interface ZtPoolSummary {
+  zt_count: number
+  zb_count: number
+  dt_count: number
+  /** 封板率 = 涨停/(涨停+炸板), 小数制 */
+  seal_rate: number | null
+  /** 封单总额 (元) */
+  total_seal_amount: number
+  max_boards: number
+  /** 连板家数 (连板数≥2) */
+  lianban_count: number
+  /** 一字板家数 (首末封板时间均为 09:25:00) */
+  yizi_count: number
+}
+
+export interface ZtPoolResult {
+  /** 实际数据日期 (YYYYMMDD, 非交易日自动回退最近交易日) */
+  as_of: string
+  fetched_at: string
+  is_trading_time: boolean
+  degraded: boolean
+  failed_pools: string[]
+  summary: ZtPoolSummary
+  pools: { zt: ZtPoolRow[]; zb: ZtPoolRow[]; dt: ZtPoolRow[] }
+}
+
 export type AbnormalStatus = 'triggered' | 'edge' | 'watch'
 
 export interface AbnormalRow {
@@ -3133,6 +3190,12 @@ export const api = {
     request<AbnormalOverview>(
       `/api/abnormal/overview?min_closeness=${minCloseness}&limit=${limit}`,
     ),
+
+  // ===== ZT Pool (涨停监控, 盘中实时) =====
+  ztPool: (date?: string) => {
+    const qs = date ? `?date=${date.replace(/-/g, '')}` : ''
+    return request<ZtPoolResult>(`/api/zt-pool${qs}`)
+  },
 
   // ===== Monitor Rules (监控规则) =====
   monitorRulesList: () =>

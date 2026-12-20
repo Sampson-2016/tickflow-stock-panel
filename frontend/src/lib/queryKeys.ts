@@ -53,6 +53,8 @@ export const QK = {
   screenerKlineBatch:   (symbols: string) => ['screener-kline-batch', symbols] as const,
   marketSnapshot:       ['market-snapshot'] as const,
   limitLadder:          (asOf?: string) => ['limit-ladder', asOf] as const,
+  // 涨停监控 (盘中实时, 页面自轮询, 不进 SSE 失效列表)
+  ztPool:               (date?: string) => ['zt-pool', date ?? 'latest'] as const,
 
   // Backtest
   backtestStatus:       ['backtest-status'] as const,
