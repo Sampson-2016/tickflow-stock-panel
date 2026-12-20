@@ -60,6 +60,22 @@ THS_HEADERS: dict[str, str] = {
 }
 
 
+def _xq_cookie_from_env_file() -> str:
+    """从项目 .env 文件读雪球 cookie。
+
+    .env 由 pydantic Settings 加载, 不会导出到 os.environ, 而 LiveGateway
+    只读 os.getenv —— 这里兜底解析一次, 让用户只需在 .env 里配置即可。
+    """
+    try:
+        from dotenv import dotenv_values
+
+        from app.config import _ENV_FILE
+
+        return str(dotenv_values(_ENV_FILE, encoding="utf-8", interpolate=False).get(XQ_COOKIE_ENV) or "")
+    except Exception:
+        return ""
+
+
 class LiveGateway:
     """打真实源站的热榜网关。"""
 
@@ -69,7 +85,7 @@ class LiveGateway:
             follow_redirects=True,
             headers={"User-Agent": USER_AGENT},
         )
-        self._xq_cookie = (xq_cookie or os.getenv(XQ_COOKIE_ENV, "")).strip() or None
+        self._xq_cookie = (xq_cookie or os.getenv(XQ_COOKIE_ENV, "") or _xq_cookie_from_env_file()).strip() or None
         self._warnings: list[dict] = []
         #: 同花顺同一主机并发请求会被断连, 三个端点串行化 + 失败重试一次。
         self._ths_lock = asyncio.Lock()
@@ -153,9 +169,10 @@ class LiveGateway:
         if self._xq_cookie:
             headers["Cookie"] = self._xq_cookie
         # 雪球鉴权失败时返回 400 + JSON 错误体, 交给解析器产出可读原因(并提示 cookie)。
+        # type=12: 热门股榜; 只取前 8, 排名 8 以后的丢弃。
         payload = await self._get_json(
             XQ_HOT_ENDPOINT,
-            params={"size": 8, "_type": 10, "type": 10},
+            params={"page": 1, "size": 8, "_type": 12, "type": 12, "include": 1},
             headers=headers,
             allow_error_status=True,
         )
