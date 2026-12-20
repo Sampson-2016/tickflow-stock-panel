@@ -107,11 +107,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 时段加权: 早盘降分防噪音, 尾盘加分抓趋势
     "session_weight": True,
     # 同标的跨方向最小间隔 (秒): 买入/卖出信号互不共用闸门 key,
-    # 没有全局间隔时震荡行情会几分钟内买卖来回打脸; 0 = 关闭
-    "min_symbol_interval_sec": 300,
-    # 每标的每日信号预算: 做 T 手续费+滑点约 0.15~0.2% 单边,
-    # 高频信号收益覆盖不了成本; 0 = 不限
-    "max_daily_signals_per_symbol": 8,
+    # 没有全局间隔时震荡行情会几分钟内买卖来回打脸; 0 = 关闭。
+    # 默认 90s: 分批小仓位 T 需要响应速度, 60s 防抖之上略加保护
+    "min_symbol_interval_sec": 90,
+    # 每标的每日信号预算: 做T成本 (佣金+印花税+滑点) ~0.25% round trip,
+    # 用户分批小仓位多次 T 场景下放宽到 30; 0 = 不限
+    "max_daily_signals_per_symbol": 30,
 }
 
 # 字段白名单, PUT /config 时过滤未知字段 (fail-closed, 避免外部误传)
@@ -242,6 +243,7 @@ class TSignal:
     side: str = ""          # 操作倾向: "buy" 买入 / "sell" 卖出 / "" 无方向 (量比等)
     score: float = 0.0      # 共振打分: 0-100, 阈值处=60 (聚合信号为总分)
     kinds: list[str] = field(default_factory=list)  # 聚合信号: 参与共振的策略 kind 列表 (按分数降序)
+    gate_level: int = 0     # 恶化档位: 每再深一档 → 闸门升级重报 (分批 BS 场景); 0=无跨档
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -760,7 +762,9 @@ class SignalEvaluator:
                         if len(devs) >= self.VWAP_ADAPT_BARS and vwap > 0:
                             mean_d = sum(devs) / len(devs)
                             std_d = (sum((d - mean_d) ** 2 for d in devs) / len(devs)) ** 0.5
-                            vwap_th = max(vwap_th, round(1.5 * std_d, 2))
+                            # 封顶 2.5× 基准: 自适应阈值只放宽不失控,
+                            # 极端深跌 (如尾盘急杀 -4%+) 始终能触发, 不漏大机会
+                            vwap_th = max(vwap_th, min(round(1.5 * std_d, 2), vwap_th * 2.5))
                     except (TypeError, ValueError, ZeroDivisionError):
                         pass
                 if abs(dev_pct) >= vwap_th:
@@ -780,6 +784,9 @@ class SignalEvaluator:
                         severity=KIND_SEVERITY[KIND_VWAP_REVERT],
                         side="sell" if dev_pct > 0 else "buy",
                         score=_clamp(abs(dev_pct) / vwap_th * 60.0),
+                        # 每再深一个阈值宽度 → 闸门升级重报一次:
+                        # 持续深跌不再是"只报第一条", 分批建仓每档都有提示
+                        gate_level=max(1, int(abs(dev_pct) / vwap_th)),
                     ))
 
         # ── 5. RSI 极值反转 ──
@@ -807,6 +814,8 @@ class SignalEvaluator:
                     severity=KIND_SEVERITY[KIND_RSI_EXTREME],
                     side="buy" if rsi <= self.RSI_OVERSOLD else "sell",
                     score=_clamp(60.0 + overshoot * 3.0),
+                    # RSI 每再极端 5 点 → 升级重报 (持续超卖分批买的提示节奏)
+                    gate_level=max(1, int(overshoot / 5.0)),
                 ))
 
         # ── 6. 分时区间突破 ──
@@ -2041,6 +2050,8 @@ class TSignalPoller:
             if score_th > 0 and total < score_th:
                 continue
             detail = "；".join(c.detail for c in ranked[:2])
+            # 恶化档位取最高分候选的档位 (深一档 → 升级重报)
+            gate_level = max(c.gate_level for c in ranked)
             aggregated.append(TSignal(
                 kind=top.kind,
                 symbol=sym,
@@ -2055,6 +2066,7 @@ class TSignalPoller:
                 side=side,
                 score=total,
                 kinds=[c.kind for c in ranked],
+                gate_level=gate_level,
             ))
 
         # 边沿闸门 (替代纯时间冷却) + 落盘 + 胜率登记
@@ -2089,7 +2101,12 @@ class TSignalPoller:
         for s in gated:
             key = (s.symbol, s.kind, s.side)
             seen.add(key)
-            level = int(abs(s.change_pct) / threshold) if (s.kind == KIND_PRICE and threshold > 0) else 0
+            # 档位: 涨跌幅用自身阈值换算; vwap/rsi 等由候选自带 gate_level
+            # (持续深跌每深一档 → 升级重报, 支持分批小仓位 BS)
+            if s.kind == KIND_PRICE and threshold > 0:
+                level = int(abs(s.change_pct) / threshold)
+            else:
+                level = s.gate_level
             if self._gate.feed(key, True, level=level, min_refire_sec=cooldown, day=day):
                 accepted.append(s)
                 self._last_symbol_fire[s.symbol] = now_t

@@ -14,6 +14,7 @@ from __future__ import annotations
 import itertools
 import json
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -865,3 +866,64 @@ class TestMockSessionEnd:
         assert not df.is_empty()
         last = datetime.fromtimestamp(df["ts_ms"].max() / 1000, tz=tz)
         assert last.time() < datetime(2026, 1, 1, 15, 0).time()
+
+
+# ── vwap/rsi 档位升级重报 (分批 BS) ──────────────────────────
+
+
+class TestVwapEscalation:
+    def test_deepening_dip_refires_per_level(self, fresh_module, monkeypatch):
+        """持续深跌: 首次 fire → 同档静默 → 再深一档 escalate 重报。"""
+        mod = fresh_module
+        mod.save_config({"cooldown_seconds": 0, "min_symbol_interval_sec": 90,
+                         "max_daily_signals_per_symbol": 0, "signal_score_threshold": 0,
+                         "strategies": ["vwap_revert"]})
+        monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
+        poller = mod.POLLER
+        monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: ["600519.SH"])
+        monkeypatch.setattr(poller, "_count_signals", lambda n: None)
+        monkeypatch.setattr(poller._pusher, "push", lambda sigs: None)
+
+        def _row(price):
+            import polars as pl
+
+            from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+            now = datetime.now()
+            return pl.DataFrame([{
+                "symbol": "600519.SH", "name": "贵州茅台", "asset_type": "stock",
+                "last_price": price, "open": 10.0, "prev_close": 10.0,
+                "high": 10.0, "low": min(price, 9.7),
+                "change_pct": (price - 10.0) / 10.0,
+                "volume": 100000.0, "amount": 1.0e8,  # vwap = 10.0
+                "bid1_price": price, "ask1_price": price,
+                "bid1_volume": 100.0, "ask1_volume": 100.0,
+                "source": "mock", "ts_ms": int(now.timestamp() * 1000),
+                "trade_date": now.date(),
+            }], schema=FREE_REALTIME_SCHEMA)
+
+        poller.on_realtime_df(_row(9.82), source="mock")   # dev -1.8% → level 1 fire
+        assert len(poller.signal_store().list_recent(10)) == 1
+        poller.on_realtime_df(_row(9.83), source="mock")   # dev -1.7% → 同档静默
+        assert len(poller.signal_store().list_recent(10)) == 1
+        poller.on_realtime_df(_row(9.70), source="mock")   # dev -3.0% → level 2 escalate
+        recent = poller.signal_store().list_recent(10)
+        assert len(recent) == 2
+
+    def test_adaptive_threshold_capped(self, fresh_module):
+        """自适应阈值封顶 2.5× 基准: 极端深跌始终能出候选。"""
+        mod = fresh_module
+        store = mod.IntradayKlineStore(Path("/tmp/_unused_t_bars"))
+        ev = mod.SignalEvaluator(bar_store=store)
+        base_ts = int(datetime(2026, 12, 20, 10, 0, 0).timestamp() * 1000)
+        # 30 根剧烈震荡的 bar → std 大, 自适应阈值会想突破 2.5× 封顶
+        for i in range(30):
+            p = 10.0 + (0.5 if i % 2 else -0.5)
+            store.append("600519.SH", base_ts + i * 60_000, p, 5000.0, persist=False)
+        quotes = {"600519.SH": {
+            "name": "X", "now": 9.55, "close": 10.0,
+            "volume": 20000.0, "amount": 20000.0 * 100 * 10.0,  # vwap=10.0, dev -4.5%
+        }}
+        cfg = dict(mod.DEFAULT_CONFIG)
+        sigs = ev.evaluate(dict(quotes), cfg, base_ts + 31 * 60_000, context=False)
+        vwap = [s for s in sigs if s.kind == "vwap_revert" and s.side == "buy"]
+        assert vwap, "极端深跌必须产生候选 (阈值封顶生效)"

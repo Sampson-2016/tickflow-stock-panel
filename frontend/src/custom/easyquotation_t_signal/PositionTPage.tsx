@@ -38,6 +38,8 @@ interface ConfigDraft {
   big_order_imbalance_threshold: string
   cooldown_seconds: string
   signal_score_threshold: string
+  min_symbol_interval_sec: string
+  max_daily_signals_per_symbol: string
   strategies: string[]
 }
 const toDraft = (c: TSignalConfig): ConfigDraft => ({
@@ -46,6 +48,8 @@ const toDraft = (c: TSignalConfig): ConfigDraft => ({
   big_order_imbalance_threshold: String(Math.round(c.big_order_imbalance_threshold * 100)),
   cooldown_seconds: String(c.cooldown_seconds),
   signal_score_threshold: String(c.signal_score_threshold ?? 60),
+  min_symbol_interval_sec: String(c.min_symbol_interval_sec ?? 90),
+  max_daily_signals_per_symbol: String(c.max_daily_signals_per_symbol ?? 30),
   strategies: [...(c.strategies ?? [])],
 })
 
@@ -79,6 +83,8 @@ function ConfigCard({ config }: { config: TSignalConfig }) {
       big_order_imbalance_threshold: Number(draft.big_order_imbalance_threshold) / 100,
       cooldown_seconds: Number(draft.cooldown_seconds),
       signal_score_threshold: Number(draft.signal_score_threshold),
+      min_symbol_interval_sec: Number(draft.min_symbol_interval_sec),
+      max_daily_signals_per_symbol: Number(draft.max_daily_signals_per_symbol),
       strategies: draft.strategies,
     })
   }
@@ -164,6 +170,24 @@ function ConfigCard({ config }: { config: TSignalConfig }) {
             type="number" step="5" min="0" max="100"
             value={draft.signal_score_threshold}
             onChange={(e) => setDraft({ ...draft, signal_score_threshold: e.target.value })}
+            className="mt-1 w-full bg-elevated border border-border rounded-btn px-2 py-1.5 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-accent"
+          />
+        </label>
+        <label className="block">
+          <span className="text-xs text-muted">信号最小间隔 (秒, 同标的买卖都算)</span>
+          <input
+            type="number" step="10" min="0" max="1800"
+            value={draft.min_symbol_interval_sec}
+            onChange={(e) => setDraft({ ...draft, min_symbol_interval_sec: e.target.value })}
+            className="mt-1 w-full bg-elevated border border-border rounded-btn px-2 py-1.5 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-accent"
+          />
+        </label>
+        <label className="block">
+          <span className="text-xs text-muted">日信号预算 (每标的/天, 0=不限)</span>
+          <input
+            type="number" step="1" min="0" max="200"
+            value={draft.max_daily_signals_per_symbol}
+            onChange={(e) => setDraft({ ...draft, max_daily_signals_per_symbol: e.target.value })}
             className="mt-1 w-full bg-elevated border border-border rounded-btn px-2 py-1.5 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-accent"
           />
         </label>

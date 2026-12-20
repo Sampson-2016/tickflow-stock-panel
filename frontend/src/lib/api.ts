@@ -3402,6 +3402,8 @@ export const api = {
       signal_score_threshold: number
       regime_filter: boolean
       session_weight: boolean
+      min_symbol_interval_sec: number
+      max_daily_signals_per_symbol: number
     }>('/api/custom/t-signal/config'),
   tSignalPutConfig: (patch: Record<string, unknown>) =>
     request<Record<string, unknown>>('/api/custom/t-signal/config', {
