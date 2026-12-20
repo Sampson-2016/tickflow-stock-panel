@@ -13,10 +13,19 @@ import {
   FULL_DAY_TIMES_WITH_CALL,
   intradayAreaStyle,
   intradayGrids,
-  minuteDatetimeToMs,
   volItemStyle,
 } from '@/lib/intraday-chart'
 import { useChartTheme, type ChartTheme } from '@/lib/theme'
+import {
+  beijingMinutesOfDay,
+  categoryAxis,
+  compressMinute,
+  decompressMinute,
+  marketOf,
+  tickSpec,
+  type Market,
+  type MarketSpec,
+} from '@/lib/tradingSessions'
 
 type YMode = 'adaptive' | 'limit'
 
@@ -71,6 +80,9 @@ interface Props {
    *  用于 RealtimeStore tick 路径（mock/实时盘中增量生成），避免 areaStyle 把 9:30 一直拉到 14:57。
    *  默认 false（历史落库完整分时K，用全日时间轴）。 */
   tickMode?: boolean
+  /** 标的代码（决定市场交易时段轴：A股/港股午休与收盘时间不同）。
+   *  缺省按 A股处理（指数页等无 symbol 场景）。 */
+  symbol?: string
 }
 
 const MARK_BUY = '#F04438'
@@ -149,13 +161,15 @@ function getLimitPrices(prevClose: number, priceLimit?: PriceLimitInfo): {
 }
 
 /**
- * tick 模式：用 type:'time' 轴 + [timestamp, value] 二元组数据。
+ * tick 模式：用压缩交易分钟 value 轴 + [x, value] 二元组数据。
  *
  * 为什么不能用 category 轴：category 轴把 data 数组的元素数等分到轴宽度，
  * 单个点会被画成贯穿整条 x 轴的横线（即使 closes 数组其余位置是 null 也一样）。
  *
- * time 轴按真实时间戳定位点位置，单点就是单点，新 tick 进来后从左往右逐步增长，
- * 符合分时图"按频率逐步生成"的需求。
+ * 为什么不能用 type:'time' 轴：time 轴按钟面时间线性铺开，A股 11:30-13:00 /
+ * 港股 12:00-13:00 午休段会占横向空白（东财等主流软件都把这段折叠掉）。
+ * 这里把每个点映射到「已交易分钟」位置（compressMinute），午休自动折叠，
+ * 且同一套轴天然支持 A股/港股不同交易时段（见 tradingSessions.ts）。
  */
 function buildTickOption(
   data: MinuteKlineRow[],
@@ -165,23 +179,23 @@ function buildTickOption(
   areaColor: string,
   _yMode: YMode,
   ct: ChartTheme,
+  spec: MarketSpec,
   _priceLimit?: PriceLimitInfo,
   _showLimitLines = true,
   showAvgLine = true,
   priceLines: Props['priceLines'] = [],
-  showCallAuction = true,
   tradeMarks: IntradayTradeMark[] = [],
 ): EChartsOption {
-  // closePairs/avgPairs/volPairs 的时间戳与 xAxis min/max（Date.UTC 构造的当日
-  // 北京 09:15/09:30）对齐，详见 minuteDatetimeToMs
+  // 每个点映射到压缩交易分钟位置（午休/非交易段折叠到段边界）
+  const xs = data.map((row) => compressMinute(beijingMinutesOfDay(row.datetime), spec))
   const closePairs: [number, number][] = []
   const avgPairs: [number, number][] = []
   const volPairs: [number, number][] = []
   for (let i = 0; i < data.length; i++) {
-    const ms = minuteDatetimeToMs(data[i].datetime)
-    closePairs.push([ms, data[i].close])
-    avgPairs.push([ms, avgPrices[i]])
-    volPairs.push([ms, data[i].volume])
+    const x = xs[i]
+    closePairs.push([x, data[i].close])
+    avgPairs.push([x, avgPrices[i]])
+    volPairs.push([x, data[i].volume])
   }
 
   // Y 轴范围: 有昨收时按「日内最小涨跌幅-1% ~ 最大涨跌幅+1%」(含 0% 昨收基准线),
@@ -267,8 +281,11 @@ function buildTickOption(
       itemStyle: { color: volItemStyle(data[i].close, data[i].open) },
     })),
   })
-  // T 信号 B/S 标记 (time 轴直接用 ts_ms 定位)
-  series.push(...tradeMarkSeries(tradeMarks, (ts) => ts))
+  // T 信号 B/S 标记: ts_ms → 压缩交易分钟定位
+  series.push(...tradeMarkSeries(tradeMarks, (ts) => {
+    const d = new Date(ts)
+    return compressMinute(d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60, spec)
+  }))
 
   return {
     backgroundColor: 'transparent',
@@ -280,57 +297,44 @@ function buildTickOption(
     grid: intradayGrids(),
     xAxis: [
       {
-        type: 'time',
-        // x 轴范围：showCallAuction 时从 9:15 开始（含集合竞价），否则从 9:30 开始
-        min: (() => {
-          const d = new Date()
-          d.setHours(9, showCallAuction ? 15 : 30, 0, 0)
-          return d.getTime()
-        })(),
-        max: (() => { const d = new Date(); d.setHours(15, 0, 0, 0); return d.getTime() })(),
-        // 关键时间刻度：9:15 竞价 / 9:30 开盘 / 10:30 / 11:30 午休 / 13:00 午续 / 14:00 / 15:00 收盘
+        // 压缩交易分钟轴: 午休/非交易段折叠, 刻度固定在交易时段关键位置
+        type: 'value',
+        min: 0,
+        max: spec.total,
+        // 关键时间刻度: A股 9:15竞价/9:30/10:30/11:30|13:00/14:00/15:00;
+        // 港股 9:30/10:30/12:00|13:00/14:00/15:00/16:00 (见 tradingSessions.ts)
         // @ts-expect-error customValues 为 ECharts 5.5 运行时特性, 类型定义尚未收录
-        customValues: (() => {
-          const mk = (h: number, m: number) => {
-            const d = new Date(); d.setHours(h, m, 0, 0); return d.getTime()
-          }
-          const ticks = [mk(9, 30), mk(10, 30), mk(11, 30), mk(13, 0), mk(14, 0), mk(15, 0)]
-          return showCallAuction ? [mk(9, 15), ...ticks] : ticks
-        })(),
+        customValues: Object.keys(spec.ticks).map(Number).sort((a, b) => a - b),
         axisPointer: {
           show: true,
           lineStyle: dashedCrosshairStyle(ct.crosshair),
-          label: crosshairLabelStyle(ct.tooltipBg, ct.tooltipBorder, ct.tooltipText),
+          label: {
+            ...crosshairLabelStyle(ct.tooltipBg, ct.tooltipBorder, ct.tooltipText),
+            formatter: (params: any) => {
+              const v = params?.value
+              if (typeof v !== 'number' || !Number.isFinite(v)) return ''
+              return decompressMinute(v, spec)
+            },
+          },
         },
         axisLine: { show: false },
         axisLabel: {
           color: ct.text,
           fontSize: 10,
           fontFamily: 'JetBrains Mono, monospace',
-          formatter: (params: any) => {
-            // 防御 NaN/undefined：空数据或 hover 在数据外时 params.value 可能为 NaN
-            // new Date(NaN) 是 Invalid Date，getHours() 返回 NaN，会渲染成 "NaN:NaN"
-            const v = params?.value
-            if (typeof v !== 'number' || !Number.isFinite(v)) return ''
-            const d = new Date(v)
-            const h = String(d.getHours()).padStart(2, '0')
-            const m = String(d.getMinutes()).padStart(2, '0')
-            if (h === 'NaN' || m === 'NaN') return ''
-            return `${h}:${m}`
+          formatter: (v: any) => {
+            const n = typeof v === 'number' ? v : Number(v?.value)
+            return Number.isFinite(n) ? (spec.ticks[n] ?? '') : ''
           },
         },
         axisTick: { show: false },
         splitLine: { show: true, lineStyle: { color: ct.grid } },
       },
       {
-        type: 'time',
+        type: 'value',
         gridIndex: 1,
-        min: (() => {
-          const d = new Date()
-          d.setHours(9, showCallAuction ? 15 : 30, 0, 0)
-          return d.getTime()
-        })(),
-        max: (() => { const d = new Date(); d.setHours(15, 0, 0, 0); return d.getTime() })(),
+        min: 0,
+        max: spec.total,
         axisLine: { show: false },
         axisLabel: { show: false },
         axisTick: { show: false },
@@ -423,11 +427,11 @@ function buildTickOption(
   }
 }
 
-function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgPrices: number[], lineColor: string, areaColor: string, yMode: YMode, ct: ChartTheme, priceLimit?: PriceLimitInfo, showLimitLines = true, showAvgLine = true, priceLines: Props['priceLines'] = [], times: string[] = FULL_DAY_TIMES, tickMode: boolean = false, currentPrice?: number, tradeMarks?: IntradayTradeMark[]): EChartsOption {
+function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgPrices: number[], lineColor: string, areaColor: string, yMode: YMode, ct: ChartTheme, priceLimit?: PriceLimitInfo, showLimitLines = true, showAvgLine = true, priceLines: Props['priceLines'] = [], times: string[] = FULL_DAY_TIMES, tickMode: boolean = false, currentPrice?: number, tradeMarks?: IntradayTradeMark[], market: Market = 'CN'): EChartsOption {
   if (tickMode) {
     // 从 times 推断 showCallAuction：times[0] === "09:15" 表示含集合竞价段
     const showCallAuction = times.length > 0 && times[0] === '09:15'
-    return buildTickOption(data, prevClose, avgPrices, lineColor, areaColor, yMode, ct, priceLimit, showLimitLines, showAvgLine, priceLines, showCallAuction, tradeMarks)
+    return buildTickOption(data, prevClose, avgPrices, lineColor, areaColor, yMode, ct, tickSpec(market, showCallAuction), priceLimit, showLimitLines, showAvgLine, priceLines, tradeMarks)
   }
   // 将数据映射到全天时间轴上的正确位置
   const timeIndexMap = new Map(times.map((t, i) => [t, i]))
@@ -516,13 +520,9 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
     }
   }
 
-  // x 轴标签：根据是否含竞价段计算索引
-  // 默认（不含竞价）：9:30(idx 0), 10:30(60), 11:30/13:00(120), 14:00(181), 15:00(241)
-  // 含竞价：9:15(idx 0), 9:30(15), 10:30(75), 11:30/13:00(135), 14:00(196), 15:00(256)
-  const hasCall = times.length > FULL_DAY_TIMES.length
-  const xAxisLabelMap: Record<number, string> = hasCall
-    ? { 0: '9:15', 15: '9:30', 75: '10:30', 135: '11:30/13:00', 196: '14:00', 256: '15:00' }
-    : { 0: '9:30', 60: '10:30', 120: '11:30/13:00', 181: '14:00', 241: '15:00' }
+  // x 轴标签：按市场交易时段生成槽位刻度（类目轴槽位为连续交易分钟，
+  // 午休段不占位——11:30 与 13:00 相邻槽位合并标注；港股 12:00/13:00 同理）
+  const xAxisLabelMap = categoryAxis(market, times[0] === '09:15').tickLabels
   const xAxisLabelFormatter = (_value: string, idx: number) => {
     return xAxisLabelMap[idx] ?? ''
   }
@@ -726,6 +726,7 @@ export function EChartsIntraday({
   showAvgLine = true,
   tickMode = false,
   tradeMarks,
+  symbol,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<ECharts | null>(null)
@@ -745,6 +746,8 @@ export function EChartsIntraday({
   onPriceDoubleClickRef.current = onPriceDoubleClick
   // 全日索引 → 数据数组索引 的映射 (ref 避免重建 chart)
   const fullDayToDataIdx = useRef<Map<number, number>>(new Map())
+  // tick 模式 hover 用: 每行的压缩交易分钟位置 (ref 避免重建 chart)
+  const rowXsRef = useRef<number[]>([])
 
   const [infoIdx, setInfoIdx] = useState(data.length - 1)
   const [yMode, setYMode] = useState<YMode>('adaptive')
@@ -752,10 +755,17 @@ export function EChartsIntraday({
   const [showCallAuction, setShowCallAuction] = useState(true)
   const ct = useChartTheme()
   const avgPrices = useMemo(() => computeIntradayAverage(data), [data])
-  // times = 全日时间轴（240 个分钟点）。tick 模式下也用全日时间轴，
+  // 市场交易时段轴: 港股 9:30-12:00/13:00-16:00, 其余按 A股 (含可选竞价段)
+  const market = marketOf(symbol)
+  // times = 全日时间轴（连续交易分钟槽位, 午休不占位）。tick 模式下也用全日时间轴，
   // 让 closes 数组中"未发生分钟点"保持 null，配合 connectNulls:false + areaStyle:undefined，
   // echarts 只画已发生的点，新数据从左往右逐步增长。
-  const times = showCallAuction ? FULL_DAY_TIMES_WITH_CALL : FULL_DAY_TIMES
+  const times = useMemo(
+    () => (market === 'HK'
+      ? categoryAxis('HK', false).times
+      : (showCallAuction ? FULL_DAY_TIMES_WITH_CALL : FULL_DAY_TIMES)),
+    [market, showCallAuction],
+  )
 
   // 分时线颜色：基于最新价 vs 昨收
   const lastClose = data.length > 0 ? data[data.length - 1].close : null
@@ -803,13 +813,14 @@ export function EChartsIntraday({
           if (val == null) continue
           const d = dataRef.current
           if (tickModeRef.current) {
-            // time 轴（tick 模式）：info.value 是毫秒时间戳而非 category 索引，
-            // 按时间戳找最近的数据行（数据 ≤ 全天分钟数，线性扫描即可）
+            // 压缩交易分钟轴：info.value 是压缩位置而非毫秒时间戳，
+            // 按「已交易分钟」找最近的数据行（数据 ≤ 全天分钟数，线性扫描即可）
             if (typeof val !== 'number' || !Number.isFinite(val)) continue
+            const xs = rowXsRef.current
             let nearest = -1
             let nearestDiff = Infinity
-            for (let i = 0; i < d.length; i++) {
-              const diff = Math.abs(minuteDatetimeToMs(d[i].datetime) - val)
+            for (let i = 0; i < xs.length; i++) {
+              const diff = Math.abs(xs[i] - val)
               if (diff < nearestDiff) {
                 nearestDiff = diff
                 nearest = i
@@ -852,6 +863,9 @@ export function EChartsIntraday({
     }
 
     if (data.length > 0) {
+      // tick 模式 hover 用: 每行的压缩交易分钟位置（与 buildTickOption 同口径）
+      const spec = tickSpec(market, times[0] === '09:15')
+      rowXsRef.current = data.map((row) => compressMinute(beijingMinutesOfDay(row.datetime), spec))
       // 构建全日索引 → 数据索引 的映射（基于当前 times 数组）
       const timeIndexMap = new Map(times.map((t, i) => [t, i]))
       const mapping = new Map<number, number>()
@@ -864,11 +878,11 @@ export function EChartsIntraday({
       }
       fullDayToDataIdx.current = mapping
 
-      chart.setOption(buildOption(data, prevClose, avgPrices, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, showAvgLine, priceLines, times, tickMode, currentPrice, tradeMarks), true)
+      chart.setOption(buildOption(data, prevClose, avgPrices, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, showAvgLine, priceLines, times, tickMode, currentPrice, tradeMarks, market), true)
     } else {
       chart.clear()
     }
-  }, [data, prevClose, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, showAvgLine, priceLines, times, tickMode, currentPrice, tradeMarks])
+  }, [data, prevClose, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, showAvgLine, priceLines, times, tickMode, currentPrice, tradeMarks, market])
 
   useEffect(() => {
     return () => {

@@ -196,6 +196,7 @@ export function StockIntradayChart({
             height={isMock ? height - 22 : height}
             prevClose={tickPrevClose}
             date={date}
+            symbol={symbol}
             onPriceHover={onPriceHover}
             onPriceDoubleClick={onPriceDoubleClick}
             currentPrice={currentPrice}
@@ -271,6 +272,7 @@ export function StockIntradayChart({
           height={height}
           prevClose={prevClose}
           date={date}
+          symbol={symbol}
           priceLimit={minute.data?.price_limit ?? undefined}
           onPriceHover={onPriceHover}
           onPriceDoubleClick={onPriceDoubleClick}

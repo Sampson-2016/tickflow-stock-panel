@@ -186,9 +186,30 @@ class MockProvider(FreeRealtimeProvider):
         except ValueError:
             return None
 
-    def _session_end_time(self) -> dt_time:
-        """虚拟交易日收盘时刻 (config end_time, 默认 15:00 A 股收盘)。"""
-        return _parse_start_time(self._config.get("end_time")) or dt_time(15, 0)
+    def _session_end_time(self, symbols: list[str] | None = None) -> dt_time:
+        """虚拟交易日收盘时刻 (config end_time 优先; 默认按市场: 全港股 16:00, 其余 15:00)。"""
+        explicit = _parse_start_time(self._config.get("end_time"))
+        if explicit is not None:
+            return explicit
+        if symbols and all(str(s).strip().upper().endswith(".HK") for s in symbols):
+            return dt_time(16, 0)
+        return dt_time(15, 0)
+
+    def _skip_lunch(self, symbols: list[str]) -> None:
+        """虚拟时钟跳过午休: A股 11:30-13:00 / 港股 12:00-13:00 无成交。
+
+        混合标的取共同静默窗口 12:00-13:00, 避免吞掉港股 11:30-12:00 的行情。
+        跳过后午休不再以真实时间速度空转 (回放模式 11:30 后直接衔接 13:00)。
+        """
+        if self._mock_clock is None:
+            return
+        t = self._mock_clock.time()
+        has_hk = any(str(s).strip().upper().endswith(".HK") for s in symbols)
+        lunch_start = dt_time(12, 0) if has_hk else dt_time(11, 30)
+        if lunch_start <= t < dt_time(13, 0):
+            self._mock_clock = self._mock_clock.replace(
+                hour=13, minute=0, second=0, microsecond=0
+            )
 
     def mock_clock(self) -> datetime | None:
         """当前虚拟时钟；None 表示使用真实时间。"""
@@ -238,7 +259,7 @@ class MockProvider(FreeRealtimeProvider):
 
         # 钳制到虚拟交易日收盘: 越过 end_time 后 get_realtime 会置收盘标志并
         # 停止推进时钟, 回放 while 循环依赖时钟推进, 不钳会死循环
-        end_t = self._session_end_time()
+        end_t = self._session_end_time(symbols)
         end_dt = from_dt.replace(hour=end_t.hour, minute=end_t.minute,
                                  second=0, microsecond=0)
         if end_dt > from_dt and to_dt > end_dt:
@@ -303,8 +324,9 @@ class MockProvider(FreeRealtimeProvider):
                 return empty_realtime_df()
             base = float(self._config.get("interval_seconds", 1.0))
             self._mock_clock = self._mock_clock + timedelta(seconds=base)
+            self._skip_lunch(symbols)
             now = self._mock_clock
-            if now.time() >= self._session_end_time():
+            if now.time() >= self._session_end_time(symbols):
                 self._session_ended = True
                 return empty_realtime_df()
         ts_ms = int(now.timestamp() * 1000)

@@ -13,6 +13,11 @@ import { CanvasRenderer } from 'echarts/renderers'
 import type { TSignalItem } from './api'
 import type { IntradayBar } from './api'
 import { T_SIGNAL_KIND_LABELS } from './api'
+import {
+  compressMinute,
+  marketOf,
+  tickSpec,
+} from '@/lib/tradingSessions'
 
 echarts.use([
   LineChart, ScatterChart, BarChart,
@@ -27,6 +32,8 @@ interface Props {
   prevClose?: number                   // 昨收 (画 0 轴基准线)
   height?: number
   dataStatus?: 'ok' | 'failed' | 'never'  // 拉取状态: 决定空态文案
+  /** 标的代码 (决定市场交易时段轴: A股/港股午休与收盘时间不同), 缺省按 A股 */
+  symbol?: string
 }
 
 // 信号 → marker 样式 (颜色按 kind; 形状: 涨三角/跌菱形/菱形/圆)
@@ -66,14 +73,20 @@ function markerFor(s: TSignalItem) {
   }
 }
 
-export function IntradayTChart({ bars, signals, prevClose, height = 360, dataStatus = 'never' }: Props) {
+export function IntradayTChart({ bars, signals, prevClose, height = 360, dataStatus = 'never', symbol }: Props) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const chartRef = useRef<echarts.ECharts | null>(null)
 
   const option = useMemo(() => {
-    // x 轴用 ts_ms (数值), 但格式化显示 HH:MM
-    const lineData = bars.map(b => [b.ts_ms, b.price])
-    const volData = bars.map(b => [b.ts_ms, b.volume ?? 0])
+    // x 轴 = 压缩交易分钟 (午休/非交易段折叠到段边界, 不占横向空间),
+    // A股/港股交易时段见 tradingSessions.ts
+    const spec = tickSpec(marketOf(symbol), false)
+    const toX = (ts: number) => {
+      const d = new Date(ts)
+      return compressMinute(d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60, spec)
+    }
+    const lineData = bars.map(b => [toX(b.ts_ms), b.price])
+    const volData = bars.map(b => [toX(b.ts_ms), b.volume ?? 0])
 
     // signals: ts → marker (同一 ts 多个信号合并)
     const markersByTs: Record<number, TSignalItem[]> = {}
@@ -86,7 +99,7 @@ export function IntradayTChart({ bars, signals, prevClose, height = 360, dataSta
       const lineParts = items.map(i => `• ${T_SIGNAL_KIND_LABELS[i.kind]}: ${i.detail}`).join('\n')
       return {
         name: allKinds,
-        value: [Number(ts), first.price],
+        value: [toX(Number(ts)), first.price],
         ...markerFor(first),
         tooltip: {
           formatter: () =>
@@ -98,8 +111,7 @@ export function IntradayTChart({ bars, signals, prevClose, height = 360, dataSta
       }
     })
 
-    const xMin = bars.length > 0 ? bars[0].ts_ms : undefined
-    const xMax = bars.length > 0 ? bars[bars.length - 1].ts_ms : undefined
+    const xTickPositions = Object.keys(spec.ticks).map(Number).sort((a, b) => a - b)
 
     return {
       animation: false,
@@ -118,27 +130,28 @@ export function IntradayTChart({ bars, signals, prevClose, height = 360, dataSta
       ],
       xAxis: [
         {
-          type: 'time',
-          min: xMin,
-          max: xMax,
+          // 压缩交易分钟轴: 刻度固定在交易时段关键位置
+          type: 'value',
+          min: 0,
+          max: spec.total,
+          customValues: xTickPositions,
+          axisPointer: { label: { show: false } },
+          axisLine: { show: false },
           axisLabel: {
-            formatter: (val: number) =>
-              new Date(val).toLocaleTimeString('zh-CN', {
-                hour: '2-digit',
-                minute: '2-digit',
-                hour12: false,
-              }),
+            formatter: (val: any) => {
+              const n = typeof val === 'number' ? val : Number(val?.value)
+              return Number.isFinite(n) ? (spec.ticks[n] ?? '') : ''
+            },
             color: '#94a3b8',
             fontSize: 10,
           },
           splitLine: { show: false },
-          axisPointer: { label: { show: false } },
         },
         {
-          type: 'time',
+          type: 'value',
           gridIndex: 1,
-          min: xMin,
-          max: xMax,
+          min: 0,
+          max: spec.total,
           axisLabel: { show: false },
           splitLine: { show: false },
         },
@@ -201,7 +214,7 @@ export function IntradayTChart({ bars, signals, prevClose, height = 360, dataSta
         },
       ],
     } as echarts.EChartsCoreOption
-  }, [bars, signals, prevClose])
+  }, [bars, signals, prevClose, symbol])
 
   useEffect(() => {
     if (!containerRef.current) return

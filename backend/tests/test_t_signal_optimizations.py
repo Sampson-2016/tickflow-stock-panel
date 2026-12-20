@@ -843,13 +843,61 @@ class TestMockSessionEnd:
             df = p.get_realtime(["600000.SH"])
             if not df.is_empty():
                 non_empty += 1
-        # 09:15 起步 1h/tick: 10:15..14:15 共 5 根有效, 之后 15:15 触发收盘
-        assert non_empty == 5
+        # 09:15 起步 1h/tick: 10:15/11:15/13:00(12:15 落午休被跳过)/14:00 共 4 根,
+        # 15:00 触发收盘 (午休跳过: 11:30-13:00 不再以真实时间空转)
+        assert non_empty == 4
         assert p._session_ended is True
         assert p.get_realtime(["600000.SH"]).is_empty()
         clock = p.mock_clock()
         assert clock is not None and clock.astimezone(tz).time() >= \
             datetime(2026, 1, 1, 15, 0).time()
+
+    def test_lunch_break_skipped(self):
+        """虚拟时钟落在 A股午休 11:30-13:00 时直接跳到 13:00。"""
+        from zoneinfo import ZoneInfo
+
+        from app.data_providers.free_realtime.mock import MockProvider
+
+        p = MockProvider({"base_prices": {"600000.SH": 10.0}, "seed": 7,
+                          "interval_seconds": 600.0, "start_time": "11:00"})
+        tz = ZoneInfo("Asia/Shanghai")
+        seen: list = []
+        for _ in range(15):
+            df = p.get_realtime(["600000.SH"])
+            if not df.is_empty():
+                seen.append(p.mock_clock().astimezone(tz).strftime("%H:%M"))
+            if p._session_ended:
+                break
+        # 11:10/11:20/11:30→跳13:00/13:10/.../14:50/15:00 收盘
+        assert seen[0] == "11:10"
+        assert seen[2] == "13:00"          # 11:30 起不再有空转的午休 tick
+        assert all(not ("11:40" <= t < "13:00") for t in seen)
+        assert p._session_ended is True
+
+    def test_hk_session_end_and_lunch(self):
+        """全港股标的: 午休窗口为 12:00-13:00, 默认收盘 16:00。"""
+        from zoneinfo import ZoneInfo
+
+        from app.data_providers.free_realtime.mock import MockProvider
+
+        p = MockProvider({"base_prices": {"00700.HK": 300.0}, "seed": 7,
+                          "interval_seconds": 3300.0, "start_time": "09:30"})
+        tz = ZoneInfo("Asia/Shanghai")
+        assert p._session_end_time(["00700.HK"]) == datetime(2026, 1, 1, 16, 0).time()
+        assert p._session_end_time(["600000.SH"]) == datetime(2026, 1, 1, 15, 0).time()
+        # 混合标的收盘回落 15:00 (保守取 A 股口径)
+        assert p._session_end_time(["600000.SH", "00700.HK"]) == \
+            datetime(2026, 1, 1, 15, 0).time()
+        seen: list = []
+        for _ in range(12):
+            df = p.get_realtime(["00700.HK"])
+            if not df.is_empty():
+                seen.append(p.mock_clock().astimezone(tz).strftime("%H:%M"))
+            if p._session_ended:
+                break
+        # 10:00/10:55/11:50/12:25(在 12:00-13:00 午休窗口内)→跳 13:05/...
+        assert "12:25" not in seen
+        assert any(t.startswith("13:") for t in seen)
 
     def test_backfill_clamped_to_close(self):
         """backfill 的 to_dt 超过收盘时刻时被钳制, 最后一个 tick < 15:00。"""
