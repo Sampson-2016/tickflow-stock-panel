@@ -126,3 +126,27 @@ class TestRealtimeStore:
         mock_df = store.list_today("600000.SH", kind="mock")
         assert real_df.row(0, named=True)["last_price"] == 10.0
         assert mock_df.row(0, named=True)["last_price"] == 20.0
+
+    def test_latest_day_with_data(self, tmp_path: Path):
+        """最近有数据交易日: 用于 /intraday 当日无数据时回退 (mock 回放日≠今日)。"""
+        store = RealtimeStore(tmp_path)
+        today = date.today()
+        # 无任何数据
+        assert store.latest_day_with_data("600000.SH", kind="mock") is None
+        # 回放日 = 今天-2 落盘 (trade_date 字段决定目录)
+        replay_day = today - timedelta(days=2)
+        row = _make_row(ts_ms=1_700_000_000_000)
+        row["trade_date"] = replay_day
+        store.append(_df([row]), kind="mock")
+        # 今日无数据 → 回退找到回放日
+        assert store.latest_day_with_data("600000.SH", kind="mock", before=today) == replay_day
+        # 内存清空后 (模拟后端重启) 仍能从磁盘找到
+        store._buffers["mock"].clear()
+        assert store.latest_day_with_data("600000.SH", kind="mock", before=today) == replay_day
+        # real 目录隔离: mock 数据不影响 real 查询
+        assert store.latest_day_with_data("600000.SH", kind="real", before=today) is None
+        # 未来日期目录不参与回退
+        future_dir = tmp_path / "user_data" / "free_realtime" / "mock" / str(today + timedelta(days=1))
+        future_dir.mkdir(parents=True)
+        (future_dir / "600000.SH.parquet").write_bytes(b"")
+        assert store.latest_day_with_data("600000.SH", kind="mock", before=today) == replay_day

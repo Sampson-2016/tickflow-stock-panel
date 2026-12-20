@@ -398,6 +398,15 @@ export function PositionTPage() {
     }
   }, [selectedSymbol, positions])
 
+  // 默认选中: 优先「监控中」的第一个标的, 没有则取「已暂停」的第一个 ——
+  // 进入页面即有详情可看, 不必手动点选 (用户清空 ?symbol= 后重新自动选回)
+  useEffect(() => {
+    if (!selectedSymbol && positions.length > 0) {
+      const preferred = positions.find((p) => p.enabled) ?? positions[0]
+      setSelectedSymbol(preferred.symbol)
+    }
+  }, [selectedSymbol, positions])
+
   return (
     <div className="h-full flex flex-col">
       <header className="px-6 py-4 border-b border-border bg-surface/50">

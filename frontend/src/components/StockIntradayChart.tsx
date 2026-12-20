@@ -195,7 +195,9 @@ export function StockIntradayChart({
             data={tickRows}
             height={isMock ? height - 22 : height}
             prevClose={tickPrevClose}
-            date={date}
+            // 表头日期用后端实际返回的数据日期 (mock 回放日 ≠ 今日时,
+            // /intraday 已回退到回放日, 响应 date 字段才是真实口径)
+            date={(typeof tickQ.data?.date === 'string' && tickQ.data.date) || date}
             symbol={symbol}
             onPriceHover={onPriceHover}
             onPriceDoubleClick={onPriceDoubleClick}

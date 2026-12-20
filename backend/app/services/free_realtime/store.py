@@ -148,6 +148,34 @@ class RealtimeStore:
         merged = pl.concat([disk_df, mem_df]).unique(subset=["symbol", "ts_ms"], keep="last").sort("ts_ms")
         return merged.select(FREE_REALTIME_COLUMNS)
 
+    def latest_day_with_data(
+        self, symbol: str, kind: str = "real", before: date | None = None
+    ) -> date | None:
+        """磁盘上最近一个有该标的数据的交易日 (≤ before, 缺省今日)。
+
+        用于「当日无数据时回退」: mock 回放的 tick 落在回放日目录 (trade_date=
+        replay_date), /intraday 按今日查不到时, 用它找到回放日 —
+        后端重启/前端刷新后分时图仍能显示回放数据, 不再依赖内存窗口。
+        只扫目录名 (不读 parquet), 开销可忽略。
+        """
+        root = _root(self._data_dir, kind)
+        if not root.exists():
+            return None
+        limit = before or _today_cn()
+        best: date | None = None
+        for sub in root.iterdir():
+            if not sub.is_dir():
+                continue
+            try:
+                d = date.fromisoformat(sub.name)
+            except ValueError:
+                continue
+            if d > limit:
+                continue
+            if (sub / f"{symbol}.parquet").exists() and (best is None or d > best):
+                best = d
+        return best
+
     def list_recent_days(
         self, symbol: str, days: int = 1, kind: str = "real"
     ) -> pl.DataFrame:

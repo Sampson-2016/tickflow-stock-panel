@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -119,26 +119,48 @@ def post_prune() -> dict:
 
 # ── 分时查询 ───────────────────────────────────────────────
 @router.get("/intraday/{symbol}")
-def get_intraday(symbol: str, kind: str = "real", days: int = 1) -> dict:
+def get_intraday(symbol: str, kind: str = "real", days: int = 1, date: str | None = None) -> dict:
     """单标的当日内分时数据（默认 kind=real，测试页可传 kind=mock）。
 
-    days=1 时走 list_day(today)，合并 parquet + 内存窗口，确保拿到完整 tick 历史。
+    days=1 时按 date 参数（缺省今日）查 list_day；当日无数据时自动回退到
+    最近一个有数据的日子 —— mock 回放的 tick 落在回放日目录 (trade_date=
+    replay_date, ≠今日), 不回退的话后端重启/前端刷新后分时图会消失。
+    响应的 date 字段 = 实际返回的数据日期, 前端据此展示表头日期。
     """
     if kind not in ("real", "mock"):
         raise HTTPException(status_code=400, detail="kind must be real/mock")
     sym = symbol.strip().upper()
     scheduler = fr_scheduler.FreeRealtimeScheduler.get_instance()
-    if days <= 1:
-        df = scheduler.store().list_day(
-            sym, datetime.now(CN_TZ).date(), kind=kind
-        )
-    else:
+    if days > 1:
         df = scheduler.store().list_recent_days(sym, days=min(int(days), 30), kind=kind)
-    return {
+        effective_date: str | None = None
+    else:
+        want = _parse_date_param(date) or datetime.now(CN_TZ).date()
+        df = scheduler.store().list_day(sym, want, kind=kind)
+        if df.is_empty():
+            latest = scheduler.store().latest_day_with_data(sym, kind=kind, before=want)
+            if latest is not None and latest != want:
+                want = latest
+                df = scheduler.store().list_day(sym, want, kind=kind)
+        effective_date = str(want)
+    resp = {
         "symbol": sym,
         "count": df.height,
         "rows": df.to_dicts() if not df.is_empty() else [],
     }
+    if effective_date is not None:
+        resp["date"] = effective_date
+    return resp
+
+
+def _parse_date_param(raw: str | None) -> date | None:
+    """'YYYY-MM-DD' → date; 非法/缺省返回 None。"""
+    if not raw:
+        return None
+    try:
+        return datetime.strptime(raw.strip(), "%Y-%m-%d").date()
+    except ValueError:
+        return None
 
 
 @router.get("/intraday-batch")

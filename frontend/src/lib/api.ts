@@ -3550,12 +3550,13 @@ export const api = {
     request<{ ok: boolean }>('/api/free-realtime/stop', { method: 'POST' }),
   freeRealtimePrune: () =>
     request<{ ok: boolean; removed_dirs: number }>('/api/free-realtime/prune', { method: 'POST' }),
-  freeRealtimeIntraday: (symbol: string, kind: 'real' | 'mock' = 'real', days = 1) =>
+  freeRealtimeIntraday: (symbol: string, kind: 'real' | 'mock' = 'real', days = 1, date?: string) =>
     request<{
       symbol: string
       count: number
+      date?: string
       rows: Array<Record<string, number | string>>
-    }>(`/api/free-realtime/intraday/${encodeURIComponent(symbol)}?kind=${kind}&days=${days}`),
+    }>(`/api/free-realtime/intraday/${encodeURIComponent(symbol)}?kind=${kind}&days=${days}${date ? `&date=${date}` : ''}`),
 
   freeRealtimeIntradayBatch: (symbols: string[], kind: 'real' | 'mock' = 'real') =>
     request<{

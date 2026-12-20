@@ -28,13 +28,20 @@ export function useFreeRealtimeTestStatus(enabled = true) {
   })
 }
 
-/** 分时图轮询节奏：调度器或测试页循环运行时按 interval_sec 轮询（与抓取节奏对齐，避免高频拉前端）；
- *  停止时返回 false：不轮询，无新数据。 */
+/** 分时图轮询节奏：调度器或测试页循环运行时轮询（读取本地内存/parquet, 开销可忽略）。
+ *
+ *  抓取间隔可能配得较长（如 30s, 对外限流友好）, 但分时轮询封顶 5s ——
+ *  否则行情间隔一长, 图表长时间不动, 看起来像"卡住, 刷新页面才有变化"。
+ *  空闲（无任何循环运行）时 15s 兜底轮询: 数据源启动后无需刷新页面即可恢复渲染
+ *  (状态 query 也会在 5-15s 内感知启动并切回快节奏)。
+ */
 export function useFreeRealtimeIntradayRefetchMs(enabled = true): number | false {
   const statusQ = useFreeRealtimeSchedulerStatus(enabled)
   const testQ = useFreeRealtimeTestStatus(enabled)
   const frTestRunning = !!(testQ.data?.mock_running || testQ.data?.real_loop_running)
-  return (statusQ.data?.running || frTestRunning)
-    ? Math.max(1000, (statusQ.data?.interval_sec ?? 3) * 1000)
-    : false
+  if (statusQ.data?.running || frTestRunning) {
+    const fetchMs = Math.max(1000, (statusQ.data?.interval_sec ?? 3) * 1000)
+    return Math.min(5000, fetchMs)
+  }
+  return 15_000
 }
