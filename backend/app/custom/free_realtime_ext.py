@@ -400,6 +400,8 @@ class MockConfigIn(BaseModel):
     seed: int | None = None
     acceleration: int | None = None
     start_time: str | None = None  # 虚拟时钟起点 "HH:MM"（默认 "09:15"）
+    mode: str | None = None        # "random"=随机游走 | "real"=真实分时回放
+    replay_date: str | None = None # 回放交易日 "YYYY-MM-DD"（real 模式生效; 空=最近交易日）
 
 
 _test_state: dict[str, Any] = {
@@ -415,6 +417,8 @@ _test_state: dict[str, Any] = {
         "interval_seconds": 1.0,
         "acceleration": 1,
         "start_time": "09:15",
+        "mode": "random",
+        "replay_date": "",
     },
     "mock_thread": None,
     "real_thread": None,
@@ -462,6 +466,24 @@ def get_mock_config() -> dict:
         "running": _test_state["mock_running"],
         "accelerations": list(_ACCELERATIONS),
     }
+
+
+@test_router.get("/mock/replay-days")
+def get_replay_days(symbol: str) -> dict:
+    """真实分时回放: 返回该标的最近可回放的交易日列表（降序）。
+
+    数据源为东财 1 分钟 K 线（约最近 30 个交易日），结果服务端缓存 1 小时。
+    拉取失败返回 error 字段，前端展示提示。
+    """
+    from app.data_providers.free_realtime.replay import list_replay_dates
+
+    try:
+        dates = list_replay_dates(symbol.strip())
+        if not dates:
+            return {"dates": [], "error": "未获取到分钟K线数据（检查标的代码或网络）"}
+        return {"dates": dates, "error": None}
+    except Exception as e:  # pragma: no cover - 防御
+        return {"dates": [], "error": str(e)}
 
 
 @test_router.get("/collect-symbols")
@@ -576,6 +598,34 @@ def put_mock_config(payload: MockConfigIn) -> dict:
                     detail="mock 运行中不允许修改 start_time（会打断时间轴），请先停止",
                 )
             cfg["start_time"] = raw
+        if payload.mode is not None:
+            mode = str(payload.mode).strip()
+            if mode not in ("random", "real"):
+                raise HTTPException(
+                    status_code=400, detail="mode must be random/real"
+                )
+            if _test_state["mock_running"] and mode != cfg.get("mode"):
+                raise HTTPException(
+                    status_code=400,
+                    detail="mock 运行中不允许切换数据模式，请先停止",
+                )
+            cfg["mode"] = mode
+        if payload.replay_date is not None:
+            raw_date = str(payload.replay_date).strip()
+            if raw_date:
+                try:
+                    datetime.strptime(raw_date, "%Y-%m-%d")
+                except ValueError:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="replay_date must be YYYY-MM-DD",
+                    ) from None
+            if _test_state["mock_running"] and raw_date != cfg.get("replay_date", ""):
+                raise HTTPException(
+                    status_code=400,
+                    detail="mock 运行中不允许切换回放日期，请先停止",
+                )
+            cfg["replay_date"] = raw_date
         _test_state["config"] = cfg
         # 重置 MockProvider 实例状态
         from app.data_providers.free_realtime.registry import get_provider

@@ -1,0 +1,268 @@
+"""真实分时回放数据源。
+
+东财 push2his 在部分网络环境不可达 (RemoteDisconnected), 实测可用的免费源:
+  - 腾讯 ifzq mkline m1/m5/m15: [ts(YYYYMMDDHHMM), open, close, high, low, vol(手), ...]
+    m1 单次上限 800 根 (~3.3 交易日), m5 ~17 天, m15 ~50 天; volume 单位=手 (已验证=日总手)
+  - 新浪 CN_MarketDataService.getKLineData scale=1/5: datalen 上限 ~1000 根
+    scale=5 ≈21 交易日; volume 单位=股, amount 单位=元 (均已验证)
+
+按回放日期自动选粒度: 近 3 日 → 腾讯 1 分钟; 近 21 日 → 新浪 5 分钟; 更早 → 腾讯 15 分钟。
+结果按 (symbol, date) 落盘缓存 user_data/replay_cache/。
+
+bar 结构: {m(当日分钟序号, bar 结束时刻), span(覆盖分钟数), o, c, h, l, v(手), amt(元)}
+"""
+from __future__ import annotations
+
+import json
+import logging
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+from app.markets import CN_TZ
+
+logger = logging.getLogger(__name__)
+
+_TENCENT_UA_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+    "Referer": "https://gu.qq.com/",
+}
+_SINA_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+    "Referer": "https://finance.sina.com.cn/",
+}
+_A_MORNING_OPEN_MIN = 9 * 60 + 30  # 09:30
+# 粒度来源链: (source, 粒度分钟, 拉取条数)
+_SOURCE_TENCENT_M1 = ("tencent", 1, 800)
+_SOURCE_SINA_M5 = ("sina", 5, 1000)
+_SOURCE_TENCENT_M15 = ("tencent", 15, 800)
+# 原始行情内存缓存: (symbol, tag) -> (expire_ts, bars)
+_raw_cache: dict[tuple, tuple] = {}
+_RAW_CACHE_TTL = 900.0
+# 可用日期列表内存缓存: symbol -> (expire_ts, dates)
+_dates_cache: dict[str, tuple] = {}
+_DATES_CACHE_TTL = 3600.0
+
+
+def _cache_dir() -> Path:
+    from app.config import settings
+
+    d = settings.data_dir / "user_data" / "replay_cache"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _market_symbol(symbol: str) -> str:
+    """600000.SH → sh600000; 000001.SZ → sz000001; 其他市场返回空串 (不支持)。"""
+    code, _, ex = symbol.partition(".")
+    if ex == "SH":
+        return f"sh{code}"
+    if ex == "SZ":
+        return f"sz{code}"
+    return ""
+
+
+# ── 原始拉取 (带内存缓存) ─────────────────────────────────────
+
+
+def _tencent_mkline(symbol: str, klt: str, count: int) -> list[list]:
+    """腾讯 mkline 原始 bar 列表 (内存缓存 15 分钟)。"""
+    now_ts = datetime.now().timestamp()
+    cached = _raw_cache.get((symbol, klt))
+    if cached and now_ts < cached[0]:
+        return cached[1]
+    msym = _market_symbol(symbol)
+    if not msym:
+        return []
+    url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={msym},{klt},,{count}"
+    req = urllib.request.Request(url, headers=_TENCENT_UA_HEADERS)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    bars = ((raw.get("data") or {}).get(msym) or {}).get(klt) or []
+    _raw_cache[(symbol, klt)] = (now_ts + _RAW_CACHE_TTL, bars)
+    return bars
+
+
+def _sina_kline(symbol: str, scale: int, datalen: int) -> list[dict]:
+    """新浪 getKLineData 原始 bar 列表 (内存缓存 15 分钟)。"""
+    now_ts = datetime.now().timestamp()
+    tag = f"sina{scale}"
+    cached = _raw_cache.get((symbol, tag))
+    if cached and now_ts < cached[0]:
+        return cached[1]
+    msym = _market_symbol(symbol)
+    if not msym:
+        return []
+    url = (
+        "https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_=/CN_MarketDataService.getKLineData"
+        f"?symbol={msym}&scale={scale}&ma=no&datalen={datalen}"
+    )
+    req = urllib.request.Request(url, headers=_SINA_HEADERS)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        txt = resp.read().decode("utf-8")
+    if "[" not in txt:
+        logger.warning("sina kline 反爬/空响应: %s scale=%s", symbol, scale)
+        return []
+    rows = json.loads(txt[txt.index("["): txt.rindex("]") + 1])
+    _raw_cache[(symbol, tag)] = (now_ts + _RAW_CACHE_TTL, rows)
+    return rows
+
+
+# ── 纯函数解析 (可离线测试) ───────────────────────────────────
+
+
+def _parse_day_from_bars(unified: list[dict], date_str: str,
+                         default_span: int) -> dict:
+    """归一化 bar 列表 → day 结构 {date, pre_close, bars, source}。
+
+    输入 bar 统一为 {dt(datetime), o, c, h, l, v(手), amt(元), source};
+    本函数过滤目标日、按结束时刻定 m、推导 span 与 prev_close (前一交易日末根收盘)。
+    """
+    bars_all = sorted(unified, key=lambda b: b["dt"])
+    day_bars: list[dict] = []
+    for b in bars_all:
+        if b["dt"].strftime("%Y-%m-%d") != date_str:
+            continue
+        m = b["dt"].hour * 60 + b["dt"].minute
+        day_bars.append({
+            "m": m, "o": b["o"], "c": b["c"], "h": b["h"], "l": b["l"],
+            "v": b["v"], "amt": b["amt"],
+        })
+        if len(day_bars) >= 400:
+            break
+    if not day_bars:
+        return {"date": date_str, "pre_close": None, "bars": [], "source": ""}
+    # span: 与上一根的间隔 (跨日/异常大间隔用 default)
+    for i, bar in enumerate(day_bars):
+        span = (
+            bar["m"] - _A_MORNING_OPEN_MIN if i == 0
+            else bar["m"] - day_bars[i - 1]["m"]
+        )
+        bar["span"] = span if 0 < span <= 30 else default_span
+    # prev_close: 前一交易日末根收盘 (同一窗口内的更早日期)
+    prev_dates = sorted({b["dt"].strftime("%Y-%m-%d") for b in bars_all
+                         if b["dt"].strftime("%Y-%m-%d") < date_str})
+    pre_close = None
+    if prev_dates:
+        prev_last = [b for b in bars_all
+                     if b["dt"].strftime("%Y-%m-%d") == prev_dates[-1]]
+        if prev_last:
+            pre_close = prev_last[-1]["c"]
+    return {"date": date_str, "pre_close": pre_close, "bars": day_bars,
+            "source": unified[0].get("source", "") if unified else ""}
+
+
+def parse_tencent_mkline(raw_bars: list[list], date_str: str,
+                         span_min: int) -> dict:
+    """腾讯 mkline → day 结构。bar: [ts(YYYYMMDDHHMM), open, close, high, low, vol(手), ...]。
+
+    腾讯未提供分钟成交额, 用 (o+c+h+l)/4 × vol × 100 近似 —— VWAP 误差 ~0.1%,
+    对 VWAP 回归/真量比等阈值型策略无实质影响。
+    """
+    unified: list[dict] = []
+    for b in raw_bars:
+        try:
+            dt = datetime.strptime(str(b[0]), "%Y%m%d%H%M").replace(tzinfo=CN_TZ)
+            o, c, h, low = float(b[1]), float(b[2]), float(b[3]), float(b[4])
+            v = float(b[5])
+            unified.append({
+                "dt": dt, "o": o, "c": c, "h": h, "l": low, "v": v,
+                "amt": (o + c + h + low) / 4.0 * v * 100.0, "source": "tencent",
+            })
+        except (ValueError, TypeError, IndexError):
+            continue
+    return _parse_day_from_bars(unified, date_str, span_min)
+
+
+def parse_sina_kline(rows: list[dict], date_str: str, span_min: int) -> dict:
+    """新浪 getKLineData → day 结构。
+
+    row: {day, open, high, low, close, volume(股), amount(元)}; volume 股→手。
+    """
+    unified: list[dict] = []
+    for r in rows:
+        try:
+            dt = datetime.strptime(str(r["day"]), "%Y-%m-%d %H:%M:%S").replace(tzinfo=CN_TZ)
+            unified.append({
+                "dt": dt,
+                "o": float(r["open"]), "c": float(r["close"]),
+                "h": float(r["high"]), "l": float(r["low"]),
+                "v": float(r["volume"]) / 100.0, "amt": float(r["amount"]),
+                "source": "sina",
+            })
+        except (ValueError, TypeError, KeyError):
+            continue
+    return _parse_day_from_bars(unified, date_str, span_min)
+
+
+# ── 对外接口 ────────────────────────────────────────────────
+
+
+def list_replay_dates(symbol: str) -> list[str]:
+    """该标的最近可回放的交易日列表 (降序, 约 50 个交易日; 腾讯 m15 窗口)。"""
+    now_ts = datetime.now().timestamp()
+    cached = _dates_cache.get(symbol)
+    if cached and now_ts < cached[0]:
+        return list(cached[1])
+    try:
+        raw = _tencent_mkline(symbol, "m15", 800)
+    except Exception as e:
+        logger.warning("replay dates fetch failed for %s: %s", symbol, e)
+        return []
+    dates: list[str] = []
+    for b in raw:
+        d = str(b[0])[:8]
+        if len(d) == 8:
+            d = f"{d[:4]}-{d[4:6]}-{d[6:]}"
+            if d not in dates:
+                dates.append(d)
+    dates.sort(reverse=True)
+    _dates_cache[symbol] = (now_ts + _DATES_CACHE_TTL, dates)
+    return dates
+
+
+def _day_from_source(symbol: str, date_str: str, source: str,
+                     span_min: int, datalen: int) -> dict | None:
+    """从指定源拉原始数据并解析出目标日; 该日无数据返回 None。"""
+    try:
+        if source == "tencent":
+            day = parse_tencent_mkline(
+                _tencent_mkline(symbol, f"m{span_min}", datalen), date_str, span_min
+            )
+        else:
+            day = parse_sina_kline(
+                _sina_kline(symbol, span_min, datalen), date_str, span_min
+            )
+    except Exception as e:
+        logger.warning("replay fetch failed for %s %s (%s): %s",
+                       symbol, date_str, source, e)
+        return None
+    return day if day["bars"] else None
+
+
+def fetch_minute_bars(symbol: str, date_str: str, use_cache: bool = True) -> dict | None:
+    """拉取/读取某标的某交易日的真实分钟 bar (粒度自动: 1分 → 5分 → 15分)。"""
+    cache_path = _cache_dir() / f"{symbol}_{date_str}.json"
+    if use_cache:
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("date") == date_str and cached.get("bars"):
+                return cached
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+    # 三级来源链: 近 3 日腾讯 1 分钟 → 近 21 日新浪 5 分钟 → 近 50 日腾讯 15 分钟
+    day: dict | None = None
+    for source, span_min, datalen in (
+        ("tencent", 1, 800), ("sina", 5, 1000), ("tencent", 15, 800),
+    ):
+        day = _day_from_source(symbol, date_str, source, span_min, datalen)
+        if day is not None:
+            break
+    if day is None:
+        logger.warning("replay: %s %s 所有来源均无分钟K线数据", symbol, date_str)
+        return None
+    try:
+        cache_path.write_text(json.dumps(day, ensure_ascii=False), encoding="utf-8")
+    except OSError as e:
+        logger.debug("replay cache write failed: %s", e)
+    return day

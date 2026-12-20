@@ -927,3 +927,125 @@ class TestVwapEscalation:
         sigs = ev.evaluate(dict(quotes), cfg, base_ts + 31 * 60_000, context=False)
         vwap = [s for s in sigs if s.kind == "vwap_revert" and s.side == "buy"]
         assert vwap, "极端深跌必须产生候选 (阈值封顶生效)"
+
+
+# ── 真实分时回放 (mode="real") ───────────────────────────────
+
+
+def _replay_day_fixture() -> dict:
+    """两根 1 分钟 bar: 09:31 (571) 与 09:32 (572), 模拟上涨分钟。"""
+    return {
+        "date": "2026-12-18",
+        "pre_close": 10.0,
+        "bars": [
+            {"m": 571, "o": 10.0, "c": 10.2, "h": 10.3, "l": 9.9, "v": 100.0, "amt": 100000.0},
+            {"m": 572, "o": 10.2, "c": 10.4, "h": 10.5, "l": 10.1, "v": 150.0, "amt": 160000.0},
+        ],
+    }
+
+
+def _replay_provider(fresh_module):
+    from app.data_providers.free_realtime.mock import MockProvider
+
+    p = MockProvider({
+        "symbols": ["600000.SH"], "mode": "real", "replay_date": "2026-12-18",
+        "start_time": "09:30", "interval_seconds": 30.0,
+        "base_prices": {"600000.SH": 10.0}, "names": {"600000.SH": "浦发银行"},
+    })
+    p._replay_days[("600000.SH", "2026-12-18")] = _replay_day_fixture()
+    return p
+
+
+class TestRealReplay:
+    def test_parse_tencent_mkline(self):
+        from app.data_providers.free_realtime.replay import parse_tencent_mkline
+
+        raw = [
+            ["202612180931", "41.50", "41.80", "41.90", "41.30", "1200", {}, "0.14"],
+            ["202612180932", "41.80", "41.60", "42.00", "41.55", "900", {}, "0.11"],
+            ["202612171500", "41.00", "41.20", "41.30", "40.90", "800", {}, "0.10"],
+        ]
+        day = parse_tencent_mkline(raw, "2026-12-18", 1)
+        assert len(day["bars"]) == 2
+        assert day["bars"][0]["m"] == 571 and day["bars"][0]["c"] == 41.80
+        assert day["bars"][0]["v"] == 1200.0
+        assert day["bars"][0]["span"] == 1
+        # prev_close = 前一交易日 (12-17) 末根收盘
+        assert day["pre_close"] == 41.20
+        # 腾讯无成交额 → 典型价×量近似
+        assert day["bars"][0]["amt"] > 0
+
+    def test_parse_sina_kline_volume_unit(self):
+        from app.data_providers.free_realtime.replay import parse_sina_kline
+
+        rows = [
+            {"day": "2026-12-18 09:35:00", "open": "35.47", "high": "35.48",
+             "low": "35.44", "close": "35.44", "volume": "119700",
+             "amount": "4244162.99"},
+            {"day": "2026-12-18 09:40:00", "open": "35.44", "high": "35.46",
+             "low": "35.44", "close": "35.46", "volume": "112600",
+             "amount": "3998000.00"},
+            {"day": "2026-12-17 15:00:00", "open": "35.50", "high": "35.52",
+             "low": "35.49", "close": "35.52", "volume": "90000",
+             "amount": "3190000.00"},
+        ]
+        day = parse_sina_kline(rows, "2026-12-18", 5)
+        assert len(day["bars"]) == 2
+        # 新浪 volume 单位=股 → 手 (119700 股 = 1197 手)
+        assert day["bars"][0]["v"] == 1197.0
+        assert day["bars"][0]["m"] == 575  # 09:35
+        assert day["bars"][0]["span"] == 5  # 5 分钟 bar
+        assert day["pre_close"] == 35.52
+
+    def test_replay_interpolation_and_cumulative(self, fresh_module):
+        """分钟内 o→c 插值 + 量额分钟累计 + 日期重置到 replay_date。"""
+        p = _replay_provider(fresh_module)
+        # 09:30:00 起步 → 第一次 get_realtime 推进到 09:30:30
+        # 09:30:30 落在首根 bar 覆盖窗口 [570,571) 内 f=0.5 → 价格插值中点
+        df = p.get_realtime(["600000.SH"])
+        r = df.to_dicts()[0]
+        assert r["trade_date"].isoformat() == "2026-12-18"  # 日期重置到回放日
+        assert 9.95 <= r["last_price"] <= 10.25  # o~c 插值区间
+        assert r["volume"] == 0.0  # 首根 bar 未走完, 累计量仍为 0
+        # 下一 tick 09:31:00 → f=1 → 首根 bar 收盘价, 累计量 100 手
+        df2 = p.get_realtime(["600000.SH"])
+        r2 = df2.to_dicts()[0]
+        assert r2["last_price"] == 10.2
+        assert r2["volume"] == 100.0 and r2["amount"] == 100000.0
+        # 再推进 30s × 2 → 09:32:00 → 第二根 bar 收盘, 累计 250 手
+        p.get_realtime(["600000.SH"])
+        df3 = p.get_realtime(["600000.SH"])
+        r3 = df3.to_dicts()[0]
+        assert r3["last_price"] == 10.4
+        assert r3["volume"] == 250.0 and r3["amount"] == 260000.0
+        assert r3["high"] == 10.5 and r3["low"] == 9.9  # 日内高低累计
+
+    def test_replay_clock_rebased_by_set_mock_clock(self, fresh_module):
+        """set_mock_clock 用「今日」重置时, 日期统一回 replay_date。"""
+        p = _replay_provider(fresh_module)
+        today = datetime.now()
+        p.set_mock_clock(today.replace(hour=9, minute=30, second=0))
+        assert p.mock_clock().date().isoformat() == "2026-12-18"
+
+    def test_replay_fallback_to_random(self, fresh_module):
+        """标的拉不到真实数据时逐标的回退随机游走 (不产生空帧)。"""
+        p = _replay_provider(fresh_module)
+        p._replay_days.clear()  # 无数据且禁用网络: monkeypatch fetch 返回 None
+        import app.data_providers.free_realtime.mock as mp
+
+        orig = mp.MockProvider._load_replay_day
+        mp.MockProvider._load_replay_day = lambda self, sym: None
+        try:
+            df = p.get_realtime(["600000.SH"])
+            assert not df.is_empty()
+            assert df.to_dicts()[0]["symbol"] == "600000.SH"
+        finally:
+            mp.MockProvider._load_replay_day = orig
+
+    def test_session_end_still_applies(self, fresh_module):
+        """回放模式同样受 15:00 收盘钳制。"""
+        p = _replay_provider(fresh_module)
+        p.set_mock_clock(datetime(2026, 12, 18, 14, 59, 50))
+        p.get_realtime(["600000.SH"])  # 15:00:20 → 越界 → 收盘
+        assert p._session_ended is True
+        assert p.get_realtime(["600000.SH"]).is_empty()

@@ -12,6 +12,7 @@ PR1 提供基础骨架，完整测试页逻辑（加速倍率/交易时段绕过
 """
 from __future__ import annotations
 
+import logging
 import random
 import time
 from datetime import datetime, timedelta
@@ -26,6 +27,8 @@ from app.data_providers.free_realtime.schemas import (
     infer_asset_type,
 )
 from app.markets import CN_TZ
+
+logger = logging.getLogger(__name__)
 
 # 兜底开盘价
 _DEFAULT_BASE_PRICE = 10.0
@@ -127,6 +130,8 @@ class MockProvider(FreeRealtimeProvider):
         #  - 前端均价线 (ΣΔamount/ΣΔvolume股) 为真实均价, 不再被拉飞
         #  - 分钟量差分单调可判别 (累计口径)
         self._cum_volume: dict[str, tuple] = {}
+        # 真实分时回放模式 (mode="real"): (symbol, date) -> day 数据的内存缓存
+        self._replay_days: dict[tuple[str, str], dict | None] = {}
         # 连续失败注入：剩余次数
         self._fail_remaining: int = 0
         # 虚拟时钟：若 start_time 配置则每次 get_realtime 推进一个 base interval
@@ -140,6 +145,7 @@ class MockProvider(FreeRealtimeProvider):
         self._current_prices.clear()
         self._day_extremes.clear()
         self._cum_volume.clear()
+        self._replay_days.clear()
         self._fail_remaining = 0
         self._init_mock_clock()
 
@@ -155,16 +161,30 @@ class MockProvider(FreeRealtimeProvider):
         self._config["interval_seconds"] = float(seconds)
 
     def _init_mock_clock(self) -> None:
-        """根据 start_time 配置初始化虚拟时钟（今日 + start_time）。"""
+        """根据 start_time 配置初始化虚拟时钟。
+
+        随机模式: 今日 + start_time; 真实回放模式: replay_date + start_time
+        (tick 时间戳落在被回放的交易日, 分时图/信号/分钟 bar 日期口径一致)。
+        """
         t = _parse_start_time(self._config.get("start_time"))
         if t is None:
             self._mock_clock = None
         else:
-            now = datetime.now(CN_TZ)
+            day = self._replay_day_date() or datetime.now(CN_TZ).date()
             self._mock_clock = datetime(
-                now.year, now.month, now.day, t.hour, t.minute, tzinfo=CN_TZ
+                day.year, day.month, day.day, t.hour, t.minute, tzinfo=CN_TZ
             )
         self._session_ended = False
+
+    def _replay_day_date(self):
+        """真实回放模式的交易日 (date 对象); 非回放模式或日期非法返回 None。"""
+        if str(self._config.get("mode") or "random") != "real":
+            return None
+        raw = str(self._config.get("replay_date") or "").strip()
+        try:
+            return datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            return None
 
     def _session_end_time(self) -> dt_time:
         """虚拟交易日收盘时刻 (config end_time, 默认 15:00 A 股收盘)。"""
@@ -175,7 +195,14 @@ class MockProvider(FreeRealtimeProvider):
         return self._mock_clock
 
     def set_mock_clock(self, dt: datetime) -> None:
-        """外部强制设置虚拟时钟（用于回放控制）。"""
+        """外部强制设置虚拟时钟（用于回放控制）。
+
+        真实回放模式下仅保留时刻部分, 日期统一重置到 replay_date ——
+        _mock_loop 用「今日」计算起点, 不重置会让 tick 日期与回放交易日脱节。
+        """
+        day = self._replay_day_date()
+        if day is not None:
+            dt = dt.replace(year=day.year, month=day.month, day=day.day)
         self._mock_clock = dt
         self._session_ended = False
 
@@ -201,6 +228,13 @@ class MockProvider(FreeRealtimeProvider):
         """
         if not symbols or interval_sec <= 0 or to_dt <= from_dt:
             return empty_realtime_df()
+
+        # 真实回放模式: _mock_loop 传入的 from/to 是「今日」时间戳,
+        # 统一重置到 replay_date, 保证回放段与流式段日期口径一致
+        day = self._replay_day_date()
+        if day is not None:
+            from_dt = from_dt.replace(year=day.year, month=day.month, day=day.day)
+            to_dt = to_dt.replace(year=day.year, month=day.month, day=day.day)
 
         # 钳制到虚拟交易日收盘: 越过 end_time 后 get_realtime 会置收盘标志并
         # 停止推进时钟, 回放 while 循环依赖时钟推进, 不钳会死循环
@@ -275,17 +309,145 @@ class MockProvider(FreeRealtimeProvider):
                 return empty_realtime_df()
         ts_ms = int(now.timestamp() * 1000)
         trade_date = now.date()
+        # 真实分时回放: 用最近 30 日真实 1 分钟 K 线重放该交易日;
+        # 标的数据拉不到时逐标的回退随机游走
+        if str(self._config.get("mode") or "random") == "real":
+            return self._replay_frame(symbols, now, ts_ms, trade_date)
+        return self._random_frame(symbols, now, ts_ms, trade_date)
+
+    # ── 真实分时回放 (mode="real") ────────────────────────────
+
+    def _load_replay_day(self, symbol: str) -> dict | None:
+        """按 (symbol, replay_date) 取真实分钟 bar; 内存缓存 → 磁盘 → 网络。
+
+        拉取失败缓存 None (本回合回退随机游走), 下次 set_config 或重启重试。
+        replay_date 为空时自动取最近可回放交易日。
+        """
+        date_str = str(self._config.get("replay_date") or "").strip()
+        if not date_str:
+            try:
+                from app.data_providers.free_realtime.replay import list_replay_dates
+
+                dates = list_replay_dates(symbol)
+                if not dates:
+                    return None
+                date_str = dates[0]
+                self._config["replay_date"] = date_str
+            except Exception:
+                return None
+        key = (symbol, date_str)
+        if key in self._replay_days:
+            return self._replay_days[key]
+        try:
+            from app.data_providers.free_realtime.replay import fetch_minute_bars
+
+            day = fetch_minute_bars(symbol, date_str)
+        except Exception:
+            day = None
+        self._replay_days[key] = day
+        return day
+
+    def _replay_frame(self, symbols: list[str], now: datetime, ts_ms: int,
+                      trade_date) -> pl.DataFrame:
+        """用真实分钟 bar 构造本轮行情; 无数据的标的回退随机游走。"""
+        date_str = trade_date.strftime("%Y-%m-%d")
+        rows: list[dict] = []
+        base_prices = self._config.get("base_prices", {})
+        names = self._config.get("names", {})
+        for sym in symbols:
+            day = self._load_replay_day(sym)
+            if day is None:
+                logger.warning("replay: %s 无真实数据, 该标的回退随机游走", sym)
+                rows.extend(
+                    self._random_frame([sym], now, ts_ms, trade_date).to_dicts()
+                )
+                continue
+            rows.append(
+                self._replay_row(sym, day, now, ts_ms, trade_date, date_str,
+                                 base_prices, names)
+            )
+        return pl.DataFrame(rows, schema=FREE_REALTIME_SCHEMA)
+
+    def _replay_row(self, sym: str, day: dict, now: datetime, ts_ms: int,
+                    trade_date, date_str: str, base_prices: dict,
+                    names: dict) -> dict:
+        """把虚拟时钟映射到分钟 bar: 分钟内 o→c 线性插值, 量额按分钟累计。"""
+        bars = day["bars"]
+        now_m = now.hour * 60 + now.minute
+        idx = -1
+        for i, b in enumerate(bars):
+            # 东财 1 分钟 bar 时间戳 = 结束时刻 (m=571 即 09:30→09:31 那根),
+            # 该 bar 覆盖 [m-1, m) 分钟窗口, 据此选当前 bar
+            if b["m"] - 1 <= now_m:
+                idx = i
+            else:
+                break
+        cum_v = 0.0
+        cum_amt = 0.0
+        if idx >= 0:
+            # 累计量/额只计已走完的分钟 bar (m <= 当前分钟):
+            # 未走完的 bar 只有总量, 无法拆分到秒级
+            done = idx
+            if bars[idx]["m"] > now_m:
+                done = idx - 1
+            if done >= 0:
+                cum_v = sum(b["v"] for b in bars[:done + 1])
+                cum_amt = sum(b["amt"] for b in bars[:done + 1])
+        if idx < 0:
+            # 开盘前 (如 09:15-09:30): 定格首根 bar 开盘价, 量额为 0
+            first = bars[0]
+            price = first["o"]
+            day_high = day_low = first["o"]
+        else:
+            cur = bars[idx]
+            # bar 内线性插值 o→c (5/15 分钟 bar 同理): 覆盖窗口内按时间比例推进,
+            # 曲线平滑接近真实盘口走势
+            span = max(1, int(cur.get("span") or 1))
+            f = min(1.0, max(0.0,
+                ((now_m + now.second / 60.0) - (cur["m"] - span)) / span))
+            price = cur["o"] + (cur["c"] - cur["o"]) * f
+            day_high = max(b["h"] for b in bars[:idx + 1])
+            day_low = min(b["l"] for b in bars[:idx + 1])
+        prev_close = (
+            day.get("pre_close")
+            or base_prices.get(sym)
+            or bars[0]["o"]
+        )
+        change_pct = (price - prev_close) / prev_close if prev_close else 0.0
+        return {
+            "symbol": sym,
+            "name": names.get(sym, sym),
+            "asset_type": infer_asset_type(sym),
+            "last_price": round(price, 4),
+            "open": bars[0]["o"],
+            "prev_close": prev_close,
+            "high": day_high,
+            "low": day_low,
+            "change_pct": change_pct,
+            # 累计口径与真实快照一致: VWAP = amount/(volume*100) 为量加权均价
+            "volume": float(cum_v),
+            "amount": float(cum_amt),
+            "bid1_price": round(price - 0.01, 4),
+            "ask1_price": round(price + 0.01, 4),
+            # 真实分钟 bar 无盘口: 盘口失衡策略在回放模式下不触发 (预期行为)
+            "bid1_volume": 100.0,
+            "ask1_volume": 100.0,
+            "source": self.name,
+            "ts_ms": ts_ms,
+            "trade_date": trade_date,
+        }
+
+    def _random_frame(self, symbols: list[str], now: datetime, ts_ms: int,
+                      trade_date) -> pl.DataFrame:
+        """原随机游走行构造 (get_realtime 主体), replay 回退时复用。"""
         base_prices = self._config.get("base_prices", {})
         names = self._config.get("names", {})
         rows: list[dict] = []
         for sym in symbols:
-            # base_prices 未配置（或非法）时，自动取该标的日线最近收盘价为基准，
-            # 避免 mock 价格与真实股价脱节（如真实 345 元 mock 出 10 元）。
             base = base_prices.get(sym)
             if base is None or base <= 0:
                 base = _resolve_last_close(sym) or _DEFAULT_BASE_PRICE
             price = self._next_price(sym, base)
-            # 日内 high/low 累计（跨 tick、按交易日重置）
             ext = self._day_extremes.get(sym)
             if ext is None or ext[0] != trade_date:
                 day_high, day_low = max(price, base), min(price, base)
@@ -294,16 +456,12 @@ class MockProvider(FreeRealtimeProvider):
             self._day_extremes[sym] = (trade_date, day_high, day_low)
             prev_close = base
             change_pct = (price - prev_close) / prev_close if prev_close else 0.0
-            # 当日累计成交量/成交额: 本 tick 增量累加, 与真实源口径一致。
-            # 增量 100~1000 手/tick, 日累计量级 ~ 数十万手 (活跃股量级)。
             vol_step = float(self._rng.randint(100, 1000))
             cum = self._cum_volume.get(sym)
             if cum is None or cum[0] != trade_date:
                 total_vol, total_amt = vol_step, price * vol_step * 100.0
             else:
                 total_vol = cum[1] + vol_step
-                # 成交额按 Σ(成交价×成交量) 真实累计, 而非 现价×累计量 ——
-                # 后者会让 VWAP 恒等于现价, 均价线与 VWAP 回归策略全部失效
                 total_amt = cum[2] + price * vol_step * 100.0
             self._cum_volume[sym] = (trade_date, total_vol, total_amt)
             rows.append({
@@ -316,9 +474,6 @@ class MockProvider(FreeRealtimeProvider):
                 "high": day_high,
                 "low": day_low,
                 "change_pct": change_pct,
-                # volume 为当日累计 (手); amount 为当日累计成交额 (元) = Σprice×Δ量,
-                # 与真实快照源口径一致: VWAP = amount/(volume*100) ≈ 量加权均价,
-                # 前端均价线/持仓T VWAP 回归/真量比 (累计量差分) 均依赖此口径
                 "volume": float(total_vol),
                 "amount": float(total_amt),
                 "bid1_price": round(price - 0.01, 4),

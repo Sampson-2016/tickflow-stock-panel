@@ -47,6 +47,8 @@ export function FreeRealtimeTestPage() {
   })
   const [acceleration, setAcceleration] = useState<number>(1)
   const [startTime, setStartTime] = useState<string>('09:15')
+  const [mode, setMode] = useState<'random' | 'real'>('random')
+  const [replayDate, setReplayDate] = useState<string>('')
   const [previewSymbol, setPreviewSymbol] = useState('')
 
   // 后端 mock 配置到达时同步本地 state（acceleration/startTime 不再是硬编码默认值）
@@ -55,7 +57,23 @@ export function FreeRealtimeTestPage() {
     if (!cfg) return
     if (typeof cfg.acceleration === 'number') setAcceleration(cfg.acceleration)
     if (typeof cfg.start_time === 'string') setStartTime(cfg.start_time)
+    if (cfg.mode === 'real' || cfg.mode === 'random') setMode(cfg.mode)
+    if (typeof cfg.replay_date === 'string') setReplayDate(cfg.replay_date)
   }, [mockConfigQ.data])
+
+  // 真实分时回放: 拉取预览标的最近可回放的交易日列表（约最近 30 个交易日）
+  const replayDaysQ = useQuery({
+    queryKey: [...QK, 'replay-days', previewSymbol] as const,
+    queryFn: () => freeRealtimeApi.testReplayDays(previewSymbol),
+    enabled: mode === 'real' && !!previewSymbol,
+    staleTime: 10 * 60 * 1000,
+  })
+  // 首次拿到可用日期列表时, 若尚未选择日期则默认最近交易日
+  useEffect(() => {
+    if (mode === 'real' && !replayDate && replayDaysQ.data?.dates.length) {
+      setReplayDate(replayDaysQ.data.dates[0])
+    }
+  }, [mode, replayDate, replayDaysQ.data])
 
   // StockIntradayChart 的 tick 路径需要 date 才会激活；测试页传「今天」即可
   const todayStr = (() => {
@@ -111,6 +129,18 @@ export function FreeRealtimeTestPage() {
     setStartTime(t)
     putMock.mutate({ start_time: t })
   }
+  function changeMode(m: 'random' | 'real') {
+    setMode(m)
+    putMock.mutate({ mode: m })
+  }
+  function changeReplayDate(d: string) {
+    setReplayDate(d)
+    putMock.mutate({ replay_date: d })
+  }
+
+  // 回放模式下 tick 时间戳落在回放日, 分时图查询日期跟随; 随机模式用今天
+  const chartDate =
+    mode === 'real' && replayDate ? replayDate : todayStr
 
   const status: FreeRealtimeTestStatus | undefined = statusQ.data
   const collectedSymbols = collectQ.data?.symbols ?? []
@@ -182,6 +212,64 @@ export function FreeRealtimeTestPage() {
         </div>
         <div className="space-y-3">
           <div>
+            <span className="text-sm text-muted-foreground">数据模式</span>
+            <div className="mt-1 flex flex-wrap gap-2">
+              <button
+                type="button"
+                className={mode === 'random' ? BTN_SM_PRIMARY : BTN_SM_SECONDARY}
+                onClick={() => changeMode('random')}
+                disabled={putMock.isPending || !!status?.mock_running}
+                title="随机游走生成价格"
+              >
+                随机模拟
+              </button>
+              <button
+                type="button"
+                className={mode === 'real' ? BTN_SM_PRIMARY : BTN_SM_SECONDARY}
+                onClick={() => changeMode('real')}
+                disabled={putMock.isPending || !!status?.mock_running}
+                title="用最近 30 个交易日的真实 1 分钟 K 线重放某个交易日"
+              >
+                真实分时回放
+              </button>
+            </div>
+          </div>
+
+          {mode === 'real' && (
+            <div>
+              <span className="text-sm text-muted-foreground">
+                回放日期
+                <span className="ml-1 text-xs text-muted-foreground/70">
+                  真实 1 分钟 K 线重放该交易日（腾讯/新浪源，约最近 50 个交易日；
+                  近 3 日为 1 分钟粒度，近 21 日为 5 分钟，更早为 15 分钟）
+                </span>
+              </span>
+              {replayDaysQ.data?.error ? (
+                <p className="mt-1 text-warn text-xs">{replayDaysQ.data.error}</p>
+              ) : replayDaysQ.isLoading ? (
+                <p className="mt-1 text-xs text-muted-foreground/70">加载可用日期…</p>
+              ) : (
+                <select
+                  className="mt-1 rounded border bg-elevated px-2 py-1 text-sm"
+                  value={replayDate}
+                  onChange={(e) => changeReplayDate(e.target.value)}
+                  disabled={putMock.isPending || !!status?.mock_running}
+                >
+                  {!replayDate && <option value="">选择日期</option>}
+                  {(replayDaysQ.data?.dates ?? []).map((d) => (
+                    <option key={d} value={d}>
+                      {d}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <p className="mt-1 text-xs text-muted-foreground/70">
+                切换模式/日期需先停止 mock；盘口买卖失衡策略在回放模式下不产生信号（真实分钟线无盘口）。
+              </p>
+            </div>
+          )}
+
+          <div>
             <span className="text-sm text-muted-foreground">加速倍率</span>
             <div className="mt-1 flex flex-wrap gap-2">
               {ACCELERATIONS.map((a) => (
@@ -247,7 +335,7 @@ export function FreeRealtimeTestPage() {
             <div className="pt-2">
               <StockIntradayChart
                 symbol={previewSymbol.trim().toUpperCase()}
-                date={todayStr}
+                date={chartDate}
                 intradayKind="mock"
                 height={480}
                 refetchIntervalMs={status?.mock_running ? 3000 : false}

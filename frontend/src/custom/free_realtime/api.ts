@@ -44,6 +44,7 @@ export const freeRealtimeApi = {
   testRealStart: api.freeRealtimeTestRealStart,
   testRealStop: api.freeRealtimeTestRealStop,
   testStatus: api.freeRealtimeTestStatus,
+  testReplayDays: api.freeRealtimeTestReplayDays,
   testClear: api.freeRealtimeTestClear,
   testCollectSymbols: api.freeRealtimeTestCollectSymbols,
 }

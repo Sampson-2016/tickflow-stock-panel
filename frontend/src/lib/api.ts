@@ -3679,6 +3679,8 @@ export const api = {
         interval_seconds: number
         acceleration: number
         start_time?: string
+        mode?: 'random' | 'real'
+        replay_date?: string
       }
       running: boolean
       accelerations: number[]
@@ -3705,6 +3707,13 @@ export const api = {
       mock_tick_count: number
       real_tick_count: number
     }>('/api/free-realtime/test/status'),
+  freeRealtimeTestReplayDays: (symbol: string) =>
+    request<{
+      dates: string[]
+      error: string | null
+    }>(
+      `/api/free-realtime/test/mock/replay-days?symbol=${encodeURIComponent(symbol)}`,
+    ),
   freeRealtimeTestClear: (kind: 'real' | 'mock') =>
     request<{ ok: boolean; removed: number; kind: string }>(
       `/api/free-realtime/test/clear?kind=${kind}`,
