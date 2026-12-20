@@ -1,7 +1,7 @@
 """实时网关: 真正打源站, 把响应交给 :mod:`app.custom.hotlist.sources` 解析。
 
-与项目「A股免费实时行情」共用东财行情源(:class:`EastmoneySource`)给东财人气榜
-补名称/涨跌幅/现价 —— 东财人气榜接口本身只返回代码与名次。
+东财人气榜接口本身只返回代码与名次, 名称/涨跌幅由同花顺等其余榜单提供,
+不再调东财行情接口补全(其对非浏览器 TLS 指纹限流断连)。
 
 雪球热股榜需要登录态: 未配置 ``HOTLIST_XQ_COOKIE`` 时会明确失败并提示,
 由服务层降级为"该榜不可用", 不会静默产出空榜。
@@ -25,8 +25,6 @@ from app.custom.hotlist.sources import (
     parse_ths_stock,
     parse_xq_hot,
 )
-from app.custom.hotlist.contracts import FreeQuote, SourceFetchError
-from app.custom.hotlist.quotes.eastmoney import EastmoneySource
 
 logger = logging.getLogger(__name__)
 
@@ -130,39 +128,22 @@ class LiveGateway:
 
     async def _fetch_em(self, spec: ListSpec) -> HotList:
         rows = parse_em_rank(await self._post_json(EM_RANK_ENDPOINT, EM_RANK_BODY))
-        quotes = await self._em_quotes(spec, [row.symbol for row in rows])
+        # 不再调东财行情补全(其批量接口对非浏览器 TLS 指纹限流断连, 降级路径也常被限流)。
+        # 东财人气榜只取名次与代码; 名称/涨跌幅由同花顺等其余榜单提供。
         items = tuple(
             HotListItem(
                 rank=row.rank,
                 symbol=row.symbol,
-                name=(quotes[row.symbol].name or "") if row.symbol in quotes else "",
-                change_pct=quotes[row.symbol].change_pct if row.symbol in quotes else None,
+                name="",
+                change_pct=None,
                 rank_chg=row.rank_chg,
-                price=quotes[row.symbol].last_price if row.symbol in quotes else None,
+                price=None,
             )
             for row in rows
         )
         return HotList(
             key=spec.key, name=spec.name, source=spec.source, weight=spec.weight, items=items
         )
-
-    async def _em_quotes(self, spec: ListSpec, symbols: list[str]) -> dict[str, FreeQuote]:
-        """用项目免费行情源补名称/涨跌幅/现价。失败时降级为"只有名次", 并显式告警。"""
-        try:
-            fetched = await EastmoneySource(client=self._client).fetch_quotes(
-                symbols, DEFAULT_TIMEOUT
-            )
-        except (SourceFetchError, httpx.HTTPError) as exc:
-            logger.warning("hotlist eastmoney quote enrichment failed: %s", exc)
-            self._warnings.append(
-                {
-                    "key": spec.key,
-                    "name": spec.name,
-                    "message": f"东财行情补全失败, 名称/涨跌幅缺失: {exc}",
-                }
-            )
-            return {}
-        return {quote.symbol: quote for quote in fetched}
 
     async def _fetch_xq(self, spec: ListSpec) -> HotList:
         headers = {"Referer": "https://xueqiu.com/hq"}

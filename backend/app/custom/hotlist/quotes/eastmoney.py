@@ -95,7 +95,8 @@ class EastmoneySource(HttpSourceBase):
     # ---- 降级: 逐只日K 快照 ----
 
     #: 降级路径一次最多处理多少只(逐只请求, 不能无限打)
-    FALLBACK_MAX_SYMBOLS = 60
+    #: 东财人气榜一页 100 只, 保险丝需覆盖它, 否则降级直接放弃
+    FALLBACK_MAX_SYMBOLS = 120
     #: 降级路径并发数
     FALLBACK_CONCURRENCY = 6
 
