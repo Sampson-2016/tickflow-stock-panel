@@ -47,6 +47,7 @@ export const freeRealtimeApi = {
   testReplayDays: api.freeRealtimeTestReplayDays,
   testClear: api.freeRealtimeTestClear,
   testCollectSymbols: api.freeRealtimeTestCollectSymbols,
+  testWechatSend: (useAi: boolean) => api.wechatMonitorCheck(useAi),
 }
 
 export type FreeRealtimeConfig = Awaited<ReturnType<typeof api.freeRealtimeGetConfig>>

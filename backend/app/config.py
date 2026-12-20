@@ -112,6 +112,20 @@ class Settings(BaseSettings):
     backtest_matrix_cache_prewarm: bool = True
     backtest_matrix_cache_prewarm_years: int = 5
 
+    # 公众号监控 — 企业微信自建应用推送 + wewe-rss 抓取
+    # AI 总结复用工程现有 AI 配置(ai_base_url/ai_api_key/ai_model)，无需单独配模型。
+    # 均为可选; 留空则对应功能返回明确错误提示, 不影响行情主流程。
+    wecom_corp_id: str = ""
+    wecom_corp_secret: str = ""
+    wecom_agent_id: str = ""
+    wecom_to_user: str = "@all"
+    wewe_base_url: str = "http://localhost:4000"
+    # wewe-rss 后台授权码(AUTH_CODE), 用于调用其 tRPC 接口(添加/删除公众号源)
+    wewe_auth_code: str = ""
+    # 监控调度: 是否启用后台定时线程 + 检查间隔(秒, 默认 15 分钟)
+    wechat_monitor_enabled: bool = True
+    wechat_monitor_interval_sec: int = 900
+
     # Auth — 首次启动时预置访问密码(明文, 仅用于初始化, 详见 services/auth.bootstrap_from_env)
     # 公网服务器部署时免去 SSH 端口转发设密码的麻烦。写入 auth.json(哈希)后即不再读取。
     auth_password: str = ""

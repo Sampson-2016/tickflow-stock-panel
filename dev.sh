@@ -1,18 +1,25 @@
 #!/usr/bin/env bash
-# tickflow-stock-panel — 一键启动前后端
+# tickflow-stock-panel — 一键启动前后端 + 公众号监控面板
 #
 # 用法:
-#   ./dev.sh                          # 默认 backend:3018  frontend:3011
+#   ./dev.sh                          # 默认 backend:3018  frontend:3011  monitor:8080
 #   BACKEND_PORT=8000 ./dev.sh        # 改后端端口
 #   FRONTEND_PORT=5173 ./dev.sh       # 改前端端口
+#   MONITOR_PORT=9090 ./dev.sh        # 改监控面板端口
+#   MONITOR_DIR=/path/to/wechat-monitor ./dev.sh   # 指定监控项目路径
 #
-# Ctrl-C 同时关闭两端。
+# Ctrl-C 同时关闭三端。
 
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="$ROOT/backend"
 FRONTEND_DIR="$ROOT/frontend"
+
+# 公众号监控项目路径（默认指向已部署的 wechat-monitor 目录）
+MONITOR_DIR="${MONITOR_DIR:-$HOME/WorkBuddy/2026-12-20-19-02-07/wechat-monitor}"
+MONITOR_PORT="${MONITOR_PORT:-8080}"
+# 监控面板默认跳过 AI 总结以外的额外依赖，纯 httpx 即可跑（本机已有 python3）
 
 # Read only the launcher-owned keys from .env. Do not source the whole file:
 # .env is data, not a shell script, and may contain values that are unsafe or
@@ -89,6 +96,7 @@ require_cmd() {
 
 require_cmd uv   "curl -LsSf https://astral.sh/uv/install.sh | sh"
 require_cmd pnpm "npm i -g pnpm   或   corepack enable && corepack prepare pnpm@9 --activate"
+require_cmd python3 "brew install python3"
 
 # ===== 2. 端口占用检查 —— 占用就直接 kill =====
 free_port() {
@@ -119,6 +127,7 @@ free_port() {
 }
 free_port backend  "$BACKEND_PORT"
 free_port frontend "$FRONTEND_PORT"
+free_port monitor  "$MONITOR_PORT"
 
 # ===== 3. 依赖安装 =====
 if [ ! -d "$BACKEND_DIR/.venv" ] || [ "${#BACKEND_EXTRA_ARGS[@]}" -gt 0 ]; then
@@ -136,6 +145,15 @@ if [ ! -d "$FRONTEND_DIR/node_modules" ]; then
   info "前端首次启动 — 安装 Node 依赖..."
   ( cd "$FRONTEND_DIR" && pnpm install )
   ok "前端依赖装好了"
+fi
+
+# 公众号监控面板：仅需 httpx，缺了才装（装进监控项目自己的 .venv 不污染全局）
+if [ -d "$MONITOR_DIR" ]; then
+  if ! python3 -c "import httpx" >/dev/null 2>&1; then
+    info "监控面板 — 安装 httpx 依赖..."
+    ( cd "$MONITOR_DIR" && python3 -m venv .venv && ./.venv/bin/pip install -q httpx )
+    ok "监控面板依赖装好了"
+  fi
 fi
 
 # ===== 4. 启动 + 日志前缀 =====
@@ -167,8 +185,9 @@ echo -e "${BLUE}│${NC}  ${GREEN}tickflow-stock-panel${NC}                     
 echo -e "${BLUE}│${NC}                                              ${BLUE}│${NC}"
 echo -e "${BLUE}│${NC}  backend   ${YELLOW}http://$DISPLAY_HOST:$BACKEND_PORT${NC}          ${BLUE}│${NC}"
 echo -e "${BLUE}│${NC}  frontend  ${YELLOW}http://$DISPLAY_HOST:$FRONTEND_PORT${NC}          ${BLUE}│${NC}"
+echo -e "${BLUE}│${NC}  monitor   ${YELLOW}http://$DISPLAY_HOST:$MONITOR_PORT${NC}          ${BLUE}│${NC}"
 echo -e "${BLUE}│${NC}                                              ${BLUE}│${NC}"
-echo -e "${BLUE}│${NC}  Ctrl-C 同时关闭两端                          ${BLUE}│${NC}"
+echo -e "${BLUE}│${NC}  Ctrl-C 同时关闭三端                          ${BLUE}│${NC}"
 echo -e "${BLUE}╰──────────────────────────────────────────────╯${NC}"
 echo
 
@@ -189,6 +208,28 @@ PIDS+=("$!")
     | prefix_awk "$(printf "${GREEN}[frontend]${NC} ")"
 ) &
 PIDS+=("$!")
+
+# 公众号监控面板（可选：MONITOR_DIR 不存在时跳过，仅提示）
+if [ -d "$MONITOR_DIR" ]; then
+  (
+    cd "$MONITOR_DIR"
+    # 加载监控项目自己的 .env（含企业微信/MiniMax 配置）
+    if [ -f ".env" ]; then set -a; source ".env"; set +a; fi
+    # 本地调试时 wewe-rss 地址用 localhost（Docker 内才是容器名）
+    export WEWE_BASE_URL="${WEWE_BASE_URL:-http://localhost:4000}"
+    # 优先用监控项目自己的 venv 里的 python，否则用系统 python3
+    if [ -x ".venv/bin/python" ]; then
+      PY=".venv/bin/python"
+    else
+      PY="python3"
+    fi
+    "$PY" panel.py --port "$MONITOR_PORT" 2>&1 \
+      | prefix_awk "$(printf "${GRAY}[monitor ]${NC} ")"
+  ) &
+  PIDS+=("$!")
+else
+  warn "未找到监控项目目录 $MONITOR_DIR，跳过监控面板。可用 MONITOR_DIR=... 指定。"
+fi
 
 # 等任一退出(bash 4.3+)或全部退出(老 bash)
 if wait -n 2>/dev/null; then

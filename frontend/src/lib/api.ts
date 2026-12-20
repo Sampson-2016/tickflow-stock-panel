@@ -3729,6 +3729,50 @@ export const api = {
     }>(
       '/api/free-realtime/test/collect-symbols',
     ),
+  // 公众号监控
+  wechatMonitorSources: () =>
+    request<{
+      items: Array<{ id: string; name: string; intro?: string; cover?: string; syncTime?: number; updateTime?: number }>
+    }>('/api/wechat-monitor/sources'),
+  wechatMonitorAddSource: (link: string) =>
+    request<{ ok: boolean; feed: { id: string; name: string } }>(
+      '/api/wechat-monitor/sources',
+      { method: 'POST', body: JSON.stringify({ link }) },
+    ),
+  wechatMonitorDeleteSource: (feedId: string) =>
+    request<{ ok: boolean; id: string }>(
+      `/api/wechat-monitor/sources/${encodeURIComponent(feedId)}`,
+      { method: 'DELETE' },
+    ),
+  wechatMonitorStatus: () =>
+    request<{
+      enabled: boolean
+      interval_sec: number
+      wecom_configured: boolean
+      ai_configured: boolean
+      wewe_base_url: string
+      seen_count: number
+      last_run: { ts: number; new_count: number; error: string | null }
+      thread_running: boolean
+    }>('/api/wechat-monitor/status'),
+  wechatMonitorCheck: (useAi?: boolean) =>
+    request<{
+      ok: boolean
+      checked: number
+      new_count: number
+      pushed: number
+      errors: string[]
+    }>(
+      '/api/wechat-monitor/check',
+      { method: 'POST', body: JSON.stringify(useAi === undefined ? {} : { use_ai: useAi }) },
+    ),
+  wechatMonitorBaseline: () =>
+    request<{ ok: boolean; marked: number }>(
+      '/api/wechat-monitor/baseline',
+      { method: 'POST' },
+    ),
+  wechatMonitorTestPush: () =>
+    request<{ ok: boolean }>('/api/wechat-monitor/test-push', { method: 'POST' }),
 }
 
 // ===== Pipeline =====

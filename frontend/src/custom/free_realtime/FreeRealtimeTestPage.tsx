@@ -4,6 +4,8 @@ import {
   Pause,
   Play,
   RefreshCcw,
+  Send,
+  Sparkles,
   Trash2,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
@@ -119,6 +121,22 @@ export function FreeRealtimeTestPage() {
       qc.invalidateQueries({ queryKey: FR_TEST_STATUS_KEY })
       qc.invalidateQueries({ queryKey: ['free-realtime', 'intraday'] })
     },
+  })
+  const wechatRawMut = useMutation({
+    mutationFn: () => freeRealtimeApi.testWechatSend(false),
+    onSuccess: (r) => {
+      if (r.pushed > 0) toast(`原文直发成功，推送 ${r.pushed} 篇`, 'success')
+      else toast(`无新文章（本轮检查 ${r.checked} 篇）`, 'success')
+    },
+    onError: (e: Error) => toast(e.message, 'error'),
+  })
+  const wechatAiMut = useMutation({
+    mutationFn: () => freeRealtimeApi.testWechatSend(true),
+    onSuccess: (r) => {
+      if (r.pushed > 0) toast(`AI 总结推送成功，推送 ${r.pushed} 篇`, 'success')
+      else toast(`无新文章（本轮检查 ${r.checked} 篇）`, 'success')
+    },
+    onError: (e: Error) => toast(e.message, 'error'),
   })
 
   function changeAcceleration(a: number) {
@@ -417,6 +435,35 @@ export function FreeRealtimeTestPage() {
             />
           </div>
         )}
+      </section>
+
+      {/* ── 公众号信息发送模块 ── */}
+      <section className="rounded border p-4">
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-lg font-medium">公众号信息发送</h2>
+        </div>
+        <p className="mb-3 text-sm text-muted-foreground">
+          从 wewe-rss 抓取最新一篇公众号文章，推送到企业微信（测试用）。
+        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            className={BTN_SECONDARY}
+            onClick={() => wechatRawMut.mutate()}
+            disabled={wechatRawMut.isPending || wechatAiMut.isPending}
+          >
+            <Send className="size-4" /> 原文直发
+          </button>
+          <button
+            className={BTN_PRIMARY}
+            onClick={() => wechatAiMut.mutate()}
+            disabled={wechatAiMut.isPending || wechatRawMut.isPending}
+          >
+            <Sparkles className="size-4" /> AI 总结推送
+          </button>
+          {(wechatRawMut.isPending || wechatAiMut.isPending) && (
+            <span className="text-xs text-muted-foreground">抓取并发送中…</span>
+          )}
+        </div>
       </section>
     </div>
   )
