@@ -1618,9 +1618,140 @@ export interface StrategyAlertEvent {
   [key: string]: unknown
 }
 
+// ===== 人气榜汇总 (二开扩展 /api/custom/hotlist) =====
+// 口径: change_pct 一律小数制 (0.0376 = 3.76%), 与项目实时行情契约一致。
+
+export interface HotListItemRow {
+  rank: number
+  symbol: string
+  name: string
+  change_pct: number | null
+  heat: number | null
+  rank_chg: number | null
+  concepts: string[]
+  popularity: string
+  price: number | null
+}
+
+export interface HotListEntry {
+  key: string
+  name: string
+  source: string
+  weight: number
+  items: HotListItemRow[]
+  /** 该榜最近一次成功抓取的时间 (沿用旧数据时早于 generated_at) */
+  fetched_at: string
+  /** 本轮抓取失败, 沿用上一次成功数据 */
+  reused: boolean
+}
+
+export interface HotListSourceMeta {
+  heat: number | null
+  rank_chg: number | null
+  popularity: string
+}
+
+export interface HotStockRow {
+  symbol: string
+  name: string
+  ranks: Record<string, number>
+  change_pcts: Record<string, number | null>
+  meta: Record<string, HotListSourceMeta>
+  concepts: string[]
+  appear: number
+  best: number
+  avg: number
+  sd: number
+  consensus: number
+  raw: number
+  score: number
+  change_pct: number | null
+  change_pct_min: number | null
+  change_pct_max: number | null
+  limit_up: boolean
+  limit_down: boolean
+  price: number | null
+}
+
+export interface HotPlateRow {
+  rank: number
+  code: string
+  name: string
+  change_pct: number | null
+  hot_tag: string
+  tag: string
+  heat: number | null
+}
+
+export interface HotListStats {
+  list_count: number
+  total: number
+  up: number
+  down: number
+  flat: number
+  limit_up: number
+  limit_down: number
+  avg_change_pct: number | null
+  full_coverage: number
+  resonance: number
+}
+
+export interface HotListError {
+  key: string
+  name: string
+  message: string
+}
+
+export interface HotListSnapshot {
+  mode: 'live' | 'mock'
+  cached: boolean
+  stale: boolean
+  reused: string[]
+  plates_reused: boolean
+  generated_at: string
+  lists: HotListEntry[]
+  stocks: HotStockRow[]
+  plates: HotPlateRow[]
+  stats: HotListStats
+  errors: HotListError[]
+}
+
+export interface HotListModeStatus {
+  cached: boolean
+  generated_at: string | null
+  stale: boolean
+}
+
+export interface HotListStatus {
+  ttl_seconds: number
+  injected: Record<string, number>
+  live: HotListModeStatus
+  mock: HotListModeStatus
+}
+
 // ===== API surface =====
 export const api = {
   health: () => request<{ status: string; version: string; mode: string }>('/health'),
+
+  // ===== 人气榜汇总 (二开扩展) =====
+  hotListSnapshot: (mode: 'live' | 'mock' = 'live', force = false) =>
+    request<HotListSnapshot>(`/api/custom/hotlist/snapshot?mode=${mode}&force=${force}`),
+  hotListStatus: () => request<HotListStatus>('/api/custom/hotlist/status'),
+  hotListInject: (source: string, times: number) =>
+    request<Record<string, number>>('/api/custom/hotlist/test/inject', {
+      method: 'POST',
+      body: JSON.stringify({ source, times }),
+    }),
+  hotListTtl: (ttlSeconds: number) =>
+    request<{ ttl_seconds: number }>('/api/custom/hotlist/test/ttl', {
+      method: 'POST',
+      body: JSON.stringify({ ttl_seconds: ttlSeconds }),
+    }),
+  hotListClear: (mode: 'live' | 'mock' | null = null) =>
+    request<{ cleared: string[]; injected: Record<string, number> }>(
+      '/api/custom/hotlist/test/clear',
+      { method: 'POST', body: JSON.stringify({ mode }) },
+    ),
 
   // ===== Auth (访问认证) =====
   authStatus: () =>

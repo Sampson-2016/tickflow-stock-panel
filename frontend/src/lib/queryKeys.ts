@@ -18,6 +18,11 @@ export const QK = {
   dataSources:    ['data-sources'] as const,
   quoteStatus:    ['quote-status'] as const,
   quoteInterval:  ['quote-interval'] as const,
+
+  // 人气榜汇总 (二开扩展) —— 不进 SSE 失效列表, 由页面自身 5 分钟轮询驱动
+  hotListSnapshot:   (mode: string = 'live') => ['hotlist-snapshot', mode] as const,
+  hotListStatus:     ['hotlist-status'] as const,
+
   overviewMarket: (asOf?: string, market?: string) => ['overview-market', asOf ?? 'latest', market ?? 'cn'] as const,
   indexQuotes:    ['index-quotes'] as const,
   indexList:      ['index-list'] as const,
