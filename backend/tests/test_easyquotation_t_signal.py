@@ -285,8 +285,10 @@ class TestOnRealtimeDf:
         from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
 
         mod = fresh_module
-        # 防抖间隔设 0: 测试轮次在同一秒内完成, 否则再触发会被 60s 防抖吞掉
-        mod.save_config({"cooldown_seconds": 0})
+        # 防抖间隔设 0: 测试轮次在同一秒内完成, 否则再触发会被 60s 防抖吞掉;
+        # 跨方向最小间隔也设 0: 本测试只验证闸门机制, 同秒内的解除→再触发
+        # 会被 300s 默认间隔拦住 (那是独立特性, 有专门测试)
+        mod.save_config({"cooldown_seconds": 0, "min_symbol_interval_sec": 0})
         monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
         poller = mod.POLLER
         monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: ["600519.SH"])

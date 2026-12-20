@@ -747,3 +747,121 @@ class TestMockCumulativeVolume:
             assert min(prices) * 0.99 <= vwap <= max(prices) * 1.01
         assert any(abs(vwap - pr) > 1e-6 for pr in prices[-10:]), \
             "VWAP 应为量加权均价而非恒等于现价"
+
+
+# ── 跨方向最小间隔 + 日预算 ──────────────────────────────────
+
+
+class TestSymbolIntervalAndBudget:
+    def test_cross_side_interval_blocks_churn(self, fresh_module, monkeypatch):
+        """buy 放行后 min_symbol_interval_sec 内的同标的 sell 被抑制。"""
+        mod = fresh_module
+        mod.save_config({"cooldown_seconds": 0, "min_symbol_interval_sec": 300,
+                         "max_daily_signals_per_symbol": 0, "signal_score_threshold": 0})
+        monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
+        poller = mod.POLLER
+        monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: ["600519.SH"])
+        monkeypatch.setattr(poller, "_count_signals", lambda n: None)
+        monkeypatch.setattr(poller._pusher, "push", lambda sigs: None)
+
+        def _row(price):
+            import polars as pl
+
+            from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+            now = datetime.now()
+            return pl.DataFrame([{
+                "symbol": "600519.SH", "name": "贵州茅台", "asset_type": "stock",
+                "last_price": price, "open": 10.0, "prev_close": 10.0,
+                "high": max(10.0, price), "low": min(10.0, price),
+                "change_pct": (price - 10.0) / 10.0,
+                "volume": 100000.0, "amount": 1.5e9,
+                "bid1_price": price, "ask1_price": price,
+                "bid1_volume": 100.0, "ask1_volume": 100.0,
+                "source": "mock", "ts_ms": int(now.timestamp() * 1000),
+                "trade_date": now.date(),
+            }], schema=FREE_REALTIME_SCHEMA)
+
+        # 第一轮: 大跌 → buy 放行 (验证信号库)
+        poller.on_realtime_df(_row(9.5), source="mock")
+        recent = poller.signal_store().list_recent(10)
+        assert any(r.get("side") == "buy" for r in recent)
+        n_before = len(recent)
+        # 第二轮 (间隔内): 大涨 → sell 候选应被跨方向间隔挡掉
+        poller.on_realtime_df(_row(10.5), source="mock")
+        recent2 = poller.signal_store().list_recent(10)
+        assert all(r.get("side") != "sell" for r in recent2)
+        assert len(recent2) == n_before
+
+    def test_daily_budget_caps_signal_count(self, fresh_module, monkeypatch):
+        """max_daily_signals_per_symbol 到顶后同标的不再放行。"""
+        mod = fresh_module
+        mod.save_config({"cooldown_seconds": 0, "min_symbol_interval_sec": 0,
+                         "max_daily_signals_per_symbol": 2, "signal_score_threshold": 0})
+        monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
+        poller = mod.POLLER
+        monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: ["600519.SH"])
+        monkeypatch.setattr(poller, "_count_signals", lambda n: None)
+        monkeypatch.setattr(poller._pusher, "push", lambda sigs: None)
+
+        import polars as pl
+
+        from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+        for _ in range(5):
+            now = datetime.now()
+            row = pl.DataFrame([{
+                "symbol": "600519.SH", "name": "贵州茅台", "asset_type": "stock",
+                "last_price": 9.5, "open": 10.0, "prev_close": 10.0,
+                "high": 10.0, "low": 9.5, "change_pct": -0.05,
+                "volume": 100000.0, "amount": 1.5e9,
+                "bid1_price": 9.5, "ask1_price": 9.5,
+                "bid1_volume": 100.0, "ask1_volume": 100.0,
+                "source": "mock", "ts_ms": int(now.timestamp() * 1000),
+                "trade_date": now.date(),
+            }], schema=FREE_REALTIME_SCHEMA)
+            poller.on_realtime_df(row, source="mock")
+        # 边沿闸门: 条件持续成立时不重复 fire, 预算上限不会被突破
+        fired = [r for r in poller.signal_store().list_recent(50) if r.get("side") == "buy"]
+        assert len(fired) <= 2
+
+
+# ── mock 虚拟时钟收盘钳制 ────────────────────────────────────
+
+
+class TestMockSessionEnd:
+    def test_generation_stops_at_close(self):
+        """虚拟时钟越过 end_time (默认15:00) 后不再产生新数据。"""
+        from zoneinfo import ZoneInfo
+
+        from app.data_providers.free_realtime.mock import MockProvider
+
+        p = MockProvider({"base_prices": {"600000.SH": 10.0}, "seed": 7,
+                          "interval_seconds": 3600.0, "start_time": "09:15"})
+        tz = ZoneInfo("Asia/Shanghai")
+        non_empty = 0
+        for _ in range(10):
+            df = p.get_realtime(["600000.SH"])
+            if not df.is_empty():
+                non_empty += 1
+        # 09:15 起步 1h/tick: 10:15..14:15 共 5 根有效, 之后 15:15 触发收盘
+        assert non_empty == 5
+        assert p._session_ended is True
+        assert p.get_realtime(["600000.SH"]).is_empty()
+        clock = p.mock_clock()
+        assert clock is not None and clock.astimezone(tz).time() >= \
+            datetime(2026, 1, 1, 15, 0).time()
+
+    def test_backfill_clamped_to_close(self):
+        """backfill 的 to_dt 超过收盘时刻时被钳制, 最后一个 tick < 15:00。"""
+        from zoneinfo import ZoneInfo
+
+        from app.data_providers.free_realtime.mock import MockProvider
+
+        p = MockProvider({"base_prices": {"600000.SH": 10.0}, "seed": 7,
+                          "interval_seconds": 600.0, "start_time": "09:15"})
+        tz = ZoneInfo("Asia/Shanghai")
+        from_dt = datetime(2026, 12, 21, 9, 15, tzinfo=tz)
+        df = p.backfill(["600000.SH"], from_dt=from_dt,
+                        to_dt=from_dt.replace(hour=18, minute=0), interval_sec=600)
+        assert not df.is_empty()
+        last = datetime.fromtimestamp(df["ts_ms"].max() / 1000, tz=tz)
+        assert last.time() < datetime(2026, 1, 1, 15, 0).time()

@@ -106,6 +106,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "regime_filter": True,
     # 时段加权: 早盘降分防噪音, 尾盘加分抓趋势
     "session_weight": True,
+    # 同标的跨方向最小间隔 (秒): 买入/卖出信号互不共用闸门 key,
+    # 没有全局间隔时震荡行情会几分钟内买卖来回打脸; 0 = 关闭
+    "min_symbol_interval_sec": 300,
+    # 每标的每日信号预算: 做 T 手续费+滑点约 0.15~0.2% 单边,
+    # 高频信号收益覆盖不了成本; 0 = 不限
+    "max_daily_signals_per_symbol": 8,
 }
 
 # 字段白名单, PUT /config 时过滤未知字段 (fail-closed, 避免外部误传)
@@ -1739,6 +1745,9 @@ class TSignalPoller:
         self._signals_lock = threading.Lock()
         self._signals_today = 0
         self._signals_today_date = ""
+        # 跨方向防打脸: 每标的最近一次放行时间 + 每日信号预算计数 (key="day|symbol")
+        self._last_symbol_fire: dict[str, float] = {}
+        self._symbol_day_budget: dict[str, int] = {}
 
     @property
     def running(self) -> bool:
@@ -1769,6 +1778,8 @@ class TSignalPoller:
         removed_outcomes = self._outcomes.purge_source("mock")
         self._gate.reset()
         self._evaluator.reset_runtime()
+        self._last_symbol_fire.clear()
+        self._symbol_day_budget.clear()
         memory_bars = self._intraday.clear_memory()
         logger.info(
             "t_signal: 已清理 mock 测试数据 (信号 %d 条, 胜率记录 %d 条, 内存 bar %d 根)",
@@ -2047,21 +2058,49 @@ class TSignalPoller:
             ))
 
         # 边沿闸门 (替代纯时间冷却) + 落盘 + 胜率登记
+        # 同标的跨方向最小间隔 + 日预算: 闸门 key 是 (symbol,kind,side),
+        # 买卖两向互不设防 — 震荡行情会几分钟内买卖来回打脸, 高频信号
+        # 也覆盖不了做 T 成本, 在闸门前按标的维度再过滤一层
+        min_interval = max(0, int(cfg.get("min_symbol_interval_sec") or 0))
+        budget = int(cfg.get("max_daily_signals_per_symbol") or 0)
+        now_t = time.time()
+        # 已在闸门 active 里的 key 是「条件持续/恶化升级」的重报, 不算打脸,
+        # 跳过间隔检查 (升级本身有档位门槛, 自限频); 只挡新条件的翻转
+        active_keys = set(self._gate.snapshot()["active"].keys())
+        # 预算计数带日期前缀, 顺手清理过期日, 避免长期运行内存缓慢增长
+        for bkey in list(self._symbol_day_budget):
+            if not bkey.startswith(day):
+                self._symbol_day_budget.pop(bkey, None)
+        gated: list[TSignal] = []
+        for s in aggregated:
+            key = (s.symbol, s.kind, s.side)
+            if min_interval > 0 and key not in active_keys:
+                last = self._last_symbol_fire.get(s.symbol)
+                if last is not None and now_t - last < min_interval:
+                    continue
+            if budget > 0 and self._symbol_day_budget.get(f"{day}|{s.symbol}", 0) >= budget:
+                continue
+            gated.append(s)
+
         accepted: list[TSignal] = []
         seen: set[tuple[str, str, str]] = set()
         snapshot = self._gate.snapshot()
         self._pending_rollback = (snapshot, 0)
-        for s in aggregated:
+        for s in gated:
             key = (s.symbol, s.kind, s.side)
             seen.add(key)
             level = int(abs(s.change_pct) / threshold) if (s.kind == KIND_PRICE and threshold > 0) else 0
             if self._gate.feed(key, True, level=level, min_refire_sec=cooldown, day=day):
                 accepted.append(s)
+                self._last_symbol_fire[s.symbol] = now_t
+                self._symbol_day_budget[f"{day}|{s.symbol}"] = (
+                    self._symbol_day_budget.get(f"{day}|{s.symbol}", 0) + 1
+                )
                 self._store.append(s)
                 self._outcomes.track(s.to_dict())
         # 本轮未出现的 (symbol, kind, side) 视为条件解除 → 静默复位
         self._gate.sweep(seen)
-        self._pending_rollback = (snapshot, len(accepted)) if accepted else None
+        self._pending_rollback = (snapshot, list(accepted)) if accepted else None
         return accepted
 
     def _on_push_fail(self, group: list[TSignal]) -> None:
@@ -2075,14 +2114,25 @@ class TSignalPoller:
         pending = self._pending_rollback
         if pending is None:
             return
-        snapshot, n = pending
-        if n <= 0:
+        snapshot, accepted = pending
+        if not accepted:
             return
         self._gate.restore(snapshot)
+        # 跨方向间隔 + 日预算也要同步撤销: 否则回滚后的重试会被
+        # 刚登记的 last_symbol_fire 挡住 min_interval 秒, 等于白回滚
+        day = datetime.now().strftime("%Y-%m-%d")
+        for s in accepted:
+            if self._last_symbol_fire.get(s.symbol) is not None:
+                self._last_symbol_fire.pop(s.symbol, None)
+            bkey = f"{day}|{s.symbol}"
+            if bkey in self._symbol_day_budget:
+                self._symbol_day_budget[bkey] -= 1
+                if self._symbol_day_budget[bkey] <= 0:
+                    self._symbol_day_budget.pop(bkey, None)
         self._pending_rollback = None
         logger.warning(
             "t-signal: 飞书推送失败, 已回滚闸门快照 (%d 条信号), 下一轮条件仍成立时将重推",
-            n,
+            len(accepted),
         )
 
 

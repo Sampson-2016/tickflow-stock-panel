@@ -1084,6 +1084,17 @@ def _push_overbought_signals(
         except Exception as e:
             logger.debug("overbought name_map build failed: %s", e)
             name_map = {}
+        # 兜底二: 持仓 T 标的清单的名称 (mock 链路报价 name 常回落为代码本身,
+        # 且标的可能不在超买超卖清单里); setdefault 保持清单名称优先
+        try:
+            from app.custom.easyquotation_t_signal import PositionTStore
+
+            for it in PositionTStore().list_all():
+                sym, nm = it.get("symbol"), it.get("name")
+                if sym and nm and nm != sym:
+                    name_map.setdefault(sym, nm)
+        except Exception as e:
+            logger.debug("overbought position-name fallback failed: %s", e)
         lines = []
         for key, d in pending:
             arrow = "↑超买" if d["direction"] == "overbought" else "↓超卖"

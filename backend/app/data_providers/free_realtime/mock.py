@@ -159,11 +159,16 @@ class MockProvider(FreeRealtimeProvider):
         t = _parse_start_time(self._config.get("start_time"))
         if t is None:
             self._mock_clock = None
-            return
-        now = datetime.now(CN_TZ)
-        self._mock_clock = datetime(
-            now.year, now.month, now.day, t.hour, t.minute, tzinfo=CN_TZ
-        )
+        else:
+            now = datetime.now(CN_TZ)
+            self._mock_clock = datetime(
+                now.year, now.month, now.day, t.hour, t.minute, tzinfo=CN_TZ
+            )
+        self._session_ended = False
+
+    def _session_end_time(self) -> dt_time:
+        """虚拟交易日收盘时刻 (config end_time, 默认 15:00 A 股收盘)。"""
+        return _parse_start_time(self._config.get("end_time")) or dt_time(15, 0)
 
     def mock_clock(self) -> datetime | None:
         """当前虚拟时钟；None 表示使用真实时间。"""
@@ -172,6 +177,7 @@ class MockProvider(FreeRealtimeProvider):
     def set_mock_clock(self, dt: datetime) -> None:
         """外部强制设置虚拟时钟（用于回放控制）。"""
         self._mock_clock = dt
+        self._session_ended = False
 
     def step_mock_clock(self, delta_seconds: float) -> None:
         """推进虚拟时钟；仅当 start_time 已配置时生效。"""
@@ -195,6 +201,14 @@ class MockProvider(FreeRealtimeProvider):
         """
         if not symbols or interval_sec <= 0 or to_dt <= from_dt:
             return empty_realtime_df()
+
+        # 钳制到虚拟交易日收盘: 越过 end_time 后 get_realtime 会置收盘标志并
+        # 停止推进时钟, 回放 while 循环依赖时钟推进, 不钳会死循环
+        end_t = self._session_end_time()
+        end_dt = from_dt.replace(hour=end_t.hour, minute=end_t.minute,
+                                 second=0, microsecond=0)
+        if end_dt > from_dt and to_dt > end_dt:
+            to_dt = end_dt
 
         # 让第一个 tick 落在 from_dt：get_realtime 内部先 advance +interval 再生成 tick
         # 所以 clock 设为 from_dt - interval，第一次调用后 advance 到 from_dt
@@ -249,9 +263,16 @@ class MockProvider(FreeRealtimeProvider):
         # 虚拟时钟优先：每次调用前推进一个 base interval（仅回放/循环节奏一致）
         now = datetime.now(CN_TZ)
         if self._mock_clock is not None:
+            if self._session_ended:
+                # 虚拟交易日已收盘: 不再产生新数据 (行情源收盘语义),
+                # 持仓T/超买超卖/分钟bar 下游自然全部停止, 时间轴停在 end_time
+                return empty_realtime_df()
             base = float(self._config.get("interval_seconds", 1.0))
             self._mock_clock = self._mock_clock + timedelta(seconds=base)
             now = self._mock_clock
+            if now.time() >= self._session_end_time():
+                self._session_ended = True
+                return empty_realtime_df()
         ts_ms = int(now.timestamp() * 1000)
         trade_date = now.date()
         base_prices = self._config.get("base_prices", {})
