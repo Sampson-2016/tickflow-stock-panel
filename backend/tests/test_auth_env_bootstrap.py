@@ -47,20 +47,28 @@ def test_bootstrap_recovers_compose_interpolated_password_from_raw_env(
     assert auth.bootstrap_from_env() is True
     assert auth_path.exists()
     assert password not in auth_path.read_text(encoding="utf-8")
-    assert auth.verify_and_create_session(password) is not None
-    assert auth.verify_and_create_session("pw-secret") is None
+    assert auth.verify_and_create_session(auth.DEFAULT_USERNAME, password) is not None
+    assert auth.verify_and_create_session(auth.DEFAULT_USERNAME, "pw-secret") is None
 
 
-def test_bootstrap_from_env_does_not_override_existing_password(
+def test_bootstrap_same_password_keeps_file_and_sessions(
     isolated_auth_store: tuple[ModuleType, Path, Path],
 ) -> None:
+    """密码与 .env 一致时 bootstrap 幂等: 不重写 auth.json、不清会话。
+
+    当前设计以 .env 为唯一真值源, 改密码会覆盖 auth.json; 但若值未变,
+    必须无副作用, 否则每次重启都会踢掉所有在线用户。
+    """
     auth, auth_path, env_path = isolated_auth_store
-    auth.set_password("web-managed-secret")
+    auth.set_password(auth.DEFAULT_USERNAME, "web-managed-secret")
+    token = auth.verify_and_create_session(auth.DEFAULT_USERNAME, "web-managed-secret")
+    assert token is not None
+    # 建会话会持久化 token, 基准快照须在其之后取
     before = auth_path.read_bytes()
-    env_path.write_text("AUTH_PASSWORD=replacement-secret\n", encoding="utf-8")
-    app_config.settings.auth_password = "replacement-secret"
+    env_path.write_text("AUTH_PASSWORD=web-managed-secret\n", encoding="utf-8")
+    app_config.settings.auth_password = "web-managed-secret"
 
     assert auth.bootstrap_from_env() is False
     assert auth_path.read_bytes() == before
-    assert auth.verify_and_create_session("web-managed-secret") is not None
-    assert auth.verify_and_create_session("replacement-secret") is None
+    assert auth.is_valid_session(token) is True
+    assert auth.verify_and_create_session(auth.DEFAULT_USERNAME, "web-managed-secret") is not None

@@ -18,11 +18,17 @@ def _isolated(tmp_path, monkeypatch):
     preferences._invalidate_cache()
 
 
-def _patched_loads(monkeypatch, counter: dict):
+def _patched_loads(monkeypatch, counter: dict, watched: set[str]):
+    """只统计对目标文件内容的解析。
+
+    不能裸计数所有 json.loads: 沙箱/测试运行时的文件访问钩子内部也会
+    json.loads 握手消息, 会被误计入, 导致断言与实际业务读盘次数不符。
+    """
     real_loads = json.loads
 
     def _counting(text):
-        counter["loads"] += 1
+        if isinstance(text, str) and text in watched:
+            counter["loads"] += 1
         return real_loads(text)
 
     monkeypatch.setattr(preferences.json, "loads", _counting)
@@ -31,7 +37,7 @@ def _patched_loads(monkeypatch, counter: dict):
 def test_second_load_hits_cache_without_disk_parse(_isolated, monkeypatch):
     _isolated.write_text(json.dumps({"realtime_quotes_enabled": True}), encoding="utf-8")
     counter = {"loads": 0}
-    _patched_loads(monkeypatch, counter)
+    _patched_loads(monkeypatch, counter, {_isolated.read_text(encoding="utf-8")})
 
     assert preferences.load()["realtime_quotes_enabled"] is True
     assert preferences.load()["realtime_quotes_enabled"] is True

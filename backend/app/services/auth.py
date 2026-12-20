@@ -126,6 +126,30 @@ def get_username() -> str:
     return d.get("username") or DEFAULT_USERNAME
 
 
+def set_password(username: str, password: str) -> None:
+    """设置/修改访问凭证 (用户名 + 密码), 清空所有现有会话。
+
+    供 /api/auth/setup 与 /api/auth/change-password 调用。密码只以 PBKDF2
+    哈希落盘, 明文不写任何文件。改凭证后旧会话全部失效, 强制重新登录。
+    """
+    global _configured_cache
+    if len(password) < 6:
+        raise ValueError("密码至少 6 位")
+    user = (username or "").strip() or DEFAULT_USERNAME
+    salt_hex, hash_hex = _hash_password(password)
+    with _lock:
+        _sessions.clear()
+        _save({
+            "username": user,
+            "password_hash": hash_hex,
+            "password_salt": salt_hex,
+            "updated_at": int(time.time()),
+            "sessions": {},
+        })
+    _configured_cache = None  # 失效缓存, is_configured 下次重读最新真值
+    logger.info("access credentials set (username=%s)", user)
+
+
 def ensure_default_credentials() -> None:
     """确保 auth.json 至少存在 username 字段 (默认 admin)。
 

@@ -64,12 +64,21 @@ class _CapturingStrategyEngine:
         })
         return ScreenerResult(as_of=context.as_of, strategy=strategy_id)
 
-    def run_all(self, context, *, params_map=None, overrides_map=None, strategy_ids=None):
+    def run_all(
+        self,
+        context,
+        *,
+        params_map=None,
+        overrides_map=None,
+        strategy_ids=None,
+        pools_map=None,
+    ):
         self.calls.append({
             "kind": "run_all",
             "params_map": params_map,
             "overrides_map": overrides_map,
             "strategy_ids": strategy_ids,
+            "pools_map": pools_map,
         })
         return {
             strategy_id: ScreenerResult(as_of=context.as_of, strategy=strategy_id)

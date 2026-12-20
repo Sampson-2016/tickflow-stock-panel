@@ -295,6 +295,27 @@ class MiningRunStore:
             _atomic_write_text(path, text)
         return event
 
+    def transition_status_with_event(
+        self,
+        run_id: str,
+        status: MiningRunStatus,
+        event_type: str,
+        payload: Mapping[str, Any] | None = None,
+        *,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        """在同一把锁内完成状态转换与事件追加, 对外呈现原子快照。
+
+        状态写在 manifest.json, 事件写在 events.jsonl。若分两次各自加锁,
+        外部轮询可能在两者之间看到「状态已是终态但事件还没落盘」的不一致
+        快照 (终态事件缺失)。_STORE_LOCK 是可重入锁, 外层持锁期间内部调用
+        transition_status / append_event 不会死锁, 且读者无法插入。
+        """
+        with _STORE_LOCK:
+            manifest = self.transition_status(run_id, status, error=error)
+            self.append_event(run_id, event_type, payload)
+        return manifest
+
     def read_events(self, run_id: str, *, after_id: int = 0) -> list[dict[str, Any]]:
         """Read retained events whose monotonically increasing ID is greater than ``after_id``."""
         if isinstance(after_id, bool) or not isinstance(after_id, int) or after_id < 0:

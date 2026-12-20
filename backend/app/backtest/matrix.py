@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import threading
 import time
@@ -3662,6 +3663,10 @@ def build_matrix_score(
     # 避免整个策略请求因单一特征不可用而失败。
     available = {}
     for name, weight in weights.items():
+        # 数据层缺字段可降级, 但非法特征名必须先拒绝: 否则注入串/拼错的名字
+        # 会被当成「该市场数据缺失」静默跳过, 用户拿到错误分数却无感知。
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            raise ValueError(f"unsupported matrix feature: {name}")
         if name in {"open", "high", "low", "close", "volume"} or name in market.fields \
                 or _is_supported_matrix_feature(name):
             available[name] = weight

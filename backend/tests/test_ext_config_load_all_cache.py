@@ -16,11 +16,17 @@ def _clean_cache():
     ext_data._load_all_cache.clear()
 
 
-def _patched_loads(monkeypatch, counter: dict):
+def _patched_loads(monkeypatch, counter: dict, watched: set[str]):
+    """只统计对目标 config.json 内容的解析。
+
+    裸计数所有 json.loads 会把沙箱文件钩子的握手解析也算进去,
+    导致读盘次数断言被环境污染。
+    """
     real_loads = json.loads
 
     def _counting(text):
-        counter["loads"] += 1
+        if isinstance(text, str) and text in watched:
+            counter["loads"] += 1
         return real_loads(text)
 
     monkeypatch.setattr(ext_data.json, "loads", _counting)
@@ -37,7 +43,11 @@ def test_second_load_all_hits_cache_without_disk_parse(tmp_path, monkeypatch):
     store.upsert(_config("cfg_b", "B"))
 
     counter = {"loads": 0}
-    _patched_loads(monkeypatch, counter)
+    watched = {
+        (tmp_path / "ext_data" / cid / "config.json").read_text(encoding="utf-8")
+        for cid in ("cfg_a", "cfg_b")
+    }
+    _patched_loads(monkeypatch, counter, watched)
     first = store.load_all()
     assert counter["loads"] == 2, "缓存为空时逐 config.json parse"
     again = store.load_all()
