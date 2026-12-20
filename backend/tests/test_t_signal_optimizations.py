@@ -726,7 +726,24 @@ class TestMockCumulativeVolume:
         # 强制换日: 篡改内部累计的 trade_date
         sym = "600000.SH"
         old = p._cum_volume[sym]
-        p._cum_volume[sym] = (_date(2020, 1, 1), old[1])
+        p._cum_volume[sym] = (_date(2020, 1, 1), old[1], old[2])
         df2 = p.get_realtime(["600000.SH"])
         v2 = df2.to_dicts()[0]["volume"]
         assert v2 < v1, "跨日后累计量应重新从零开始"
+
+    def test_amount_is_true_cumulative_turnover(self):
+        """amount 必须 = Σ(price×Δ量×100), VWAP ≠ 现价 (VWAP 回归策略依赖)。"""
+        from app.data_providers.free_realtime.mock import MockProvider
+
+        p = MockProvider({"base_prices": {"600000.SH": 10.0}, "seed": 42,
+                          "volatility_pct": 0.02, "interval_seconds": 3.0})
+        # 跑出一段有涨有跌的价格路径后, VWAP 应介于价格路径 min/max 之间,
+        # 且与最新价不同 (若 amount=现价×累计量, VWAP≡现价, 该断言失败)
+        prices = []
+        for _ in range(60):
+            row = p.get_realtime(["600000.SH"]).to_dicts()[0]
+            prices.append(row["last_price"])
+            vwap = row["amount"] / (row["volume"] * 100.0)
+            assert min(prices) * 0.99 <= vwap <= max(prices) * 1.01
+        assert any(abs(vwap - pr) > 1e-6 for pr in prices[-10:]), \
+            "VWAP 应为量加权均价而非恒等于现价"

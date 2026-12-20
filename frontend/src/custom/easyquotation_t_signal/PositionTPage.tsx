@@ -584,6 +584,12 @@ export function PositionTPage() {
                   而不是 /api/kline/minute（后者会回退 TickFlow 免费服务，但免费服务不支持分钟K，会失败）。 */}
               {selectedSymbol ? (
                 <StockPanel
+                  // key=标的: 切换标的时整体重挂载。StockPanel 内部用
+                  // onDataChange(子 effect) + symbol变化重置(父 effect) 组合,
+                  // 而 React 子 effect 先于父 effect 执行 —— 切回已缓存标的时
+                  // 父的重置会抹掉子刚上报的数据且子不再重报, 分时面板因此
+                  // 消失 (需手动刷新)。重挂载走「首次挂载跳过重置」的路径, 彻底规避。
+                  key={selectedSymbol}
                   symbol={selectedSymbol}
                   showIntraday
                   intradayKind={dataSource}

@@ -121,9 +121,11 @@ class MockProvider(FreeRealtimeProvider):
         # 日内高低价累计: symbol -> (trade_date, day_high, day_low)
         # high/low 不只相对 base 单点计算，分时图日高日低与实际曲线一致
         self._day_extremes: dict[str, tuple] = {}
-        # 当日累计成交量: symbol -> (trade_date, cum_lots)
-        # 与真实源口径一致 (volume=当日累计手), 否则 VWAP(=amount/volume)
-        # 恒等于现价、分钟量差分恒为负 — 持仓T的 VWAP回归/真量比在 mock 下全失效
+        # 当日累计成交量/成交额: symbol -> (trade_date, cum_lots, cum_amount)
+        # 与真实源口径一致 (volume=当日累计手, amount=当日累计成交额 Σprice×Δ量):
+        #  - VWAP = amount/(volume*100) = 量加权均价 ≠ 现价 → 持仓T VWAP回归可触发
+        #  - 前端均价线 (ΣΔamount/ΣΔvolume股) 为真实均价, 不再被拉飞
+        #  - 分钟量差分单调可判别 (累计口径)
         self._cum_volume: dict[str, tuple] = {}
         # 连续失败注入：剩余次数
         self._fail_remaining: int = 0
@@ -271,12 +273,18 @@ class MockProvider(FreeRealtimeProvider):
             self._day_extremes[sym] = (trade_date, day_high, day_low)
             prev_close = base
             change_pct = (price - prev_close) / prev_close if prev_close else 0.0
-            # 当日累计成交量 (手): 本 tick 增量累加, 与真实源口径一致。
+            # 当日累计成交量/成交额: 本 tick 增量累加, 与真实源口径一致。
             # 增量 100~1000 手/tick, 日累计量级 ~ 数十万手 (活跃股量级)。
             vol_step = float(self._rng.randint(100, 1000))
             cum = self._cum_volume.get(sym)
-            total_vol = vol_step if cum is None or cum[0] != trade_date else cum[1] + vol_step
-            self._cum_volume[sym] = (trade_date, total_vol)
+            if cum is None or cum[0] != trade_date:
+                total_vol, total_amt = vol_step, price * vol_step * 100.0
+            else:
+                total_vol = cum[1] + vol_step
+                # 成交额按 Σ(成交价×成交量) 真实累计, 而非 现价×累计量 ——
+                # 后者会让 VWAP 恒等于现价, 均价线与 VWAP 回归策略全部失效
+                total_amt = cum[2] + price * vol_step * 100.0
+            self._cum_volume[sym] = (trade_date, total_vol, total_amt)
             rows.append({
                 "symbol": sym,
                 "name": names.get(sym, sym),
@@ -287,11 +295,11 @@ class MockProvider(FreeRealtimeProvider):
                 "high": day_high,
                 "low": day_low,
                 "change_pct": change_pct,
-                # volume 为当日累计 (手); amount 必须与价格×成交量自洽 (元):
-                # VWAP = amount/(volume*100) ≈ 日内成交均价, 前端均价线/持仓T
-                # VWAP 回归/真量比 (累计量差分) 均依赖此口径
+                # volume 为当日累计 (手); amount 为当日累计成交额 (元) = Σprice×Δ量,
+                # 与真实快照源口径一致: VWAP = amount/(volume*100) ≈ 量加权均价,
+                # 前端均价线/持仓T VWAP 回归/真量比 (累计量差分) 均依赖此口径
                 "volume": float(total_vol),
-                "amount": float(price * total_vol * 100),
+                "amount": float(total_amt),
                 "bid1_price": round(price - 0.01, 4),
                 "ask1_price": round(price + 0.01, 4),
                 "bid1_volume": float(self._rng.randint(100, 1000)),
