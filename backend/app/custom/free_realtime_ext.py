@@ -511,6 +511,29 @@ def get_replay_days(symbol: str) -> dict:
         return {"dates": [], "error": str(e)}
 
 
+def _resolve_symbol_names(symbols: list[str]) -> dict[str, str]:
+    """解析标的展示中文名: instruments 维表优先, 持仓T自带 name 兜底。"""
+    if not symbols:
+        return {}
+    names: dict[str, str] = {}
+    try:
+        repo = _get_repo_from_app()
+        if repo is not None:
+            names.update({s: n for s, n in repo.get_name_map(symbols).items() if n})
+    except Exception:
+        pass
+    try:
+        from app.custom.easyquotation_t_signal import POLLER
+        for it in POLLER.positions().list_all():
+            sym = str(it.get("symbol") or "")
+            nm = str(it.get("name") or "").strip()
+            if sym and nm and nm != sym:
+                names.setdefault(sym, nm)
+    except Exception:
+        pass
+    return names
+
+
 @test_router.get("/collect-symbols")
 def get_collect_symbols() -> dict:
     """返回三个模块当前已启用的标的列表（mock 与真实循环共用）。
@@ -551,21 +574,7 @@ def get_collect_symbols() -> dict:
         except Exception:
             return False
 
-    # 中文名：优先 instruments 维表名称映射（股票/ETF/指数统一入口）
-    name_map: dict[str, str] = {}
-    try:
-        repo = _get_repo_from_app()
-        name_map = repo.get_name_map(symbols) if symbols else {}
-    except Exception:
-        name_map = {}
-    # 兜底：持仓T列表自带 name（instruments 未收录时）
-    try:
-        from app.custom.easyquotation_t_signal import POLLER
-        for it in POLLER.positions().list_all():
-            if it.get("symbol") and it.get("name"):
-                name_map.setdefault(it["symbol"], str(it["name"]))
-    except Exception:
-        pass
+    name_map = _resolve_symbol_names(symbols)
 
     items = []
     for sym in symbols:
@@ -787,6 +796,17 @@ def _mock_loop() -> None:
 
     provider = get_provider("mock")
     scheduler = fr_scheduler.FreeRealtimeScheduler.get_instance()
+    resolved_names: dict[str, str] = {}
+
+    def _sync_names(syms: list[str]) -> None:
+        """补齐 mock 行情的标的展示名 (与测试页标的来源同一名称解析口径)。"""
+        missing = [str(s) for s in syms if str(s) and not resolved_names.get(str(s))]
+        if not missing:
+            return
+        found = _resolve_symbol_names(missing)
+        if found:
+            resolved_names.update(found)
+            provider.set_names(found)
 
     # ── 计算回放范围与起点 ─
     # start_time 仅作为 mock 时钟起点。如果 start_time > 09:15（如 10:00），
@@ -821,6 +841,7 @@ def _mock_loop() -> None:
         if mock_start > today_0915:
             symbols_bf = scheduler.collect_symbols()
             if symbols_bf:
+                _sync_names(symbols_bf)
                 bf_df = provider.backfill(
                     symbols_bf, today_0915, mock_start, float(interval_sec)
                 )
@@ -900,6 +921,7 @@ def _mock_loop() -> None:
         # Mock 标的来自三个模块 collector（持仓T / 自选股 / 超买超卖）
         # 这样测试页与真实循环共享同一份标的列表，避免重复配置
         symbols = scheduler.collect_symbols()
+        _sync_names(symbols)
         # 增量回填：mock 运行中新加入的标的补抓 9:15 → 当前虚拟时钟 段
         new_syms = [s for s in symbols if s not in backfilled]
         if new_syms:
@@ -1022,18 +1044,23 @@ def startup(context: ExtensionContext) -> None:
             if fr_config.get_module_enabled("overbought_oversold"):
                 # repository 由 main 注入到 app.state，启动时已就绪；这里延后取
                 def _overbought_callback(df, source: str = "real") -> None:
-                    # 集合竞价静默：参考价 9:15-9:30 / 14:57-15:00 跳变，边沿触发
-                    # 会放大噪声造成连环推送。仅 real 链路判断；mock 走虚拟时钟不受影响。
-                    if source == "real" and fr_scheduler.is_auction_now():
-                        return
                     # 只评估本模块 enabled 候选（见 filter_oo_candidate_quotes 说明）
                     enabled = set(fr_config.list_overbought_enabled_symbols())
                     eval_df = filter_oo_candidate_quotes(df, enabled)
-                    # 按标的所属市场再做一次休市过滤：A 股收盘后不能因为
-                    # 港股仍在交易就用 A 股最后快照触发超买超卖。
                     if source == "real":
+                        # 按标的所属市场做休市过滤：A 股收盘后不能因为港股仍在
+                        # 交易就用 A 股最后快照触发超买超卖。
                         eval_df = filter_open_market_quotes(eval_df)
-                    if eval_df.is_empty():
+                        # 集合竞价静默也按标的市场判断：A 股 14:57-15:00 竞价时
+                        # 港股仍连续交易，不能被全局 A 股竞价窗口一起静默。
+                        if eval_df is not None and not eval_df.is_empty():
+                            keep = [
+                                str(s) for s in eval_df["symbol"].to_list()
+                                if s and not fr_scheduler.is_symbol_auction_now(str(s))
+                            ]
+                            if len(keep) != eval_df.height:
+                                eval_df = eval_df.filter(eval_df["symbol"].is_in(keep))
+                    if eval_df is None or eval_df.is_empty():
                         return
                     try:
                         repo = _get_repo_from_app()

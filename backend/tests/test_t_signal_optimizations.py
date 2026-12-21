@@ -885,9 +885,9 @@ class TestMockSessionEnd:
         tz = ZoneInfo("Asia/Shanghai")
         assert p._session_end_time(["00700.HK"]) == datetime(2026, 1, 1, 16, 0).time()
         assert p._session_end_time(["600000.SH"]) == datetime(2026, 1, 1, 15, 0).time()
-        # 混合标的收盘回落 15:00 (保守取 A 股口径)
+        # 混合标的最晚收盘 16:00 (A 股 15:00 后逐标的停更, 港股继续到 16:00)
         assert p._session_end_time(["600000.SH", "00700.HK"]) == \
-            datetime(2026, 1, 1, 15, 0).time()
+            datetime(2026, 1, 1, 16, 0).time()
         seen: list = []
         for _ in range(12):
             df = p.get_realtime(["00700.HK"])
@@ -917,6 +917,145 @@ class TestMockSessionEnd:
 
 
 # ── vwap/rsi 档位升级重报 (分批 BS) ──────────────────────────
+
+
+    def test_mixed_markets_follow_each_session(self):
+        """混合标的逐票按市场时段: A 股午休/15:00 停更, 港股继续到 16:00。"""
+        from zoneinfo import ZoneInfo
+
+        from app.data_providers.free_realtime.mock import MockProvider
+
+        p = MockProvider({
+            "base_prices": {"600000.SH": 10.0, "00700.HK": 300.0},
+            "seed": 7, "interval_seconds": 600.0, "start_time": "11:00",
+        })
+        tz = ZoneInfo("Asia/Shanghai")
+        seen: dict[str, list[str]] = {}
+        for _ in range(100):
+            df = p.get_realtime(["600000.SH", "00700.HK"])
+            if not df.is_empty():
+                seen[p.mock_clock().astimezone(tz).strftime("%H:%M")] = \
+                    df["symbol"].to_list()
+            if p._session_ended:
+                break
+        assert seen["11:10"] == ["600000.SH", "00700.HK"]
+        # 11:30-12:00 A 股午休, 港股仍交易: 只出港股; 12:00 后才整体跳午休
+        assert seen["11:30"] == ["00700.HK"]
+        assert seen["11:50"] == ["00700.HK"]
+        assert "12:00" not in seen
+        assert seen["13:00"] == ["600000.SH", "00700.HK"]
+        # 15:00 A 股收盘后只出港股, 直到 16:00 收盘
+        assert seen["15:00"] == ["00700.HK"]
+        assert seen["15:50"] == ["00700.HK"]
+        assert "16:00" not in seen
+        assert p._session_ended is True
+        assert p.get_realtime(["600000.SH", "00700.HK"]).is_empty()
+
+    def test_backfill_mixed_markets_per_symbol_sessions(self):
+        """混合 backfill: 最晚钳制 16:00, A 股最后 tick <15:00, 港股延续到 15 点后。"""
+        from zoneinfo import ZoneInfo
+
+        from app.data_providers.free_realtime.mock import MockProvider
+
+        p = MockProvider({
+            "base_prices": {"600000.SH": 10.0, "00700.HK": 300.0},
+            "seed": 7, "interval_seconds": 600.0, "start_time": "09:15",
+        })
+        tz = ZoneInfo("Asia/Shanghai")
+        from_dt = datetime(2026, 12, 21, 9, 15, tzinfo=tz)
+        df = p.backfill(
+            ["600000.SH", "00700.HK"], from_dt=from_dt,
+            to_dt=from_dt.replace(hour=18, minute=0), interval_sec=600,
+        )
+        assert not df.is_empty()
+        cn_ts = df.filter(df["symbol"] == "600000.SH")["ts_ms"].max()
+        hk_ts = df.filter(df["symbol"] == "00700.HK")["ts_ms"].max()
+        cn_last = datetime.fromtimestamp(cn_ts / 1000, tz=tz)
+        hk_last = datetime.fromtimestamp(hk_ts / 1000, tz=tz)
+        assert cn_last.time() < datetime(2026, 1, 1, 15, 0).time()
+        assert datetime(2026, 1, 1, 15, 0).time() <= hk_last.time() < \
+            datetime(2026, 1, 1, 16, 0).time()
+        # A 股 11:30-12:00 午休时段: 该区间不应有 A 股行
+        cn_lunch = [
+            r for r in df.filter(df["symbol"] == "600000.SH").iter_rows(named=True)
+            if "11:30" <= datetime.fromtimestamp(r["ts_ms"] / 1000, tz=tz)
+            .strftime("%H:%M") < "13:00"
+        ]
+        assert cn_lunch == []
+
+
+class TestSymbolSessionTime:
+    def test_session_factor_uses_symbol_market(self):
+        """时段权重按标的市场: 港股尾盘 15:30-16:00 才加权, A 股 15:00 后不再加权。"""
+        from zoneinfo import ZoneInfo
+
+        from app.custom import easyquotation_t_signal as mod
+
+        tz = ZoneInfo("Asia/Shanghai")
+
+        def ts(h: int, m: int) -> int:
+            return int(datetime(2026, 12, 21, h, m, tzinfo=tz).timestamp() * 1000)
+
+        assert mod.SignalEvaluator._session_factor(ts(14, 40), "600000.SH") == 1.1
+        assert mod.SignalEvaluator._session_factor(ts(14, 40), "00700.HK") == 1.0
+        assert mod.SignalEvaluator._session_factor(ts(15, 40), "00700.HK") == 1.1
+        assert mod.SignalEvaluator._session_factor(ts(15, 40), "600000.SH") == 1.0
+
+    def test_hk_accepts_unified_quote_keys(self):
+        """港股评估兼容统一行情 schema 的 now/prev_close (mock 与调度器链路)。"""
+        from app.custom import easyquotation_t_signal as mod
+
+        ev = mod.SignalEvaluator()
+        quotes = {"02513.HK": {"name": "智谱", "now": 417.96, "close": 400.0}}
+        sigs = ev.evaluate(quotes, mod.DEFAULT_CONFIG, now_ms=1)
+        assert len(sigs) == 1
+        assert sigs[0].kind == mod.KIND_PRICE
+        assert sigs[0].symbol == "02513.HK"
+
+
+class TestMockNamesAndPushTitle:
+    def test_mock_provider_set_names_fills_missing(self):
+        """mock 行情的 name 可动态补齐中文名, 且不覆盖已有配置名。"""
+        from app.data_providers.free_realtime.mock import MockProvider
+
+        p = MockProvider({
+            "base_prices": {"600000.SH": 10.0, "300308.SZ": 100.0},
+            "names": {"600000.SH": "浦发银行"},
+            "seed": 7, "interval_seconds": 60.0, "start_time": "09:15",
+        })
+        p.set_names({"600000.SH": "别覆盖", "300308.SZ": "中际旭创"})
+        df = p.get_realtime(["600000.SH", "300308.SZ"])
+        names = dict(zip(df["symbol"].to_list(), df["name"].to_list(), strict=True))
+        assert names == {"600000.SH": "浦发银行", "300308.SZ": "中际旭创"}
+
+    def test_feishu_title_includes_chinese_name(self, fresh_module, monkeypatch):
+        """飞书 T 信号标题带中文名: 名称 (代码), 名称缺失时避免重复代码。"""
+        import app.services.preferences as prefs
+        import app.services.webhook_adapter as wa
+
+        captured: list[str] = []
+        monkeypatch.setattr(prefs, "get_feishu_webhook_url", lambda: "https://example.invalid")
+        monkeypatch.setattr(prefs, "get_feishu_webhook_secret", lambda: "")
+        monkeypatch.setattr(
+            wa, "send_feishu_card",
+            lambda url, title, subtitle, body, secret="": captured.append(title) or True,
+        )
+        mod = fresh_module
+        pusher = mod.FeishuPusher()
+        named = mod.TSignal(
+            kind=mod.KIND_PRICE, symbol="300308.SZ", name="中际旭创", ts_ms=1000,
+            price=452.3, prev_close=452.0, change_pct=0.07, detail="d",
+            severity="high", source="mock", side="buy", score=62.0,
+        )
+        pusher._send_group("300308.SZ", [named])
+        assert captured[-1] == "[MOCK] [T 信号] 中际旭创 (300308.SZ) +0.07%"
+        unnamed = mod.TSignal(
+            kind=mod.KIND_PRICE, symbol="300308.SZ", name="300308.SZ", ts_ms=1000,
+            price=452.3, prev_close=452.0, change_pct=0.07, detail="d",
+            severity="high", source="mock", side="buy", score=62.0,
+        )
+        pusher._send_group("300308.SZ", [unnamed])
+        assert captured[-1] == "[MOCK] [T 信号] 300308.SZ +0.07%"
 
 
 class TestVwapEscalation:

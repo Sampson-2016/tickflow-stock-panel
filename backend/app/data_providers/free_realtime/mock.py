@@ -26,7 +26,7 @@ from app.data_providers.free_realtime.schemas import (
     empty_realtime_df,
     infer_asset_type,
 )
-from app.markets import CN_TZ
+from app.markets import CN_TZ, MARKET_HK, market_of
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +39,21 @@ _NEG_CACHE_TTL_SEC = 300.0
 # 日线收盘价缓存: symbol -> (date, last_close | None, expire_ts)
 # close=None 为负缓存（该标的查无数据），到 expire_ts 前直接返回 None
 _close_cache: dict[str, tuple] = {}
+
+# 虚拟时钟下各市场可生成行情的时段（含开市前 09:15 起点，与实时抓取时段一致）。
+# 混合批次逐标的判断：A 股 15:00 收盘后港股继续到 16:00，A 股午休时港股 11:30-12:00 仍交易。
+_MOCK_SESSIONS: dict[str, tuple[tuple[dt_time, dt_time], ...]] = {
+    "cn": ((dt_time(9, 15), dt_time(11, 30)), (dt_time(13, 0), dt_time(15, 0))),
+    MARKET_HK: ((dt_time(9, 15), dt_time(12, 0)), (dt_time(13, 0), dt_time(16, 0))),
+}
+
+
+def _market_sessions(symbol: str) -> tuple[tuple[dt_time, dt_time], ...]:
+    return _MOCK_SESSIONS.get(market_of(str(symbol)), _MOCK_SESSIONS["cn"])
+
+
+def _symbol_open_at(symbol: str, t: dt_time) -> bool:
+    return any(start <= t < end for start, end in _market_sessions(symbol))
 
 
 def _resolve_last_close(symbol: str) -> float | None:
@@ -160,6 +175,15 @@ class MockProvider(FreeRealtimeProvider):
             return
         self._config["interval_seconds"] = float(seconds)
 
+    def set_names(self, names: dict[str, str]) -> None:
+        """补充标的展示名（不重置价格序列与 RNG）；已有有效名称不覆盖。"""
+        cur = self._config.setdefault("names", {})
+        for sym, name in (names or {}).items():
+            s = str(sym).strip().upper()
+            n = str(name or "").strip()
+            if s and n and n != s and (not cur.get(s) or str(cur.get(s)) == s):
+                cur[s] = n
+
     def _init_mock_clock(self) -> None:
         """根据 start_time 配置初始化虚拟时钟。
 
@@ -187,26 +211,32 @@ class MockProvider(FreeRealtimeProvider):
             return None
 
     def _session_end_time(self, symbols: list[str] | None = None) -> dt_time:
-        """虚拟交易日收盘时刻 (config end_time 优先; 默认按市场: 全港股 16:00, 其余 15:00)。"""
+        """虚拟交易日收盘时刻 (config end_time 优先; 默认取所含市场的最晚收盘时间)。
+
+        纯港股 16:00, 纯 A 股 15:00; 混合标的取 16:00 作为整体结束时刻,
+        各标的各自的收盘由 get_realtime 逐标的时段过滤控制 (A 股 15:00 后不再出行情)。
+        """
         explicit = _parse_start_time(self._config.get("end_time"))
         if explicit is not None:
             return explicit
-        if symbols and all(str(s).strip().upper().endswith(".HK") for s in symbols):
-            return dt_time(16, 0)
+        if symbols:
+            ends = [_market_sessions(str(s))[-1][1] for s in symbols if s]
+            if ends:
+                return max(ends)
         return dt_time(15, 0)
 
     def _skip_lunch(self, symbols: list[str]) -> None:
-        """虚拟时钟跳过午休: A股 11:30-13:00 / 港股 12:00-13:00 无成交。
+        """时钟落在所有请求标的均休市的午休窗口时跳到 13:00。
 
-        混合标的取共同静默窗口 12:00-13:00, 避免吞掉港股 11:30-12:00 的行情。
-        跳过后午休不再以真实时间速度空转 (回放模式 11:30 后直接衔接 13:00)。
+        A 股午休 11:30-13:00, 港股 12:00-13:00; 混合批次 11:30-12:00 港股仍交易,
+        不跳过 (只为仍开市的港股生成行情), 12:00 后所有市场均休市再跳到 13:00。
         """
-        if self._mock_clock is None:
+        if self._mock_clock is None or not symbols:
             return
         t = self._mock_clock.time()
-        has_hk = any(str(s).strip().upper().endswith(".HK") for s in symbols)
-        lunch_start = dt_time(12, 0) if has_hk else dt_time(11, 30)
-        if lunch_start <= t < dt_time(13, 0):
+        if dt_time(11, 30) <= t < dt_time(13, 0) and not any(
+            _symbol_open_at(str(s), t) for s in symbols
+        ):
             self._mock_clock = self._mock_clock.replace(
                 hour=13, minute=0, second=0, microsecond=0
             )
@@ -329,6 +359,11 @@ class MockProvider(FreeRealtimeProvider):
             if now.time() >= self._session_end_time(symbols):
                 self._session_ended = True
                 return empty_realtime_df()
+            # 逐标的按所属市场时段过滤: 混合批次里已收盘/午休的标的不再生成行情
+            active = [s for s in symbols if _symbol_open_at(str(s), now.time())]
+            if not active:
+                return empty_realtime_df()
+            symbols = active
         ts_ms = int(now.timestamp() * 1000)
         trade_date = now.date()
         # 真实分时回放: 用最近 30 日真实 1 分钟 K 线重放该交易日;

@@ -308,7 +308,7 @@ export function FreeRealtimeConfigPage({ embedded = false }: { embedded?: boolea
                   setDraft({ ...draft, trading_hours_only: e.target.checked })
                 }
               />
-              <span>仅在 A 股交易时段拉取</span>
+              <span>仅在交易时段拉取（按标的市场判断）</span>
             </label>
 
             <div>

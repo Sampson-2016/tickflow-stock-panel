@@ -27,7 +27,7 @@ L2 扩展: 文件落在 backend/app/custom/, 由 app.extensions.loader 自动发
      total = 最高分 + 0.35 × 其余分; total >= signal_score_threshold 才推送,
      单策略独走需要更高强度 (阈值处 60 分恰好可推, 弱信号被抑制)。
   6. regime 过滤: 趋势日抑制回归类策略 (vwap/rsi), 震荡日抑制顺势突破;
-     时段加权: 早盘 9:31-10:00 打分 ×0.8, 尾盘 14:30-15:00 ×1.1。
+     时段加权 (按标的市场): 早盘开市后 30 分钟 ×0.8, 尾盘收盘前 30 分钟 ×1.1。
      二者均需分钟 bar 预热 (≥5/20 根) 后生效, 避免冷启动误伤。
   7. 主动买卖流 (tick rule): 近 5 根分钟 bar 按 (收-开) 方向给成交量定符号,
      流向与信号 side 同向加分、反向减分。
@@ -645,16 +645,23 @@ class SignalEvaluator:
         return "range"
 
     @staticmethod
-    def _session_factor(now_ms: int) -> float:
-        """A 股时段权重: 早盘 9:31-10:00 ×0.8 (噪音大), 尾盘 14:30-15:00 ×1.1 (趋势真)。"""
+    def _session_factor(now_ms: int, symbol: str = "") -> float:
+        """按标的所属市场的时段权重: 早盘开市 30 分钟内 ×0.8, 尾盘收盘前 30 分钟 ×1.1。
+
+        A 股: 9:31-10:00 / 14:30-15:00; 港股: 9:31-10:00 / 15:30-16:00。
+        """
         try:
             dt = datetime.fromtimestamp(now_ms / 1000)
         except (OSError, OverflowError, ValueError):
             return 1.0
         m = dt.hour * 60 + dt.minute
+        if market_of(symbol) == "hk":
+            late_start, close = 15 * 60 + 30, 16 * 60
+        else:
+            late_start, close = 14 * 60 + 30, 15 * 60
         if 9 * 60 + 31 <= m <= 10 * 60:
             return 0.8
-        if 14 * 60 + 30 <= m <= 15 * 60:
+        if late_start <= m <= close:
             return 1.1
         return 1.0
 
@@ -672,7 +679,11 @@ class SignalEvaluator:
         flow = self._tick_flow(symbol)
         regime = self._regime(symbol) if cfg.get("regime_filter", True) else None
         warmup = len(self._bars(symbol)) >= self.SESSION_WARMUP_BARS
-        sess = self._session_factor(now_ms) if (warmup and cfg.get("session_weight", True)) else 1.0
+        sess = (
+            self._session_factor(now_ms, symbol)
+            if (warmup and cfg.get("session_weight", True))
+            else 1.0
+        )
 
         for s in candidates:
             # 1) 主动买卖流方向分
@@ -1286,13 +1297,20 @@ class SignalEvaluator:
     ) -> None:
         """港股: 仅评估涨跌幅阈值。
 
-        字段: price / lastPrice (腾讯 hkquote; 均为字符串)。
+        字段: price / lastPrice (腾讯 hkquote; 均为字符串), 兼容统一行情
+        schema 的 now / prev_close (mock 与调度器标准化链路使用这套键)。
         无 bid/ask: 买卖盘规则跳过。
         无 volume turnover: 量比规则跳过 (港股 amount 跨日波动剧烈, 量比无意义)。
         """
         self._maybe_reset_day(symbol, self._day_of(now_ms))
         price = self._safe_float(raw.get("price"))
+        if price is None:
+            price = self._safe_float(raw.get("now"))
         prev_close = self._safe_float(raw.get("lastPrice"))
+        if prev_close is None:
+            prev_close = self._safe_float(
+                raw.get("prev_close") if raw.get("prev_close") is not None else raw.get("close")
+            )
         if price is None or prev_close is None or prev_close <= 0:
             return
 
@@ -2112,7 +2130,9 @@ class FeishuPusher:
         sign = "+" if first.change_pct > 0 else ""
         mock_tag = "[MOCK] " if first.source == "mock" else ""
         score_tag = f" · 共振 {first.score:.0f} 分" if first.score else ""
-        title = f"{mock_tag}[T 信号] {first.name} ({symbol}) {sign}{first.change_pct:.2f}%"
+        name_part = (f"{first.name} ({symbol})"
+                     if first.name and first.name != symbol else symbol)
+        title = f"{mock_tag}[T 信号] {name_part} {sign}{first.change_pct:.2f}%"
         subtitle = f"{ts} · 现价 {first.price:.2f} · {KIND_LABELS.get(first.kind, first.kind)}{score_tag}"
         lines = [
             f"- **{KIND_LABELS.get(s.kind, s.kind)}** ({s.severity})\n  {s.detail}"

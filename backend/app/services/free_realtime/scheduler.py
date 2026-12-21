@@ -53,6 +53,8 @@ _AUCTION_SESSIONS = (
     (dt_time(9, 15), dt_time(9, 30)),
     (dt_time(14, 57), dt_time(15, 0)),
 )
+# 港股开市前时段 9:15-9:30（撮合价跳变，同样静默; 14:57-15:00 港股仍连续交易）
+_HK_AUCTION_SESSIONS = ((dt_time(9, 15), dt_time(9, 30)),)
 
 
 def is_auction_now(dt: datetime | None = None) -> bool:
@@ -66,6 +68,24 @@ def is_auction_now(dt: datetime | None = None) -> bool:
         return False
     t = now.time()
     return any(start <= t < end for start, end in _AUCTION_SESSIONS)
+
+
+def is_symbol_auction_now(symbol: str, dt: datetime | None = None) -> bool:
+    """该标的所属市场当前是否处于竞价/开市前静默时段（仅交易日）。
+
+    混合批次不能用 A 股集合竞价统一静默：A 股 14:57-15:00 收盘集合竞价时
+    港股仍在连续交易，港股 9:15-9:30 开市前阶段也应静默。
+    """
+    now = dt or datetime.now(CN_TZ)
+    if now.weekday() >= 5:
+        return False
+    market = market_of(str(symbol))
+    t = now.time()
+    if market == MARKET_CN:
+        return _in_sessions(t, _AUCTION_SESSIONS)
+    if market == MARKET_HK:
+        return _in_sessions(t, _HK_AUCTION_SESSIONS)
+    return False
 
 
 def _in_sessions(t: dt_time, sessions: tuple[tuple[dt_time, dt_time], ...]) -> bool:

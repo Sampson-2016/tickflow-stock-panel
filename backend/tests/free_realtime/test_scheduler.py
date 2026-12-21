@@ -10,6 +10,7 @@ from app.services.free_realtime.scheduler import (
     SymbolCollector,
     is_auction_now,
     is_capture_now,
+    is_symbol_auction_now,
 )
 
 
@@ -191,3 +192,11 @@ class TestIsAuctionNow:
 
     def test_continuous_session_false(self):
         assert is_auction_now(datetime(2026, 12, 21, 10, 30)) is False
+
+    def test_symbol_auction_by_market(self):
+        """竞价静默按标的市场: A 股收盘竞价 14:58 时港股仍连续交易; 港股开市前 9:20 静默。"""
+        assert is_symbol_auction_now("600000.SH", datetime(2026, 12, 21, 14, 58)) is True
+        assert is_symbol_auction_now("00700.HK", datetime(2026, 12, 21, 14, 58)) is False
+        assert is_symbol_auction_now("00700.HK", datetime(2026, 12, 21, 9, 20)) is True
+        assert is_symbol_auction_now("600000.SH", datetime(2026, 12, 21, 10, 30)) is False
+        assert is_symbol_auction_now("00700.HK", datetime(2026, 12, 20, 9, 20)) is False
