@@ -108,7 +108,7 @@ function tradeMarkSeries(marks: IntradayTradeMark[] | undefined, mapTs: (ts: num
     xAxisIndex: 0,
     yAxisIndex: 0,
     symbol: 'circle',
-    symbolSize: active ? 18 : 12,
+    symbolSize: active ? 16 : 9,
     z: active ? 20 : 12,
     silent: true,
     cursor: 'default',
@@ -130,10 +130,10 @@ function tradeMarkSeries(marks: IntradayTradeMark[] | undefined, mapTs: (ts: num
           formatter: m.side === 'sell' ? 'S' : 'B',
           position: m.side === 'sell' ? 'top' : 'bottom',
           color,
-          fontSize: active ? 13 : 10,
+          fontSize: active ? 11 : 9,
           fontWeight: 700,
           fontFamily: 'JetBrains Mono, monospace',
-          distance: active ? 6 : 4,
+          distance: active ? 4 : 2,
         },
       }
     }),
@@ -160,6 +160,36 @@ function fmtAmt(v: number): string {
   if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(2)}亿`
   if (v >= 10_000) return `${(v / 10_000).toFixed(0)}万`
   return v.toFixed(0)
+}
+
+/** 分时悬浮提示 HTML: 时间/价格/涨跌幅/均价/量额, 价格按昨收着色。 */
+function intradayTooltipHtml(
+  row: MinuteKlineRow,
+  avg: number | null | undefined,
+  prevClose: number | undefined,
+  ct: ChartTheme,
+  showAvg: boolean,
+): string {
+  const hasPrev = prevClose != null && Number.isFinite(prevClose) && prevClose > 0
+  const pct = hasPrev ? ((row.close - prevClose) / prevClose) * 100 : null
+  const flat = pct != null && Math.abs(pct) < 0.005
+  const color = flat ? '#A1A1AA' : (pct ?? 0) < 0 ? '#12B76A' : '#F04438'
+  const pctText = pct == null ? '--' : `${pct > 0 ? '+' : ''}${pct.toFixed(2)}%`
+  const line = (label: string, value: string, valueColor?: string) =>
+    `<div style="display:flex;justify-content:space-between;gap:18px;line-height:1.65">` +
+    `<span style="color:${ct.text};opacity:.65">${label}</span>` +
+    `<span style="color:${valueColor ?? ct.tooltipText};font-weight:600">${value}</span></div>`
+  const time = formatMinuteTime(row.datetime)
+  return (
+    `<div style="min-width:150px;font-family:'JetBrains Mono',monospace;font-size:11px">` +
+    `<div style="margin-bottom:4px;font-weight:600">${time}</div>` +
+    line('价格', row.close.toFixed(2), color) +
+    line('涨跌幅', pctText, color) +
+    (showAvg && avg != null && Number.isFinite(avg) ? line('均价', avg.toFixed(2), THEME.avgLine) : '') +
+    line('成交量', formatVolumeCN(row.volume)) +
+    line('成交额', fmtAmt(row.amount)) +
+    `</div>`
+  )
 }
 
 function isValidPrice(v: number | null | undefined): v is number {
@@ -319,7 +349,40 @@ function buildTickOption(
     backgroundColor: 'transparent',
     tooltip: {
       trigger: 'axis',
-      axisPointer: { type: 'cross' },
+      backgroundColor: ct.tooltipBg,
+      borderColor: ct.tooltipBorder,
+      borderWidth: 1,
+      padding: [6, 8],
+      textStyle: { color: ct.tooltipText, fontSize: 11 },
+      axisPointer: {
+        type: 'cross',
+        label: {
+          backgroundColor: ct.tooltipBg,
+          borderColor: ct.tooltipBorder,
+          borderWidth: 1,
+          padding: [2, 5],
+          color: ct.tooltipText,
+          fontSize: 10,
+          fontFamily: 'JetBrains Mono, monospace',
+        },
+      },
+      formatter: (params: any) => {
+        const list = Array.isArray(params) ? params : [params]
+        const p = list.find((x: any) => x?.seriesName === '价格') ?? list[0]
+        const raw = Array.isArray(p?.value) ? p.value[0] : p?.axisValue
+        const val = typeof raw === 'number' ? raw : Number(raw)
+        if (!Number.isFinite(val) || xs.length === 0) return ''
+        let idx = 0
+        let best = Infinity
+        for (let i = 0; i < xs.length; i++) {
+          const diff = Math.abs(xs[i] - val)
+          if (diff < best) {
+            best = diff
+            idx = i
+          }
+        }
+        return intradayTooltipHtml(data[idx], avgPrices[idx], prevClose, ct, showAvgLine)
+      },
     },
     axisPointer: { link: [{ xAxisIndex: 'all' }] },
     grid: intradayGrids(),
@@ -363,6 +426,17 @@ function buildTickOption(
         gridIndex: 1,
         min: 0,
         max: spec.total,
+        axisPointer: {
+          show: true,
+          label: {
+            ...crosshairLabelStyle(ct.tooltipBg, ct.tooltipBorder, ct.tooltipText),
+            formatter: (params: any) => {
+              const v = params?.value
+              if (typeof v !== 'number' || !Number.isFinite(v)) return ''
+              return decompressMinute(v, spec)
+            },
+          },
+        },
         axisLine: { show: false },
         axisLabel: { show: false },
         axisTick: { show: false },
@@ -934,6 +1008,9 @@ export function EChartsIntraday({
   const isUp = chg != null ? chg > 0 : true
   const isFlat = chg != null ? chg === 0 : false
   const priceClr = isFlat ? '#A1A1AA' : isUp ? '#C74040' : '#2D9B65'
+  const chgPct = d && prevClose != null && prevClose > 0
+    ? (d.close - prevClose) / prevClose * 100
+    : null
 
   return (
     <div className="w-full">
@@ -989,6 +1066,12 @@ export function EChartsIntraday({
               <span style={{ color: priceClr }}>{d.low.toFixed(2)}</span>
               <span className="text-muted">收</span>
               <span style={{ color: priceClr }} className="font-semibold">{d.close.toFixed(2)}</span>
+              {chgPct != null && (
+                <>
+                  <span className="text-muted">涨跌幅</span>
+                  <span style={{ color: priceClr }}>{chgPct > 0 ? '+' : ''}{chgPct.toFixed(2)}%</span>
+                </>
+              )}
             </>
           )}
         </div>
