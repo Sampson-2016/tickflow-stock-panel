@@ -666,7 +666,7 @@ export function PositionTPage() {
   // 分时图轮询节奏：跟随免费实时行情调度器/测试页循环（与超买超卖页同口径），
   // 不再用 t-signal 全局轮询状态做门控
   const intradayRefetchMs = useFreeRealtimeIntradayRefetchMs()
-  // 今日信号列表（全部标的，real/mock 都含；today=1 由服务端过滤当日，省流量）
+  // 今日信号列表（全部标的，real/mock 都含；today=1 由服务端按行情交易日过滤，省流量）
   const signalsQ = useQuery({
     queryKey: signalsKey(),
     queryFn: () => tSignalApi.recent(300, undefined, true),
@@ -678,12 +678,9 @@ export function PositionTPage() {
     queryFn: () => tSignalApi.stats(5),
     refetchInterval: 60_000,
   })
-  const todaySignals = useMemo(() => {
-    const today = new Date().toDateString()
-    return (signalsQ.data?.items ?? []).filter(
-      (s) => new Date(s.ts_ms).toDateString() === today,
-    )
-  }, [signalsQ.data])
+  // 日期过滤完全由服务端 ?today=1 负责：mock 回放历史日期时服务端按
+  // 回放交易日过滤，前端不能再按浏览器真实今天二次过滤（否则 18 号回放信号全被丢弃）。
+  const todaySignals = useMemo(() => signalsQ.data?.items ?? [], [signalsQ.data])
   // 选中标的的 B/S 标记（有方向的信号才上图标；价格取信号触发时点的现价）
   const tradeMarks = useMemo(
     () =>

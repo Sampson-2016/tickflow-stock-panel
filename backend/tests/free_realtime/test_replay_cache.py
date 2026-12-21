@@ -266,6 +266,7 @@ def test_hk_list_replay_dates_falls_back_to_local_on_error(tmp_path, monkeypatch
 
     monkeypatch.setattr(replay, "_eastmoney_hk_kline", fail)
     monkeypatch.setattr(replay, "_tencent_hk_minute", fail)
+    monkeypatch.setattr(replay, "_tencent_hk_days", fail)
     assert replay.list_replay_dates("02513.HK") == ["2026-12-18"]
 
 
@@ -311,4 +312,60 @@ def test_hk_list_replay_dates_uses_tencent_minute_when_eastmoney_fails(
     monkeypatch.setattr(replay, "_tencent_hk_minute", lambda symbol: {
         "date": "2026-12-21", "qt": [], "rows": ["0930 524.000 100000 52400000.000"],
     })
+    monkeypatch.setattr(replay, "_tencent_hk_days", lambda symbol: {})
     assert replay.list_replay_dates("02513.HK") == ["2026-12-21"]
+
+
+def test_hk_fetch_historical_day_uses_tencent_day_query(tmp_path, monkeypatch):
+    calls: list[str] = []
+
+    def fail_eastmoney(*args, **kwargs):
+        calls.append("eastmoney")
+        raise RuntimeError("remote disconnected")
+
+    def fake_minute(symbol):
+        calls.append("minute")
+        return {
+            "date": "2026-12-21", "qt": [], "rows": ["0930 524.000 100000 52400000.000"],
+        }
+
+    def fake_days(symbol):
+        calls.append("days")
+        return {
+            "2026-12-18": {
+                "prec": "475.800",
+                "rows": [
+                    "0930 487.000 80200 39057400.000",
+                    "0931 481.200 358235 175049090.000",
+                    "1600 510.000 14585050 7245054717.700",
+                ],
+            }
+        }
+
+    monkeypatch.setattr(replay, "_eastmoney_hk_kline", fail_eastmoney)
+    monkeypatch.setattr(replay, "_tencent_hk_minute", fake_minute)
+    monkeypatch.setattr(replay, "_tencent_hk_days", fake_days)
+    day = replay.fetch_minute_bars("02513.HK", "2026-12-18")
+    assert day is not None
+    assert day["source"] == "tencent_day"
+    assert day["pre_close"] == 475.8
+    assert [b["c"] for b in day["bars"]] == [487.0, 481.2, 510.0]
+    assert day["bars"][0]["m"] == 570
+    assert calls == ["eastmoney", "eastmoney", "eastmoney", "minute", "days"]
+    assert (_cache_dir(tmp_path) / "02513.HK_2026-12-18.json").exists()
+
+
+def test_hk_list_replay_dates_includes_tencent_day_history(tmp_path, monkeypatch):
+    def fail_eastmoney(*args, **kwargs):
+        raise RuntimeError("remote disconnected")
+
+    monkeypatch.setattr(replay, "_eastmoney_hk_kline", fail_eastmoney)
+    monkeypatch.setattr(replay, "_tencent_hk_minute", lambda symbol: None)
+    monkeypatch.setattr(replay, "_tencent_hk_days", lambda symbol: {
+        "2026-12-21": {"prec": "510.000", "rows": ["0930 524.000 100000 52400000.000"]},
+        "2026-12-18": {"prec": "475.800", "rows": ["0930 487.000 80200 39057400.000"]},
+        "2026-12-17": {"prec": "441.800", "rows": ["0930 454.200 36100 16396620.000"]},
+    })
+    assert replay.list_replay_dates("02513.HK") == [
+        "2026-12-21", "2026-12-18", "2026-12-17",
+    ]

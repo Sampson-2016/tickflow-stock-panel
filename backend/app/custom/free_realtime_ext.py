@@ -166,6 +166,22 @@ def _parse_date_param(raw: str | None) -> date | None:
         return None
 
 
+def _session_day_of_df(df: Any) -> str:
+    """行情所属交易日 (YYYY-MM-DD): 取 df 最新 ts_ms 的日期, 失败回退真实今日。
+
+    mock 回放历史日期时 tick 时间戳落在回放日, 闸门跨日复位必须用它,
+    不能按挂钟日期 (否则 18 号回放会被当成 21 号, 与真实交易日状态串台)。
+    """
+    try:
+        if df is not None and not df.is_empty() and "ts_ms" in df.columns:
+            ts = df["ts_ms"].max()
+            if ts is not None and int(ts) > 0:
+                return datetime.fromtimestamp(int(ts) / 1000, CN_TZ).date().isoformat()
+    except Exception:
+        pass
+    return datetime.now(CN_TZ).date().isoformat()
+
+
 @router.get("/intraday-batch")
 def get_intraday_batch(symbols: str, kind: str = "real") -> dict:
     """批量分时数据（自选股分时列 mock/real 视图切换用）。
@@ -1130,7 +1146,7 @@ def startup(context: ExtensionContext) -> None:
                         }
                     except Exception:
                         quoted = set()
-                    day = datetime.now(CN_TZ).date().isoformat()
+                    day = _session_day_of_df(eval_df)
                     _push_overbought_signals(
                         sigs, source=source, quoted_symbols=quoted, day=day
                     )

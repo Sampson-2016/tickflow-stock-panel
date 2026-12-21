@@ -193,6 +193,43 @@ class TestEvaluate:
         repo = FakeRepo({})
         assert evaluate(pl.DataFrame(), repo) == []
 
+    def test_replay_date_uses_history_before_replay_day_only(self):
+        """mock 回放 18 号: 最近 4 日收盘只能用 18 号之前的日线。"""
+        from datetime import datetime as _datetime
+
+        from app.markets import CN_TZ
+        from app.services.free_realtime import overbought_oversold as oo
+
+        class DatedRepo:
+            def __init__(self):
+                self.calls = []
+
+            def get_daily(self, symbol, start, end, columns=None):
+                self.calls.append((start, end))
+                dates = [
+                    date(2026, 12, 14), date(2026, 12, 15),
+                    date(2026, 12, 16), date(2026, 12, 17),
+                    date(2026, 12, 18), date(2026, 12, 21),
+                ]
+                # 14~17 为 10；18/21 是未来日线，权重不同以便识别是否误用
+                closes = [10.0, 10.0, 10.0, 10.0, 50.0, 90.0]
+                return pl.DataFrame({
+                    "symbol": [symbol] * len(dates),
+                    "date": dates,
+                    "raw_close": closes,
+                })
+
+        oo._closes_cache.clear()
+        repo = DatedRepo()
+        ts_18 = int(_datetime(2026, 12, 18, 10, 0, tzinfo=CN_TZ).timestamp() * 1000)
+        row = _row("600000.SH", 12.0, ts_ms=ts_18)
+        row["prev_close"] = 10.0
+        sigs = evaluate(_df([row]), repo)
+        assert len(sigs) == 1
+        # MA5 = (10*4 + 12) / 5 = 10.4；若误用 18/21 的 50/90 会显著偏离
+        assert sigs[0].ma5 == pytest.approx(10.4)
+        assert repo.calls == [(date(2026, 12, 2), date(2026, 12, 17))]
+
 
 class TestLoadRecentClosesCache:
     """_closes_cache TTL 修复回归：日K盘中被更新后，过期缓存必须重读新数据。"""
@@ -331,7 +368,7 @@ class TestRawCloseFallback:
             """最近 4 天 raw_close 为 null,close 有值(模拟旧分区缺列)。"""
 
             def get_daily(self, symbol, start, end, columns=None):
-                dates = [date.today() - timedelta(days=i) for i in range(7, -1, -1)]
+                dates = [date.today() - timedelta(days=i) for i in range(8, 0, -1)]
                 # 前 4 天正常,最近 4 天 raw_close=null
                 raw = [400.0, 401.0, 402.0, 403.0, None, None, None, None]
                 close = [400.0, 401.0, 402.0, 403.0, 410.0, 411.0, 412.0, 413.0]
@@ -352,7 +389,7 @@ class TestRawCloseFallback:
 
         class RawOnlyRepo:
             def get_daily(self, symbol, start, end, columns=None):
-                dates = [date.today() - timedelta(days=i) for i in range(3, -1, -1)]
+                dates = [date.today() - timedelta(days=i) for i in range(4, 0, -1)]
                 return pl.DataFrame({
                     "symbol": [symbol] * 4, "date": dates,
                     "raw_close": [10.0, 11.0, 12.0, 13.0],
@@ -369,7 +406,7 @@ class TestRawCloseFallback:
 
         class ZeroRawRepo:
             def get_daily(self, symbol, start, end, columns=None):
-                dates = [date.today() - timedelta(days=i) for i in range(3, -1, -1)]
+                dates = [date.today() - timedelta(days=i) for i in range(4, 0, -1)]
                 return pl.DataFrame({
                     "symbol": [symbol] * 4, "date": dates,
                     "raw_close": [0.0, 0.0, 0.0, 0.0],
@@ -394,7 +431,7 @@ class TestCacheSliceConsistency:
 
         class MultiDayRepo:
             def get_daily(self, symbol, start, end, columns=None):
-                ds = [date.today() - timedelta(days=i) for i in range(7, -1, -1)]
+                ds = [date.today() - timedelta(days=i) for i in range(8, 0, -1)]
                 closes = [100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0]
                 return pl.DataFrame({
                     "symbol": [symbol] * 8, "date": ds,

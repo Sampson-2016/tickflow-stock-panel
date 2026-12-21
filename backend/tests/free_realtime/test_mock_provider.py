@@ -180,3 +180,46 @@ class TestMockClock:
         provider = _make_provider()
         provider.step_mock_clock(60.0)
         assert provider.mock_clock() is None
+
+class TestRealReplay:
+    """mode=real: 按 replay_date 取真实分钟 bar, 不存在的日期才回退随机游走。"""
+
+    def test_replay_uses_fetched_day_bars_on_replay_date(self, monkeypatch):
+        from app.data_providers.free_realtime import replay
+
+        day = {
+            "date": "2026-12-18",
+            "pre_close": 475.8,
+            "source": "tencent_day",
+            "bars": [
+                {"m": 570, "span": 1, "o": 487.0, "c": 487.0, "h": 487.0,
+                 "l": 487.0, "v": 802.0, "amt": 39057400.0},
+                {"m": 571, "span": 1, "o": 487.0, "c": 481.2, "h": 487.0,
+                 "l": 481.2, "v": 2780.0, "amt": 135991690.0},
+            ],
+        }
+        calls: list[tuple[str, str]] = []
+
+        def fake_fetch(symbol, date_str, use_cache=True):
+            calls.append((symbol, date_str))
+            return day if date_str == "2026-12-18" else None
+
+        monkeypatch.setattr(replay, "fetch_minute_bars", fake_fetch)
+        provider = _make_provider(
+            mode="real",
+            replay_date="2026-12-18",
+            start_time="09:29",
+            interval_seconds=60.0,
+            base_prices={"02513.HK": 10.0},
+            names={"02513.HK": "智谱"},
+        )
+        df1 = provider.get_realtime(["02513.HK"])
+        row1 = df1.row(0, named=True)
+        assert row1["last_price"] == pytest.approx(487.0)
+        assert row1["prev_close"] == pytest.approx(475.8)
+        assert row1["open"] == pytest.approx(487.0)
+        assert str(row1["trade_date"]) == "2026-12-18"
+        df2 = provider.get_realtime(["02513.HK"])
+        row2 = df2.row(0, named=True)
+        assert row2["last_price"] == pytest.approx(481.2)
+        assert calls == [("02513.HK", "2026-12-18")]

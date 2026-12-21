@@ -85,16 +85,21 @@ class OverboughtSignal:
     prev_closes: list[float] = field(default_factory=list)
 
 
-def _load_recent_closes(repository, symbol: str, n: int = 4) -> list[float]:
-    """从仓库取最近 n 个交易日的 raw_close（不含今日）。带 TTL 缓存 + 新鲜度校验。
+def _load_recent_closes(
+    repository, symbol: str, n: int = 4, as_of: date | None = None
+) -> list[float]:
+    """从仓库取 as_of 之前最近 n 个交易日的 raw_close（不含 as_of 当日）。
 
-    缓存格式: (today, closes, last_date, written_ts)。
+    as_of 缺省为真实今天；mock 回放传入回放交易日，日线查询与新鲜度校验
+    都以该日为截止，避免引用回放日之后的未来数据。带 TTL 缓存 + 新鲜度校验。
+
+    缓存格式: (as_of, closes, last_date, written_ts)。
     日K可能在盘中被同步任务更新（手动同步 / pipeline），旧缓存会让 MA5
     一直用陈旧收盘价（实测：缓存 460 档 vs 磁盘 420 档 → 偏离 -16.2% vs -8.3%）。
     因此缓存命中超过 TTL（10 分钟）后回源校验最新日期，日期前移即失效重载。
     """
     now = datetime.now(CN_TZ)
-    today = now.date()
+    today = as_of or now.date()
     cache_key = (id(repository), symbol)
     cached = _closes_cache.get(cache_key)
     if (
@@ -122,16 +127,28 @@ def _load_recent_closes(repository, symbol: str, n: int = 4) -> list[float]:
         )
     except Exception as e:
         logger.warning("overbought_oversold load %s failed: %s", symbol, e)
-        return cached[1][-n:] if cached else []
+        return cached[1][-n:] if cached and cached[0] == today else []
     if df.is_empty() or "date" not in df.columns:
-        return cached[1][-n:] if cached else []
+        return cached[1][-n:] if cached and cached[0] == today else []
     # 新鲜度校验：最近收盘日距今不得超过容差（停牌股宁可跳过也不给错信号）
     sorted_df = df.sort("date")
-    last_date = sorted_df["date"][-1]
-    try:
-        last_d = last_date if isinstance(last_date, date) else date.fromisoformat(str(last_date)[:10])
-    except (ValueError, TypeError):
+    # 严格的 as-of 截止：只接受 < as_of 的日线（即使仓库未按 end 截断，
+    # 回放历史日期时也不会混入回放日及之后的未来收盘）
+    keep_idx: list[int] = []
+    keep_dates: list[date] = []
+    for i, dv in enumerate(sorted_df["date"].to_list()):
+        try:
+            dd = dv if isinstance(dv, date) else date.fromisoformat(str(dv)[:10])
+        except (ValueError, TypeError):
+            continue
+        if dd < today:
+            keep_idx.append(i)
+            keep_dates.append(dd)
+    if not keep_idx:
         return []
+    if len(keep_idx) != sorted_df.height:
+        sorted_df = sorted_df[keep_idx]
+    last_d = keep_dates[-1]
     if _business_days_between(last_d, today) > _STALE_CLOSE_TOLERANCE_BUSINESS_DAYS:
         logger.info(
             "overbought_oversold skip %s: daily kline stale (last=%s, today=%s)",
@@ -231,7 +248,15 @@ def evaluate(
                     symbol, (base_ms - ts_ms) / 1000.0,
                 )
                 continue
-        closes = _load_recent_closes(repository, symbol, 4)
+        # 历史均线口径跟随行情所属交易日: mock 回放 18 号时最近 4 日
+        # 只用 18 号之前的数据, 不引用 21 号等未来收盘。
+        as_of: date | None = None
+        if ts_ms > 0:
+            try:
+                as_of = datetime.fromtimestamp(ts_ms / 1000, CN_TZ).date()
+            except (OSError, OverflowError, ValueError):
+                as_of = None
+        closes = _load_recent_closes(repository, symbol, 4, as_of=as_of)
         if len(closes) < 4:
             continue
         # 除权/除息检测：实时源昨收(prev_close) 与日K未复权最近收盘(raw_close)

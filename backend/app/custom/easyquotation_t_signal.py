@@ -253,6 +253,7 @@ MEAN_REVERT_KINDS = (
     KIND_GRID, KIND_DAY_EXTREME, KIND_VOL_DIVERGENCE,
 )
 TREND_FOLLOW_KINDS = (KIND_RANGE_BREAK, KIND_ORB)
+OPENING_GUARD_MINUTES = 30  # 开盘后前 30 分钟均值回归类需短线拐头确认 (到 10:00 止)
 
 
 @dataclass
@@ -484,6 +485,8 @@ class SignalEvaluator:
     REGIME_BARS = 20             # regime 判定所需最少 bar 数
     SESSION_WARMUP_BARS = 5      # 时段加权生效所需最少 bar 数
     VWAP_ADAPT_BARS = 20         # VWAP 自适应阈值所需最少 bar 数
+    OPENING_GUARD_MINUTES = 30   # 开盘前 30 分钟均值回归需短线拐头确认
+    OPENING_PULLBACK_PCT = 0.3   # 开盘确认拐头的最小自极值回撤/反弹 (%)
 
     # 做T策略参数（进程内窗口口径，拉取轮次 ≈ 数秒，窗口仅用于日内相对比较）
     VWAP_REVERT_PCT = 1.5     # 现价偏离当日 VWAP 的基准百分比 (会被波动率自适应放大)
@@ -519,6 +522,9 @@ class SignalEvaluator:
         # VWAP 累计: 当日累计成交额/成交量 (由行情字段直接给出, 无需自算)
         # symbol -> 所属交易日 (跨日清零窗口; 2026-12-20 起真正启用)
         self._day_key: dict[str, str] = {}
+        # 开盘前 30 分钟已确认拐头的方向集合: symbol -> {"buy","sell"};
+        # 一旦确认过拐头, 该方向本时段后续候选不再反复过滤 (避免闸门被 sweep 后重报)
+        self._opening_turn: dict[str, set[str]] = {}
         self._bar_store = bar_store
 
     # ── 跨日清零 ──────────────────────────────────────────────
@@ -532,6 +538,7 @@ class SignalEvaluator:
             self._day_key[symbol] = day
             self._price_history.pop(symbol, None)
             self._vol_history.pop(symbol, None)
+            self._opening_turn.pop(symbol, None)
 
     @staticmethod
     def _day_of(now_ms: int) -> str:
@@ -548,6 +555,7 @@ class SignalEvaluator:
         self._price_history.clear()
         self._vol_history.clear()
         self._day_key.clear()
+        self._opening_turn.clear()
 
     def _push_price(self, symbol: str, price: float) -> deque[float]:
         hist = self._price_history.setdefault(symbol, deque(maxlen=max(self.RSI_PERIOD + 1, self.RANGE_LOOKBACK)))
@@ -596,10 +604,15 @@ class SignalEvaluator:
             # 与持久化历史同口径: 本地时区分钟序号 (0-1439)
             dt = datetime.fromtimestamp(int(last["ts_ms"]) / 1000)
             minute = dt.hour * 60 + dt.minute
+            bar_day = dt.strftime("%Y-%m-%d")
         except (OSError, OverflowError, ValueError):
             return None
         try:
-            avg = self._bar_store.same_minute_vol_avg(symbol, minute, days=5)
+            # 历史均量以当前 bar 所属交易日为截止: mock 回放历史日期时
+            # 只取回放日之前的持久化分钟量, 不引用未来交易日数据
+            avg = self._bar_store.same_minute_vol_avg(
+                symbol, minute, days=5, before_date=bar_day
+            )
         except Exception:
             avg = None
         if avg is None or avg <= 0:
@@ -647,6 +660,75 @@ class SignalEvaluator:
         if abs(slope_pct) > max(2.0 * atr_pct, 0.3):
             return "trend_up" if slope_pct > 0 else "trend_down"
         return "range"
+
+    @staticmethod
+    def _is_premarket(now_ms: int) -> bool:
+        """开盘前竞价时段 (9:00-9:30): 不产生盘中信号。"""
+        m = _minute_of_day(now_ms)
+        if m is None:
+            return False
+        return 9 * 60 <= m < 9 * 60 + 30
+
+    @staticmethod
+    def _is_opening_guard(now_ms: int) -> bool:
+        """开盘后 30 分钟内 (A 股/港股均 9:30 开盘): 返回 True。"""
+        m = _minute_of_day(now_ms)
+        if m is None:
+            return False
+        open_m = 9 * 60 + 30
+        return open_m <= m < open_m + SignalEvaluator.OPENING_GUARD_MINUTES
+
+    def _apply_opening_momentum_guard(
+        self,
+        symbol: str,
+        now_ms: int,
+        signals: list[TSignal],
+    ) -> None:
+        """开盘 30 分钟内: 均值回归类信号需见「先顺势走出一段, 再拐头」确认。
+
+        卖: 近窗口内先拉升 ≥ 阈值再自高点回撤 ≥ 阈值 (避免下跌途中接飞刀式卖出);
+        买: 近窗口内先下跌 ≥ 阈值再自低点反弹 ≥ 阈值 (避免上涨途中追高式买入)。
+        方向一旦确认, 本时段后续同方向候选不再过滤, 避免闸门被 sweep 后重报。
+        10:00 后不干预。
+        """
+        if not signals or not self._is_opening_guard(now_ms):
+            return
+        hist = list(self._price_history.get(symbol) or ())
+        cur_price = hist[-1] if hist else None
+        pct = self.OPENING_PULLBACK_PCT / 100.0
+
+        sell_turned = False
+        buy_turned = False
+        if cur_price is not None and len(hist) >= 2:
+            for i, peak in enumerate(hist):
+                if peak <= 0:
+                    continue
+                prior_min = min(hist[: i + 1])
+                if prior_min <= peak * (1 - pct) and cur_price <= peak * (1 - pct):
+                    sell_turned = True
+                    break
+            for j, trough in enumerate(hist):
+                if trough <= 0:
+                    continue
+                prior_max = max(hist[: j + 1])
+                if prior_max >= trough * (1 + pct) and cur_price >= trough * (1 + pct):
+                    buy_turned = True
+                    break
+
+        confirmed = self._opening_turn.setdefault(symbol, set())
+        if sell_turned:
+            confirmed.add("sell")
+        if buy_turned:
+            confirmed.add("buy")
+
+        kept: list[TSignal] = []
+        for s in signals:
+            if s.kind not in MEAN_REVERT_KINDS or s.side not in ("buy", "sell"):
+                kept.append(s)
+                continue
+            if s.side in confirmed:
+                kept.append(s)
+        signals[:] = kept
 
     @staticmethod
     def _session_factor(now_ms: int, symbol: str = "") -> float:
@@ -723,6 +805,8 @@ class SignalEvaluator:
         传 False——合成行情下这些层只有噪声抑制效果, 会让测试页看不到信号。
         """
         signals: list[TSignal] = []
+        if self._is_premarket(now_ms):
+            return signals
 
         for symbol, raw in quotes.items():
             # 单标的覆盖优先于全局: 阈值/策略/语境开关均按标的各自解析
@@ -859,6 +943,9 @@ class SignalEvaluator:
         self._evaluate_extra_strategies(
             symbol, raw, name, now_price, prev_close, change_pct, strategies, now_ms, signals
         )
+
+        # ── 开盘 30 分钟: 均值回归需短线拐头确认, 避免单边途中逆势低卖/高买 ──
+        self._apply_opening_momentum_guard(symbol, now_ms, signals)
 
         # ── 语境叠加: 主动买卖流 / regime / 时段 (需要 bar 预热) ──
         # context=False (mock 测试链路) 时跳过: regime/时段/买卖流都是为真实
@@ -1350,6 +1437,7 @@ class SignalEvaluator:
         self._evaluate_extra_strategies(
             symbol, norm, name, price, prev_close, change_pct, strategies, now_ms, signals
         )
+        self._apply_opening_momentum_guard(symbol, now_ms, signals)
         if context:
             self._apply_context(symbol, now_ms, {
                 "regime_filter": bool((cfg or {}).get("regime_filter", True)),
@@ -1950,13 +2038,18 @@ class IntradayKlineStore:
         if price_f is None or price_f <= 0:
             return
         cum = _safe_float(volume)
-        today = datetime.now().strftime("%Y-%m-%d")
+        # 交易日按行情 ts_ms 判定 (而非挂钟): mock 回放历史日期时与真实
+        # 当日 bar 隔离, 不会把 21 号的内存 bar 混进 18 号回放的指标窗口
+        try:
+            bar_day = datetime.fromtimestamp(int(ts_ms) / 1000).strftime("%Y-%m-%d")
+        except (OSError, OverflowError, ValueError):
+            bar_day = datetime.now().strftime("%Y-%m-%d")
         with self._lock:
-            if today != self._current_date:
+            if bar_day != self._current_date:
                 # 跨日: 清空, 重新开始
                 self._bars.clear()
                 self._last_cum.clear()
-                self._current_date = today
+                self._current_date = bar_day
             dq = self._bars.setdefault(symbol, deque(maxlen=self.MAX_POINTS))
             minute = ts_ms // 60_000
             bar = dq[-1] if dq else None
@@ -2019,16 +2112,28 @@ class IntradayKlineStore:
                 return []
             return [dict(b) for b in dq]
 
-    def same_minute_vol_avg(self, symbol: str, minute_of_day: int, days: int = 5) -> float | None:
-        """过去 N 个交易日中该分钟量的均值 (不含今日); 无历史返回 None。
+    def same_minute_vol_avg(
+        self,
+        symbol: str,
+        minute_of_day: int,
+        days: int = 5,
+        before_date: str | None = None,
+    ) -> float | None:
+        """before_date 之前 N 个交易日中该分钟量的均值; 无历史返回 None。
 
         minute_of_day: 0-1439, 由 bar ts 推导 (本地时区)。
+        before_date: 截止交易日 (YYYY-MM-DD, 不含当日); 缺省用进程当前日期。
+            mock 回放历史日期时由调用方传入回放日, 避免引用回放日之后的未来数据。
         """
         if self._persist_dir is None:
             return None
         with self._lock:
             history = self._load_persist_locked(symbol)
-            days_sorted = sorted(d for d in history if d != self._current_date and history[d])
+            cutoff = before_date or self._current_date
+            days_sorted = sorted(
+                d for d in history
+                if d and history[d] and (not cutoff or d < cutoff)
+            )
             vals: list[float] = []
             for d in reversed(days_sorted):
                 if len(vals) >= days:
@@ -2249,8 +2354,8 @@ class TSignalPoller:
         }
 
     def _count_signals(self, n: int) -> None:
-        """今日信号计数（跨日重置），线程安全。"""
-        today = datetime.now().strftime("%Y-%m-%d")
+        """今日信号计数（按行情交易日跨日重置），线程安全。"""
+        today = _signal_session_day()
         with self._signals_lock:
             if self._signals_today_date != today:
                 self._signals_today_date = today
@@ -2443,7 +2548,7 @@ class TSignalPoller:
         for sym, raw in quotes.items():
             now_price = _safe_float(raw.get("now"))
             volume = _safe_float(raw.get("volume"))
-            if now_price is not None:
+            if now_price is not None and not self._evaluator._is_premarket(now_ms):
                 self._intraday.append(sym, now_ms, now_price, volume, persist=(source == "real"))
 
         # mock 链路跳过语境修正层 (regime/时段/买卖流为真实微观结构设计,
@@ -2511,7 +2616,9 @@ class TSignalPoller:
             groups.setdefault((s.symbol, s.side), []).append(s)
         aggregated: list[TSignal] = []
         for (sym, side), group in groups.items():
-            ranked = sorted(group, key=lambda c: -c.score)
+            # 同分时按 kind 稳定排序: 避免 top.kind 在多个饱和策略间来回切换,
+            # 导致闸门 key 变化被 sweep 后反复重报同一档信号。
+            ranked = sorted(group, key=lambda c: (-c.score, c.kind))
             top = ranked[0]
             total = round(_clamp(top.score + 0.35 * sum(c.score for c in ranked[1:])), 1)
             score_th = float(scfg_for(sym).get("signal_score_threshold", 60))
@@ -2563,8 +2670,12 @@ class TSignalPoller:
                 continue
             gated.append(s)
 
+        # 只要候选仍成立就计入 seen (即使被间隔/预算暂时拦截), 避免条件
+        # 未解除却被 sweep 清掉 active, 导致下一轮同档重复 fire
+        seen: set[tuple[str, str, str]] = {
+            (s.symbol, s.kind, s.side) for s in aggregated
+        }
         accepted: list[TSignal] = []
-        seen: set[tuple[str, str, str]] = set()
         snapshot = self._gate.snapshot()
         self._pending_rollback = (snapshot, 0)
         for s in gated:
@@ -2572,7 +2683,6 @@ class TSignalPoller:
             cooldown = int(scfg.get("cooldown_seconds", 60))
             threshold = float(scfg.get("price_change_pct_threshold") or 0.0)
             key = (s.symbol, s.kind, s.side)
-            seen.add(key)
             # 档位: 涨跌幅用自身阈值换算; vwap/rsi 等由候选自带 gate_level
             # (持续深跌每深一档 → 升级重报, 支持分批小仓位 BS)
             if s.kind == KIND_PRICE and threshold > 0:
@@ -2699,6 +2809,34 @@ def _day_of_ts(ts_ms: int) -> str:
         return ""
 
 
+def _signal_session_day() -> str:
+    """当前信号展示所属交易日 (YYYY-MM-DD)。
+
+    mock 回放运行中时用回放交易日 (mode=real 取 replay_date, 否则取最新
+    tick 的虚拟时钟日期); 其余情况回退真实今日。这样回放 18 号时
+    ?today=1 返回 18 号信号, 不会被挂钟 21 号过滤成空。
+    """
+    try:
+        from app.custom import free_realtime_ext
+
+        with free_realtime_ext._test_state["lock"]:
+            state = free_realtime_ext._test_state
+            if state.get("mock_running"):
+                cfg = dict(state.get("config") or {})
+                if str(cfg.get("mode") or "random") == "real":
+                    replay_date = str(cfg.get("replay_date") or "").strip()
+                    if replay_date:
+                        return replay_date
+                last_ms = float(state.get("last_tick_ms") or 0.0)
+                if last_ms > 0:
+                    day = _day_of_ts(int(last_ms))
+                    if day:
+                        return day
+    except Exception:
+        pass
+    return datetime.now().strftime("%Y-%m-%d")
+
+
 @router.get("/recent")
 def get_recent(limit: int = 50, symbol: str | None = None, today: int = 0) -> dict[str, Any]:
     """最近 N 条信号, 时间倒序。可选 ?symbol= 过滤单票, ?today=1 仅当日。
@@ -2710,7 +2848,7 @@ def get_recent(limit: int = 50, symbol: str | None = None, today: int = 0) -> di
         sym = symbol.strip().upper()
         items = [it for it in items if str(it.get("symbol") or "").upper() == sym]
     if today:
-        t = datetime.now().strftime("%Y-%m-%d")
+        t = _signal_session_day()
         items = [it for it in items if _day_of_ts(int(it.get("ts_ms") or 0)) == t]
     return {"items": items, "count": len(items)}
 

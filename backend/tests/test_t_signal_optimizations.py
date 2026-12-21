@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import itertools
 import json
+from collections import deque
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -94,6 +95,19 @@ class TestMinuteBars:
         assert bars[0]["v"] == pytest.approx(10_000.0)
         assert bars[1]["o"] == 101.0
 
+    def test_session_day_switch_by_tick_ts_clears_old_bars(self, fresh_module):
+        """按行情 ts_ms 交易日切换: 回放历史日期时清掉真实当日的内存 bar。"""
+        mod = fresh_module
+        store = mod.IntradayKlineStore()
+        ts_21 = int(datetime(2026, 12, 21, 10, 0).timestamp() * 1000)
+        ts_18 = int(datetime(2026, 12, 18, 10, 0).timestamp() * 1000)
+        store.append("02513.HK", ts_21, 520.0, 1000.0)
+        store.append("02513.HK", ts_18, 487.0, 500.0)
+        bars = store.list_today("02513.HK")
+        assert len(bars) == 1
+        assert bars[0]["ts_ms"] == ts_18
+        assert bars[0]["c"] == pytest.approx(487.0)
+
     def test_persist_roundtrip_and_history_query(self, tmp_data_dir, fresh_module):
         """append(persist=True) 落盘; same_minute_vol_avg 只查历史日 (排除今日)。"""
         mod = fresh_module
@@ -103,7 +117,7 @@ class TestMinuteBars:
         path = tmp_data_dir / "user_data" / "t_minute_bars" / "600519.SH.jsonl"
         assert path.exists()
         rec = json.loads(path.read_text().splitlines()[0])
-        assert rec["d"] == datetime.now().strftime("%Y-%m-%d")
+        assert rec["d"] == "2026-12-18"
         assert rec["o"] == 100.0 and rec["c"] == 100.0
 
         # 手工构造 3 个历史日的同一分钟数据 (10:30 → minute_of_day=630)
@@ -120,6 +134,12 @@ class TestMinuteBars:
         assert avg == pytest.approx(2000.0)
         # 无该分钟历史的标的 → None
         assert store.same_minute_vol_avg("000001.SZ", 630) is None
+
+        # before_date 截止: 回放 16 号只能取 15 号历史, 不引用 16/17 未来数据
+        avg_16 = store.same_minute_vol_avg(
+            "600519.SH", 630, days=5, before_date="2026-12-16"
+        )
+        assert avg_16 == pytest.approx(1000.0)
 
     def test_persist_history_pruned(self, tmp_data_dir, fresh_module):
         """超过 PERSIST_DAYS 天的历史被裁剪。"""
@@ -230,6 +250,32 @@ class TestScoreAndGate:
         sides = sorted(s.side for s in out)
         assert sides == ["buy", "sell"]
 
+    def test_tied_candidates_keep_stable_gate_key(self, fresh_module, monkeypatch):
+        """多策略同分时 top.kind 固定, 不因排序切换导致闸门被 sweep 后 3 分钟重报同档。"""
+        mod, poller = self._poller(fresh_module, monkeypatch, cooldown=0)
+        cfg = {
+            **mod.load_config(),
+            "cooldown_seconds": 0,
+            "min_symbol_interval_sec": 180,
+            "max_daily_signals_per_symbol": 0,
+            "symbol_overrides": {},
+        }
+        t0 = int(datetime(2026, 12, 21, 10, 0, 0).timestamp() * 1000)
+
+        def pair(ts_ms: int, vwap_score: float, grid_score: float):
+            return [
+                _sig(mod, kind="vwap_revert", side="sell", score=vwap_score, ts_ms=ts_ms),
+                _sig(mod, kind="grid", side="sell", score=grid_score, ts_ms=ts_ms),
+            ]
+
+        first = poller._score_and_gate(pair(t0, 92.0, 100.0), cfg, now_ms=t0)
+        assert len(first) == 1
+        assert first[0].kind == "grid"
+        # 随后两者同为 100 分: 固定选 grid, 闸门 key 不变 → 不重报
+        assert poller._score_and_gate(pair(t0 + 60_000, 100.0, 100.0), cfg, now_ms=t0 + 60_000) == []
+        # 超过最小间隔仍同档 → 不应第三次 fire
+        assert poller._score_and_gate(pair(t0 + 181_000, 100.0, 100.0), cfg, now_ms=t0 + 181_000) == []
+
     def test_virtual_time_drives_cooldown_and_day(self, fresh_module, monkeypatch):
         """mock 加速回放传入虚拟 now_ms: 冷却/闸门时间/交易日都按行情时间算。"""
         mod, poller = self._poller(fresh_module, monkeypatch, cooldown=90)
@@ -316,6 +362,29 @@ class TestScoreAndGate:
             [_sig(mod, kind="price_change", side="buy", score=90.0)], mod.load_config()
         )
         assert captured["day"] == datetime.now().strftime("%Y-%m-%d")
+
+    def test_budget_blocked_candidate_keeps_active_state(
+        self, fresh_module, monkeypatch
+    ):
+        """候选仍成立但被日预算拦下时, 不能因 sweep 清掉 active 导致预算放开后重报。"""
+        mod, poller = self._poller(fresh_module, monkeypatch)
+        cfg = {
+            **mod.load_config(),
+            "cooldown_seconds": 0,
+            "min_symbol_interval_sec": 0,
+            "max_daily_signals_per_symbol": 1,
+            "signal_score_threshold": 60,
+            "symbol_overrides": {},
+        }
+        t0 = int(datetime(2026, 12, 21, 10, 0, 0).timestamp() * 1000)
+        buy = _sig(mod, kind="price_change", side="buy", score=70.0, ts_ms=t0)
+        assert len(poller._score_and_gate([buy], cfg, now_ms=t0)) == 1
+        key = ("600519.SH", "price_change", "buy")
+        assert key in poller._gate.snapshot()["active"]
+
+        again = _sig(mod, kind="price_change", side="buy", score=70.0, ts_ms=t0 + 60_000)
+        assert poller._score_and_gate([again], cfg, now_ms=t0 + 60_000) == []
+        assert key in poller._gate.snapshot()["active"]
 
 
 # ── OutcomeTracker: 前向收益标注 + 胜率降权 ──────────────────
@@ -639,6 +708,37 @@ class TestStatsEndpoint:
         body_all = client.get("/api/custom/t-signal/recent").json()
         assert body_all["count"] == 2
 
+    def test_recent_today_uses_mock_replay_session_day(self, fresh_module, monkeypatch):
+        """mock 回放 18 号时 ?today=1 按回放交易日过滤, 不按挂钟今天。"""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from app.custom import free_realtime_ext
+
+        mod = fresh_module
+        monkeypatch.setitem(free_realtime_ext._test_state, "mock_running", True)
+        monkeypatch.setitem(
+            free_realtime_ext._test_state,
+            "config",
+            {"mode": "real", "replay_date": "2026-12-18"},
+        )
+        app = FastAPI()
+        app.include_router(mod.router)
+        client = TestClient(app)
+        store = mod.POLLER.signal_store()
+        ts_18 = int(datetime(2026, 12, 18, 10, 0).timestamp() * 1000)
+        ts_21 = int(datetime(2026, 12, 21, 10, 0).timestamp() * 1000)
+        store.append(mod.TSignal(kind="price_change", symbol="02513.HK", name="智谱",
+                                 ts_ms=ts_18, price=500.0, prev_close=475.8,
+                                 change_pct=5.0, detail="replay-18", severity="high",
+                                 source="mock"))
+        store.append(mod.TSignal(kind="price_change", symbol="02513.HK", name="智谱",
+                                 ts_ms=ts_21, price=520.0, prev_close=510.0,
+                                 change_pct=2.0, detail="today-21", severity="high"))
+        body = client.get("/api/custom/t-signal/recent?today=1").json()
+        assert body["count"] == 1
+        assert body["items"][0]["detail"] == "replay-18"
+
 
 # ── mock 测试数据清理 + 语境层跳过 + mock 累计量口径 ───────────
 
@@ -697,6 +797,7 @@ class TestMockCleanup:
             import polars as pl
 
             from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+            now = datetime.now().replace(hour=10, minute=30, second=0, microsecond=0)
             row = {
                 "symbol": "600519.SH", "name": "贵州茅台", "asset_type": "stock",
                 "last_price": 10.4, "open": 10.0, "prev_close": 10.0,
@@ -704,8 +805,8 @@ class TestMockCleanup:
                 "volume": 100000.0, "amount": 1.5e9,
                 "bid1_price": 10.4, "ask1_price": 10.4,
                 "bid1_volume": 100.0, "ask1_volume": 100.0,
-                "source": "mock", "ts_ms": int(datetime.now().timestamp() * 1000),
-                "trade_date": datetime.now().date(),
+                "source": "mock", "ts_ms": int(now.timestamp() * 1000),
+                "trade_date": now.date(),
             }
             return pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA)
 
@@ -734,6 +835,7 @@ class TestMockCleanup:
         import polars as pl
 
         from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+        now = datetime.now().replace(hour=10, minute=30, second=0, microsecond=0)
         row = {
             "symbol": "600519.SH", "name": "贵州茅台", "asset_type": "stock",
             "last_price": 10.4, "open": 10.0, "prev_close": 10.0,
@@ -741,8 +843,8 @@ class TestMockCleanup:
             "volume": 100000.0, "amount": 1.5e9,
             "bid1_price": 10.4, "ask1_price": 10.4,
             "bid1_volume": 100.0, "ask1_volume": 100.0,
-            "source": "mock", "ts_ms": int(datetime.now().timestamp() * 1000),
-            "trade_date": datetime.now().date(),
+            "source": "mock", "ts_ms": int(now.timestamp() * 1000),
+            "trade_date": now.date(),
         }
         poller.on_realtime_df(pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA), source="mock")
         poller.clear_mock_test_data()
@@ -854,7 +956,7 @@ class TestSymbolIntervalAndBudget:
             import polars as pl
 
             from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
-            now = datetime.now()
+            now = datetime.now().replace(hour=10, minute=30, second=0, microsecond=0)
             return pl.DataFrame([{
                 "symbol": "600519.SH", "name": "贵州茅台", "asset_type": "stock",
                 "last_price": price, "open": 10.0, "prev_close": 10.0,
@@ -893,7 +995,7 @@ class TestSymbolIntervalAndBudget:
 
         from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
         for _ in range(5):
-            now = datetime.now()
+            now = datetime.now().replace(hour=10, minute=30, second=0, microsecond=0)
             row = pl.DataFrame([{
                 "symbol": "600519.SH", "name": "贵州茅台", "asset_type": "stock",
                 "last_price": 9.5, "open": 10.0, "prev_close": 10.0,
@@ -1188,7 +1290,8 @@ class TestVwapEscalation:
             import polars as pl
 
             from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
-            now = datetime.now()
+            # 固定在 10:30 避开开盘 30 分钟静默窗口, 避免测试随本机时钟在 9:30-10:00 失败
+            now = datetime.now().replace(hour=10, minute=30, second=0, microsecond=0)
             return pl.DataFrame([{
                 "symbol": "600519.SH", "name": "贵州茅台", "asset_type": "stock",
                 "last_price": price, "open": 10.0, "prev_close": 10.0,
@@ -1368,6 +1471,131 @@ def _seed_closes(store, symbol, start: datetime, closes, vol_steps=None):
             store.append(symbol, ts, float(c), cum)
         else:
             store.append(symbol, ts, float(c))
+
+
+class TestOpeningMomentumGuard:
+    SYMBOL = "02513.HK"
+
+    @staticmethod
+    def _ms(hour: int, minute: int, second: int = 0) -> int:
+        return int(datetime(2026, 12, 21, hour, minute, second).timestamp() * 1000)
+
+    def _guard(
+        self, mod, prices: list[float], side: str,
+        now_ms: int, kind: str | None = None, ev=None, symbol: str | None = None,
+    ) -> list:
+        symbol = symbol or self.SYMBOL
+        ev = ev or mod.SignalEvaluator()
+        ev._price_history[symbol] = deque(prices, maxlen=ev.RANGE_LOOKBACK)
+        sig = _sig(
+            mod, kind=kind or mod.KIND_GRID, side=side,
+            ts_ms=now_ms, price=prices[-1],
+        )
+        out = [sig]
+        ev._apply_opening_momentum_guard(symbol, now_ms, out)
+        return out
+
+    def test_premarket_no_signal_and_no_intraday_bar(
+        self, fresh_module, monkeypatch
+    ):
+        """9:15-9:30 竞价时段不评估信号, 也不攒分钟 bar (避免首根占位价触发开盘卖)。"""
+        mod = fresh_module
+        mod.save_config({
+            "strategies": [mod.KIND_PRICE, mod.KIND_GRID],
+            "price_change_pct_threshold": 2.0,
+            "min_symbol_interval_sec": 0,
+            "max_daily_signals_per_symbol": 0,
+            "cooldown_seconds": 0,
+            "signal_score_threshold": 0,
+        })
+        monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
+        poller = mod.POLLER
+        monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: [self.SYMBOL])
+        monkeypatch.setattr(poller, "_count_signals", lambda n: None)
+        monkeypatch.setattr(poller._pusher, "push", lambda sigs: None)
+
+        import polars as pl
+
+        from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+        now = datetime(2026, 12, 21, 9, 15, 0)
+        row = {
+            "symbol": self.SYMBOL, "name": "智谱", "asset_type": "stock",
+            "last_price": 524.0, "open": 524.0, "prev_close": 510.0,
+            "high": 524.0, "low": 524.0, "change_pct": 0.0275,
+            "volume": 0.0, "amount": 0.0,
+            "bid1_price": 523.99, "ask1_price": 524.01,
+            "bid1_volume": 100.0, "ask1_volume": 100.0,
+            "source": "mock", "ts_ms": int(now.timestamp() * 1000),
+            "trade_date": now.date(),
+        }
+        poller.on_realtime_df(
+            pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA), source="mock"
+        )
+        assert poller.intraday().list_today(self.SYMBOL) == []
+        assert poller.signal_store().list_recent(10) == []
+
+    def test_rising_trend_suppresses_sell_until_pullback(self, fresh_module):
+        """单边拉升途中逆势卖被抑制; 自高点回撤确认拐头后才放行。"""
+        mod = fresh_module
+        now = self._ms(9, 35)
+        ev = mod.SignalEvaluator()
+        rising = [524.0, 532.0, 544.0, 553.0, 559.0]
+        assert self._guard(mod, rising, "sell", now, ev=ev) == []
+        # 拉升途中给卖出候选也不应放行
+        assert self._guard(mod, rising[:-1], "sell", now, ev=ev) == []
+        # 自高点回撤 ≥ 0.3% → 确认拐头, 允许卖出
+        pulled = [*rising, 557.2]
+        kept = self._guard(mod, pulled, "sell", now, ev=ev)
+        assert [s.side for s in kept] == ["sell"]
+        # 同方向确认后不再因短线噪声反复过滤
+        assert len(self._guard(mod, [*pulled, 557.6], "sell", now, ev=ev)) == 1
+
+    def test_falling_trend_does_not_confirm_sell(self, fresh_module):
+        """开盘一路下跌时不能把'继续下跌'当成拐头, 仍抑制逆势卖。"""
+        mod = fresh_module
+        now = self._ms(9, 35)
+        assert self._guard(mod, [559.0, 554.0, 548.0, 542.0], "sell", now) == []
+
+    def test_rising_trend_does_not_confirm_buy(self, fresh_module):
+        """开盘拉升时不能把'继续上涨'当成买点确认, 仍抑制追高式买入。"""
+        mod = fresh_module
+        now = self._ms(9, 35)
+        assert self._guard(mod, [524.0, 530.0, 540.0, 550.0], "buy", now) == []
+
+    def test_fall_then_bounce_allows_buy(self, fresh_module):
+        """先下跌再有 ≥ 0.3% 反弹才确认买点。"""
+        mod = fresh_module
+        now = self._ms(9, 35)
+        ev = mod.SignalEvaluator()
+        assert self._guard(mod, [559.0, 554.0, 548.0, 542.0], "buy", now, ev=ev) == []
+        kept = self._guard(mod, [559.0, 554.0, 548.0, 542.0, 544.0], "buy", now, ev=ev)
+        assert [s.side for s in kept] == ["buy"]
+
+    def test_non_mean_revert_and_after_1000_unaffected(self, fresh_module):
+        """涨跌幅等非均值回归类开盘不受限; 10:00 后停用开盘确认。"""
+        mod = fresh_module
+        t_open = self._ms(9, 35)
+        # 涨跌幅类 (非均值回归) 在开盘拉升途中仍保留
+        kept = self._guard(
+            mod, [524.0, 530.0, 540.0], "sell", t_open, kind=mod.KIND_PRICE
+        )
+        assert len(kept) == 1
+        # 10:00 后网格卖出直接放行 (即便无短线回撤)
+        t_1000 = self._ms(10, 0)
+        assert len(self._guard(mod, [524.0, 530.0, 540.0], "sell", t_1000)) == 1
+
+    def test_opening_grid_resumes_after_1000(self, fresh_module):
+        """10:00 后不再受开盘确认约束 (旧静默窗口已移除)。"""
+        mod = fresh_module
+        ev = mod.SignalEvaluator()
+        quote = {"02513.HK": {"name": "智谱", "now": 524.0, "close": 510.0}}
+        cfg_grid = _cfg(mod, mod.KIND_GRID)
+        t_open = self._ms(9, 35)
+        opening = ev.evaluate(dict(quote), cfg_grid, now_ms=t_open, context=False)
+        assert not [s for s in opening if s.kind == mod.KIND_GRID]
+        t_1000 = self._ms(10, 0)
+        resumed = ev.evaluate(dict(quote), cfg_grid, now_ms=t_1000, context=False)
+        assert any(s.kind == mod.KIND_GRID and s.side == "sell" for s in resumed)
 
 
 class TestExtraStrategies:
