@@ -99,7 +99,11 @@ def _load_recent_closes(repository, symbol: str, n: int = 4) -> list[float]:
         and cached[0] == today
         and (now.timestamp() - cached[3]) < _CLOSES_CACHE_TTL_SEC
     ):
-        return cached[1][:n]
+        # 注意：缓存里存的是完整收盘序列(按日期升序)，必须取【最后 n 个】即最近
+        # n 个交易日。历史 bug 写成 cached[1][:n]（取最旧 n 个）→ 首次回源算对，
+        # 之后 TTL(10min) 内每次缓存命中都用最早 4 天基准（实测 MA5 443.74 →
+        # 418.04），表现为"重启后短暂正确、随后一直错、刷新又对"。
+        return cached[1][-n:]
     end = today - timedelta(days=1)
     start = end - timedelta(days=15)  # 多取一些防止停牌
     try:
@@ -115,9 +119,9 @@ def _load_recent_closes(repository, symbol: str, n: int = 4) -> list[float]:
         )
     except Exception as e:
         logger.warning("overbought_oversold load %s failed: %s", symbol, e)
-        return cached[1][:n] if cached else []
+        return cached[1][-n:] if cached else []
     if df.is_empty() or "date" not in df.columns:
-        return cached[1][:n] if cached else []
+        return cached[1][-n:] if cached else []
     # 新鲜度校验：最近收盘日距今不得超过容差（停牌股宁可跳过也不给错信号）
     sorted_df = df.sort("date")
     last_date = sorted_df["date"][-1]
@@ -134,10 +138,9 @@ def _load_recent_closes(repository, symbol: str, n: int = 4) -> list[float]:
 
     raw_vals = sorted_df["raw_close"].to_list() if "raw_close" in sorted_df.columns else [None] * sorted_df.height
     close_vals = sorted_df["close"].to_list() if "close" in sorted_df.columns else [None] * sorted_df.height
-    dates = sorted_df["date"].to_list()
     closes: list[float] = []
     fallback_cnt = 0
-    for d, raw_v, close_v in zip(dates, raw_vals, close_vals):
+    for raw_v, close_v in zip(raw_vals, close_vals, strict=True):
         v: float | None = None
         if raw_v is not None and float(raw_v) > 0:
             v = float(raw_v)

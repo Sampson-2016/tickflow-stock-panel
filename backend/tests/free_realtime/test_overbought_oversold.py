@@ -281,34 +281,29 @@ class TestBusinessDayTolerance:
     """长假日K容差用工作日计算，修复长假后信号静默。"""
 
     def test_business_days_between(self):
-        from datetime import date as D
         from app.services.free_realtime.overbought_oversold import (
             _business_days_between,
         )
 
         # 周五 → 下周一：区间 (start, end] 只含周一 1 个工作日（周末不算）
-        assert _business_days_between(D(2026, 12, 18), D(2026, 12, 21)) == 1
+        assert _business_days_between(date(2026, 12, 18), date(2026, 12, 21)) == 1
         # 周一 → 下周一：5 个工作日（周二~周五 + 下周一）
-        assert _business_days_between(D(2026, 12, 21), D(2026, 12, 28)) == 5
+        assert _business_days_between(date(2026, 12, 21), date(2026, 12, 28)) == 5
         # end <= start → 0
-        assert _business_days_between(D(2026, 12, 21), D(2026, 12, 21)) == 0
+        assert _business_days_between(date(2026, 12, 21), date(2026, 12, 21)) == 0
 
     def test_long_holiday_close_not_stale(self, monkeypatch):
         """国庆长假：最近收盘日距今 8 自然日但仅 4 工作日 → 不跳过。"""
-        from datetime import date as D
-
         from app.services.free_realtime import overbought_oversold as oo
 
         class HolidayRepo:
             def get_daily(self, symbol, start, end, columns=None):
                 # 最近收盘日 = 今天 - 8 自然日（含周末，落在工作日范围内）
-                import polars as pl
-
-                last = D.today() - __import__("datetime").timedelta(days=8)
+                last = date.today() - timedelta(days=8)
                 # 保证 last 是工作日
                 while last.weekday() >= 5:
-                    last -= __import__("datetime").timedelta(days=1)
-                dates = [last - __import__("datetime").timedelta(days=i) for i in range(3, -1, -1)]
+                    last -= timedelta(days=1)
+                dates = [last - timedelta(days=i) for i in range(3, -1, -1)]
                 return pl.DataFrame({
                     "symbol": [symbol] * 4,
                     "date": dates,
@@ -330,15 +325,13 @@ class TestRawCloseFallback:
     """
 
     def test_null_raw_close_falls_back_to_close(self):
-        from datetime import date as D, timedelta as TD
-
         from app.services.free_realtime import overbought_oversold as oo
 
         class PartialRawRepo:
             """最近 4 天 raw_close 为 null,close 有值(模拟旧分区缺列)。"""
 
             def get_daily(self, symbol, start, end, columns=None):
-                dates = [D.today() - TD(days=i) for i in range(7, -1, -1)]
+                dates = [date.today() - timedelta(days=i) for i in range(7, -1, -1)]
                 # 前 4 天正常,最近 4 天 raw_close=null
                 raw = [400.0, 401.0, 402.0, 403.0, None, None, None, None]
                 close = [400.0, 401.0, 402.0, 403.0, 410.0, 411.0, 412.0, 413.0]
@@ -355,13 +348,11 @@ class TestRawCloseFallback:
 
     def test_no_close_column_still_works(self):
         """老 stub/无 close 列:仅过滤 null,行为不变(向后兼容)。"""
-        from datetime import date as D, timedelta as TD
-
         from app.services.free_realtime import overbought_oversold as oo
 
         class RawOnlyRepo:
             def get_daily(self, symbol, start, end, columns=None):
-                dates = [D.today() - TD(days=i) for i in range(3, -1, -1)]
+                dates = [date.today() - timedelta(days=i) for i in range(3, -1, -1)]
                 return pl.DataFrame({
                     "symbol": [symbol] * 4, "date": dates,
                     "raw_close": [10.0, 11.0, 12.0, 13.0],
@@ -374,13 +365,11 @@ class TestRawCloseFallback:
 
     def test_zero_raw_close_falls_back_to_close(self):
         """raw_close=0(脏数据)也回退 close。"""
-        from datetime import date as D, timedelta as TD
-
         from app.services.free_realtime import overbought_oversold as oo
 
         class ZeroRawRepo:
             def get_daily(self, symbol, start, end, columns=None):
-                dates = [D.today() - TD(days=i) for i in range(3, -1, -1)]
+                dates = [date.today() - timedelta(days=i) for i in range(3, -1, -1)]
                 return pl.DataFrame({
                     "symbol": [symbol] * 4, "date": dates,
                     "raw_close": [0.0, 0.0, 0.0, 0.0],
@@ -391,3 +380,31 @@ class TestRawCloseFallback:
         got = oo._load_recent_closes(ZeroRawRepo(), "600000.SH", 4)
         oo._closes_cache.clear()
         assert got == [20.0, 21.0, 22.0, 23.0]
+
+
+class TestCacheSliceConsistency:
+    """缓存命中与回源必须给出同一 MA5 基准。
+
+    历史 bug: 回源用 closes[-n:](最近4日), 缓存命中却用 cached[1][:n](最旧4日),
+    导致同一进程第2次评估 MA5 从 443.74 突降到 418.04。
+    """
+
+    def test_direct_load_recent_closes_repeat(self):
+        from app.services.free_realtime import overbought_oversold as oo
+
+        class MultiDayRepo:
+            def get_daily(self, symbol, start, end, columns=None):
+                ds = [date.today() - timedelta(days=i) for i in range(7, -1, -1)]
+                closes = [100.0, 101.0, 102.0, 103.0, 104.0, 105.0, 106.0, 107.0]
+                return pl.DataFrame({
+                    "symbol": [symbol] * 8, "date": ds,
+                    "raw_close": closes, "close": closes,
+                })
+
+        repo = MultiDayRepo()
+        oo._closes_cache.clear()
+        first = oo._load_recent_closes(repo, "600000.SH", 4)
+        second = oo._load_recent_closes(repo, "600000.SH", 4)  # 缓存命中
+        oo._closes_cache.clear()
+        assert first == [104.0, 105.0, 106.0, 107.0]
+        assert second == first, "缓存命中应返回相同的最近4日"
