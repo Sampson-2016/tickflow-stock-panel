@@ -458,6 +458,8 @@ _test_state: dict[str, Any] = {
 _ACCELERATIONS = (1, 3, 10, 30, 60, 120, 300, 600)
 # 流式 mock 最小睡眠间隔 (600x/6s 间隔时约 100 tick/s)
 _MIN_MOCK_SLEEP_SEC = 0.01
+# 高速 mock 回放批量刷盘间隔（秒）：避免每个 tick 全量重写 parquet 拖慢 600x
+_MOCK_STORE_FLUSH_SEC = 0.5
 # mock 虚拟时钟起点白名单（"09:15" 早盘集合竞价起 / "10:30" 等其他交易时段点）
 _ALLOWED_START_TIMES = ("09:15", "09:30", "10:30", "11:00", "13:00", "14:00")
 
@@ -837,6 +839,7 @@ def _mock_loop() -> None:
 
     provider = get_provider("mock")
     scheduler = fr_scheduler.FreeRealtimeScheduler.get_instance()
+    store = scheduler.store()
     resolved_names: dict[str, str] = {}
 
     def _sync_names(syms: list[str]) -> None:
@@ -948,6 +951,7 @@ def _mock_loop() -> None:
             if saved_clock is not None:
                 provider.set_mock_clock(saved_clock)
 
+    last_store_flush = time.monotonic()
     while True:
         with _test_state["lock"]:
             if not _test_state["mock_running"]:
@@ -976,7 +980,7 @@ def _mock_loop() -> None:
         if symbols:
             df = provider.get_realtime(symbols)
             if not df.is_empty():
-                scheduler.store().append(df, kind="mock")
+                store.append(df, kind="mock", defer=True)
                 # mock 全链路：把虚拟 tick 广播给模块回调（超买超卖/持仓T 评估 + 推送）
                 try:
                     scheduler.dispatch_mock(df)
@@ -991,6 +995,10 @@ def _mock_loop() -> None:
                     # 口径 = 标的×tick 行数（与 backfill 分支一致）
                     _test_state["tick_count"] += df.height
                     _test_state["mock_tick_count"] += df.height
+                # 每 0.5s 真实时间合并写一次盘（600x 下约 50 tick 合并为一次）
+                if time.monotonic() - last_store_flush >= _MOCK_STORE_FLUSH_SEC:
+                    store.flush("mock")
+                    last_store_flush = time.monotonic()
         # 真实睡眠间隔 = interval_sec / acceleration
         # interval_sec 与真实循环查询同口径（用户在「A股免费实时行情」配置面板设置）
         accel = max(1, int(cfg.get("acceleration", 1)))
@@ -1003,6 +1011,11 @@ def _mock_loop() -> None:
                     break
             time.sleep(step)
             slept += step
+
+    try:
+        store.flush("mock")
+    except Exception as e:  # pragma: no cover - 防御: 停止时兜底落盘不应阻止线程退出
+        logger.warning("mock final flush failed: %s", e)
 
 
 def _real_loop() -> None:

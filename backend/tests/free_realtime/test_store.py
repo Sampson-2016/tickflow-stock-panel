@@ -117,6 +117,33 @@ class TestRealtimeStore:
         store = RealtimeStore(tmp_path)
         assert store.clear_kind("invalid") == 0
 
+    def test_deferred_append_flushes_in_batch(self, tmp_path: Path):
+        """defer 只暂存内存，flush 后一次性落盘，避免每 tick 重写 parquet。"""
+        store = RealtimeStore(tmp_path)
+        base = 1_700_000_000_000
+        row1 = _make_row(ts_ms=base, last_price=10.0)
+        row2 = _make_row(ts_ms=base + 90_000, last_price=11.0)
+        store.append(_df([row1]), kind="mock", defer=True)
+        store.append(_df([row2]), kind="mock", defer=True)
+        path = tmp_path / "user_data" / "free_realtime" / "mock" / str(row1["trade_date"]) / "600000.SH.parquet"
+        assert not path.exists()
+        assert store.list_today("600000.SH", kind="mock").height == 2
+        store.flush("mock")
+        assert path.exists()
+        df = store.list_day("600000.SH", row1["trade_date"], kind="mock")
+        assert df.height == 2
+        assert df["last_price"].to_list() == [10.0, 11.0]
+
+    def test_deferred_clear_discards_pending(self, tmp_path: Path):
+        store = RealtimeStore(tmp_path)
+        row = _make_row(ts_ms=1_700_000_000_000)
+        store.append(_df([row]), kind="mock", defer=True)
+        store.clear_kind("mock")
+        store.flush("mock")
+        path = tmp_path / "user_data" / "free_realtime" / "mock" / str(row["trade_date"]) / "600000.SH.parquet"
+        assert not path.exists()
+        assert store.list_today("600000.SH", kind="mock").is_empty()
+
     def test_mock_real_isolation(self, tmp_path: Path):
         """mock 与 real 落盘目录隔离：互不污染。"""
         store = RealtimeStore(tmp_path)

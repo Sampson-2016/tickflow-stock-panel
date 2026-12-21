@@ -57,15 +57,18 @@ class RealtimeStore:
         self._retention_days = max(1, int(retention_days))
         # kind -> symbol -> deque[row dict]
         self._buffers: dict[str, dict[str, deque[dict]]] = {"real": {}, "mock": {}}
+        # 延迟落盘缓冲: kind -> symbol -> rows (高速 mock 回放批量 flush, 避免每 tick 重写 parquet)
+        self._pending: dict[str, dict[str, list[dict]]] = {"real": {}, "mock": {}}
         self._lock = threading.RLock()
         # 已落盘的 (kind, trade_date, symbol) 集合，避免重复检查文件存在
         self._touched: set[tuple[str, str, str]] = set()
 
     # ── 写入 ───────────────────────────────────────────────
-    def append(self, df: pl.DataFrame, kind: str = "real") -> None:
+    def append(self, df: pl.DataFrame, kind: str = "real", *, defer: bool = False) -> None:
         """把一批实时报价落到内存窗口 + parquet。
 
         df 必须符合 FREE_REALTIME_SCHEMA。空 DataFrame 直接返回。
+        defer=True 时仅暂存待落盘（需调用 flush），用于高速 mock 回放批量合并写盘。
         """
         if df.is_empty():
             return
@@ -89,8 +92,30 @@ class RealtimeStore:
                     dq.append(dict(row))
                 rows_by_symbol.setdefault(sym, []).append(dict(row))
 
+        if defer:
+            with self._lock:
+                pend = self._pending[kind]
+                for sym, rows in rows_by_symbol.items():
+                    pend.setdefault(sym, []).extend(rows)
+            return
+
         # 锁外落盘（每标的一文件）
         for sym, rows in rows_by_symbol.items():
+            self._flush_to_parquet(rows, sym, kind)
+
+    def flush(self, kind: str = "real", symbol: str | None = None) -> None:
+        """把 defer 暂存的行批量落盘。"""
+        if kind not in self._pending:
+            return
+        with self._lock:
+            pend = self._pending[kind]
+            if symbol is not None:
+                rows = pend.pop(symbol, None)
+                items = [(symbol, rows)] if rows else []
+            else:
+                items = list(pend.items())
+                pend.clear()
+        for sym, rows in items:
             self._flush_to_parquet(rows, sym, kind)
 
     def _flush_to_parquet(self, rows: list[dict], symbol: str, kind: str) -> None:
@@ -228,6 +253,7 @@ class RealtimeStore:
         removed = 0
         with self._lock:
             self._buffers[kind].clear()
+            self._pending[kind].clear()
         root = _root(self._data_dir, kind)
         if root.exists():
             try:
