@@ -126,7 +126,7 @@ class MockProvider(FreeRealtimeProvider):
             "fail_rate": 0.0,                    # 0~1 概率性失败
             "seed": 42,                          # 确定性
             "interval_seconds": 1.0,             # 基础间隔（PR4 加速用）
-            "acceleration": 1,                   # 1/3/10/30/60/120/300/600
+            "acceleration": 1,                   # 1/3/10/30/60/120/300/600/1200
             "start_time": "09:15",              # 虚拟时钟起点（可选）
         }
     """

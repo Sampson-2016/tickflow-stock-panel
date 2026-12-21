@@ -260,7 +260,8 @@ SWING_ATR_MULT = 0.8
 SWING_MIN_PCT_FLOOR = 0.3
 SWING_MIN_PCT_CAP = 1.5
 SWING_FALLBACK_PCT = 0.5
-# 反向翻转滞回: 同一标的由买转卖(或反之)需价格顺新方向走出足够幅度或分数明显更高
+# 反向翻转滞回: 同一标的由买转卖(或反之)需价格顺新方向走出足够波段
+# (随标的波动率自适应, 上限 1.5%) 或分数明显更高; 低波 ETF 不再被 1.5% 死阈值锁死
 REVERSE_FLIP_MIN_PCT = 1.5
 REVERSE_FLIP_SCORE_MARGIN = 15.0
 # 高置信门槛: 达到该分数或由多策略共振的信号推送/大图标, 其余仅标注观察
@@ -275,7 +276,10 @@ DAILY_TREND_THRESHOLD_MIN_PCT = 0.75
 DAILY_TREND_THRESHOLD_MAX_PCT = 4.0
 DAILY_STRONG_TREND_VOL_MULT = 1.8
 DAILY_STRONG_TREND_MIN_PCT = 2.5
-DAILY_COUNTER_PENALTY = 0.5           # 普通单边趋势下逆势候选降分
+DAILY_COUNTER_PENALTY = 0.85          # 普通单边趋势下逆势候选轻降权 (保留高分做T)
+DAILY_STRONG_COUNTER_PENALTY = 0.7    # 强单边趋势下逆势候选降权 (极端高分仍可做T)
+INTRADAY_COUNTER_PENALTY = 0.85       # 盘中趋势日逆势均值回归轻降权
+CONTEXT_TREND_REVERT_PENALTY = 0.9    # 语境层趋势日回归类轻降权
 # 辅助节奏/位置: 5 日涨跌看短线动能, 60 日收盘区间位置看高位/低位
 DAILY_MOMENTUM_BARS = 5
 DAILY_MOMENTUM_STRONG_PCT = 3.0
@@ -1133,10 +1137,10 @@ class SignalEvaluator:
         now_ms: int,
         signals: list[TSignal],
     ) -> None:
-        """趋势日抑制逆势均值回归信号 (不依赖 context 开关, 回放链路同样生效)。
+        """趋势日对逆势均值回归轻降权 (不依赖 context 开关, 回放链路同样生效)。
 
-        trend_up 只保留顺势偏多, 过滤均值回归类卖出; trend_down 反之。
-        仅在 bar 与评估属同一交易日时生效, 冷启动/跨日不干预。
+        trend_up 降权均值回归类卖出; trend_down 降权买入; 不硬过滤,
+        高分极端偏离仍可做T。仅在 bar 与评估属同一交易日时生效。
         """
         if not signals:
             return
@@ -1152,12 +1156,10 @@ class SignalEvaluator:
         regime = self._regime(symbol)
         if regime not in ("trend_up", "trend_down"):
             return
-        bad_side = "sell" if regime == "trend_up" else "buy"
-        kept = [
-            s for s in signals
-            if not (s.kind in MEAN_REVERT_KINDS and s.side == bad_side)
-        ]
-        signals[:] = kept
+        counter_side = "sell" if regime == "trend_up" else "buy"
+        for s in signals:
+            if s.kind in MEAN_REVERT_KINDS and s.side == counter_side:
+                s.score = round(_clamp(s.score * INTRADAY_COUNTER_PENALTY), 1)
 
     def _apply_daily_regime_bias(
         self,
@@ -1167,8 +1169,8 @@ class SignalEvaluator:
     ) -> None:
         """日线定调偏置 (不依赖 context 开关, mock 回放同样生效)。
 
-        日线单边上涨: 逆势方向为 sell, 普通趋势分×0.5, 强趋势直接过滤;
-        日线单边下跌: 逆势方向为 buy, 普通趋势分×0.5, 强趋势直接过滤;
+        日线单边上涨降权 sell, 单边下跌降权 buy: 普通趋势×0.85, 强趋势×0.7;
+        只做方向偏好不硬过滤, 高分逆势机会仍可用于日内做T。
         震荡/数据不足: 不改分, 仅附加提示文案。
         """
         if not signals or self.daily_repo is None:
@@ -1186,12 +1188,14 @@ class SignalEvaluator:
             counter_side = "buy"
         else:
             return
-        if strength == "strong":
-            signals[:] = [s for s in signals if s.side != counter_side]
-            return
+        penalty = (
+            DAILY_STRONG_COUNTER_PENALTY
+            if strength == "strong"
+            else DAILY_COUNTER_PENALTY
+        )
         for s in signals:
             if s.side == counter_side:
-                s.score = round(_clamp(s.score * DAILY_COUNTER_PENALTY), 1)
+                s.score = round(_clamp(s.score * penalty), 1)
 
     @staticmethod
     def _session_factor(now_ms: int, symbol: str = "") -> float:
@@ -1242,10 +1246,10 @@ class SignalEvaluator:
                     s.score = _clamp(s.score + 15.0 * min(abs(flow), 1.0))
                 elif flow * want < -0.2:
                     s.score = _clamp(s.score - 10.0 * min(abs(flow), 1.0), lo=5.0)
-            # 2) regime 抑制: 趋势日压回归类, 震荡日压顺势类
-            if (regime in ("trend_up", "trend_down") and s.kind in MEAN_REVERT_KINDS) or (
-                regime == "range" and s.kind in TREND_FOLLOW_KINDS
-            ):
+            # 2) regime 抑制: 趋势日对回归类只轻降权 (保留做T), 震荡日压顺势类
+            if regime in ("trend_up", "trend_down") and s.kind in MEAN_REVERT_KINDS:
+                s.score = _clamp(s.score * CONTEXT_TREND_REVERT_PENALTY)
+            elif regime == "range" and s.kind in TREND_FOLLOW_KINDS:
                 s.score = _clamp(s.score * 0.5)
             # 3) 时段加权
             s.score = _clamp(s.score * sess)
@@ -1281,19 +1285,22 @@ class SignalEvaluator:
             # 显式空列表 = 该标的全部策略关闭 (不回退到全量); 缺失才用全量兜底
             strategies = set(STRATEGY_KINDS) if raw_strategies is None else set(raw_strategies)
             name = str(raw.get("name") or symbol)
+            # 每个标的独立过守卫/语境/日线定调, 避免后评估标的的状态误伤前一个标的
+            sym_signals: list[TSignal] = []
 
             # 按市场分流: A 股/港股共用价格与分钟 bar 策略; 港股跳过盘口与量比
             if is_a_stock(symbol):
                 self._evaluate_a_stock(
-                    symbol, raw, name, price_th, vol_th, imb_th, strategies, now_ms, signals,
+                    symbol, raw, name, price_th, vol_th, imb_th, strategies, now_ms, sym_signals,
                     cfg=scfg, context=context,
                 )
             elif is_hk_stock(symbol):
                 self._evaluate_hk(
-                    symbol, raw, name, price_th, strategies, now_ms, signals,
+                    symbol, raw, name, price_th, strategies, now_ms, sym_signals,
                     cfg=scfg, context=context,
                 )
             # 其他市场直接跳过
+            signals.extend(sym_signals)
 
         return signals
 
@@ -3190,9 +3197,10 @@ class TSignalPoller:
             ):
                 move_pct = (s.price - last_sig.price) / last_sig.price * 100.0
                 if last_sig.side != s.side:
+                    reverse_pct = min(REVERSE_FLIP_MIN_PCT, self._swing_min_pct(s.symbol))
                     favorable = (
-                        (s.side == "sell" and move_pct >= REVERSE_FLIP_MIN_PCT)
-                        or (s.side == "buy" and move_pct <= -REVERSE_FLIP_MIN_PCT)
+                        (s.side == "sell" and move_pct >= reverse_pct)
+                        or (s.side == "buy" and move_pct <= -reverse_pct)
                     )
                     if not favorable and s.score < last_sig.score + REVERSE_FLIP_SCORE_MARGIN:
                         continue

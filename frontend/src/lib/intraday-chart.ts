@@ -12,6 +12,23 @@ export function minuteDatetimeToMs(datetime: string): number {
   return Date.UTC(now.getFullYear(), now.getMonth(), now.getDate(), h, min, sec)
 }
 
+/** 价格展示/聚合精度：普通股票 2 位小数，ETF 等 3~4 位小数标的保留原始精度。 */
+export function inferPriceDecimals(
+  values: Array<number | null | undefined>,
+  fallback = 2,
+  maxDecimals = 4,
+): number {
+  let decimals = fallback
+  for (const v of values) {
+    if (v == null || !Number.isFinite(v) || v <= 0) continue
+    const s = String(Number(v.toFixed(maxDecimals)))
+    const dot = s.indexOf('.')
+    if (dot >= 0) decimals = Math.max(decimals, s.length - dot - 1)
+    if (decimals >= maxDecimals) return maxDecimals
+  }
+  return Math.min(decimals, maxDecimals)
+}
+
 /** 成交量柱着色：A 股涨红跌绿，平盘中性灰 */
 export function volItemStyle(close: number, open: number): string {
   return close > open

@@ -361,7 +361,7 @@ export function FreeRealtimeTestPage() {
             <span className="text-sm text-muted-foreground">
               mock 时间起点
               <span className="ml-1 text-xs text-muted-foreground/70">
-                从该时刻按倍率节奏生成 tick（1x 即真实交易节奏，画完整天约 5.25 小时；最高 600x）
+                从该时刻按倍率节奏生成 tick（1x 即真实交易节奏，画完整天约 5.25 小时；最高 1200x）
               </span>
             </span>
             <div className="mt-1 flex flex-wrap gap-2">

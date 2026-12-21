@@ -55,6 +55,7 @@ class TestMockConfig:
         assert 1 in data["accelerations"]
         assert 120 in data["accelerations"]
         assert 600 in data["accelerations"]
+        assert 1200 in data["accelerations"]
 
     def test_put_updates(self, client):
         resp = client.put(
@@ -70,10 +71,10 @@ class TestMockConfig:
     def test_put_supports_higher_acceleration(self, client):
         resp = client.put(
             "/api/free-realtime/test/mock/config",
-            json={"acceleration": 600},
+            json={"acceleration": 1200},
         )
         assert resp.status_code == 200
-        assert resp.json()["config"]["acceleration"] == 600
+        assert resp.json()["config"]["acceleration"] == 1200
 
     def test_invalid_acceleration_rejected(self, client):
         resp = client.put(

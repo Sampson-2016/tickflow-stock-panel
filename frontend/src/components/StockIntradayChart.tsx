@@ -4,6 +4,7 @@ import { Loader2 } from 'lucide-react'
 import { api, type MinuteKlineRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { EChartsIntraday, type IntradayTradeMark } from '@/components/EChartsIntraday'
+import { inferPriceDecimals } from '@/lib/intraday-chart'
 
 interface Props {
   symbol: string
@@ -86,14 +87,15 @@ export function aggregateTicksToMinuteRows(
     acc.volume += volDelta
     acc.amount += amtDelta
   }
+  const priceDecimals = inferPriceDecimals(sorted.map((t) => t.price))
   const rows: MinuteKlineRow[] = []
   for (const [key, acc] of Array.from(byMinute.entries()).sort()) {
     rows.push({
       datetime: `${key}:00Z`,
-      open: Number(acc.open.toFixed(2)),
-      high: Number(acc.high.toFixed(2)),
-      low: Number(acc.low.toFixed(2)),
-      close: Number(acc.close.toFixed(2)),
+      open: Number(acc.open.toFixed(priceDecimals)),
+      high: Number(acc.high.toFixed(priceDecimals)),
+      low: Number(acc.low.toFixed(priceDecimals)),
+      close: Number(acc.close.toFixed(priceDecimals)),
       volume: Math.max(0, Math.floor(acc.volume)),
       amount: Math.max(0, Math.round(acc.amount)),
     })

@@ -1887,7 +1887,7 @@ class TestStrategyOptimizations:
         assert [s for s in sigs2 if s.kind == mod.KIND_VWAP_REVERT and s.side == "buy"]
 
     def test_reverse_side_hysteresis(self, fresh_module):
-        """反向翻转需价格顺新方向走出 1.5% 或分数高出 15 分。"""
+        """反向翻转需价格顺新方向走出自适应波段 (无 bar 时回退 0.5%) 或分数高出 15 分。"""
         mod = fresh_module
         poller = mod.TSignalPoller()
         cfg = {
@@ -1901,17 +1901,55 @@ class TestStrategyOptimizations:
         t0 = int(datetime(2026, 12, 21, 10, 0).timestamp() * 1000)
         buy = _sig(mod, kind="price_change", side="buy", score=70, price=10.0, ts_ms=t0)
         assert len(poller._score_and_gate([buy], cfg, now_ms=t0)) == 1
-        # 买入后仅涨 1% → 反向 sell 滞回拦截
-        sell_small = _sig(mod, kind="grid", side="sell", score=70, price=10.1, ts_ms=t0 + 300_000)
+        # 买入后仅涨 0.3% (未达回退波段 0.5%) → 反向 sell 滞回拦截
+        sell_small = _sig(mod, kind="grid", side="sell", score=70, price=10.03, ts_ms=t0 + 300_000)
         assert poller._score_and_gate([sell_small], cfg, now_ms=t0 + 300_000) == []
-        # 涨 2% → 允许翻空
-        sell_big = _sig(mod, kind="grid", side="sell", score=70, price=10.2, ts_ms=t0 + 360_000)
+        # 涨 0.6% → 允许翻空
+        sell_big = _sig(mod, kind="grid", side="sell", score=70, price=10.06, ts_ms=t0 + 360_000)
         assert len(poller._score_and_gate([sell_big], cfg, now_ms=t0 + 360_000)) == 1
-        # 价格仅回落 0.5%, 但分数 90 ≥ 70+15 → 允许翻多
+        # 价格仅回落 0.1%, 但分数 90 ≥ 70+15 → 允许翻多
         buy_strong = _sig(
-            mod, kind="rsi_extreme", side="buy", score=90, price=10.15, ts_ms=t0 + 420_000,
+            mod, kind="rsi_extreme", side="buy", score=90, price=10.05, ts_ms=t0 + 420_000,
         )
         assert len(poller._score_and_gate([buy_strong], cfg, now_ms=t0 + 420_000)) == 1
+
+    def test_reverse_side_hysteresis_adapts_for_low_vol_etf(self, fresh_module):
+        """低波 ETF 反向翻转随 ATR 放宽到 0.3% 下限, 不被固定 1.5% 锁死。"""
+        mod = fresh_module
+        poller = mod.TSignalPoller()
+        cfg = {
+            **mod.DEFAULT_CONFIG,
+            "cooldown_seconds": 0,
+            "min_symbol_interval_sec": 0,
+            "max_daily_signals_per_symbol": 0,
+            "signal_score_threshold": 60,
+            "symbol_overrides": {},
+        }
+        base = datetime(2026, 12, 21, 10, 0)
+        for i in range(20):
+            ts = int((base + timedelta(minutes=i)).timestamp() * 1000)
+            p = 3.75 + (0.0005 if i % 2 == 0 else -0.0005)
+            cum = 1000.0 * (i + 1)
+            poller._intraday.append("513310.SH", ts, p, cum)
+            poller._intraday.append("513310.SH", ts + 30_000, p, cum + 100.0)
+        t0 = int((base + timedelta(minutes=21)).timestamp() * 1000)
+        sell = _sig(
+            mod, kind="boll_revert", side="sell", score=70, symbol="513310.SH",
+            price=3.75, ts_ms=t0,
+        )
+        assert len(poller._score_and_gate([sell], cfg, now_ms=t0)) == 1
+        # 回落 0.2% (< 0.3% 下限) 仍拦截
+        buy_small = _sig(
+            mod, kind="volume_divergence", side="buy", score=70, symbol="513310.SH",
+            price=3.7425, ts_ms=t0 + 300_000,
+        )
+        assert poller._score_and_gate([buy_small], cfg, now_ms=t0 + 300_000) == []
+        # 回落 0.4% (≥ 自适应 0.3%) → 放行
+        buy_ok = _sig(
+            mod, kind="volume_divergence", side="buy", score=70, symbol="513310.SH",
+            price=3.735, ts_ms=t0 + 360_000,
+        )
+        assert len(poller._score_and_gate([buy_ok], cfg, now_ms=t0 + 360_000)) == 1
 
     def test_same_side_requires_swing_excursion(self, fresh_module):
         """同向重复提示需价格顺方向再走出一个波段, 价格没动不重复 BS。"""
@@ -1935,8 +1973,8 @@ class TestStrategyOptimizations:
         deep = _sig(mod, kind="grid", side="buy", score=70, price=9.9, ts_ms=t0 + 360_000)
         assert len(poller._score_and_gate([deep], cfg, now_ms=t0 + 360_000)) == 1
 
-    def test_trend_day_suppresses_counter_trend_mean_revert(self, fresh_module):
-        """趋势日 (context=False 回放同样生效) 过滤逆势均值回归: 涨势不卖、跌势不买。"""
+    def test_trend_day_softens_counter_trend_mean_revert(self, fresh_module):
+        """趋势日对逆势均值回归只降权不硬删, 高分机会仍可做T。"""
         mod = fresh_module
         base = datetime(2026, 12, 21, 10, 0, 0)
         now_ms = int((base + timedelta(minutes=21)).timestamp() * 1000)
@@ -1960,15 +1998,22 @@ class TestStrategyOptimizations:
         }}
         assert up_ev._regime("600519.SH") == "trend_up"
         up_sigs = up_ev.evaluate(up_q, vwap_cfg, now_ms=now_ms, context=False)
-        assert not [s for s in up_sigs if s.kind == mod.KIND_VWAP_REVERT and s.side == "sell"]
+        up_sell = [s for s in up_sigs if s.kind == mod.KIND_VWAP_REVERT and s.side == "sell"]
+        assert up_sell  # 不再硬过滤: 仍保留候选, 只是降权到阈值线下
+        assert 0 < up_sell[0].score < 60
+        # 高分逆势候选降权后仍在 60 分阈值之上
+        hot_sell = _sig(mod, kind=mod.KIND_VWAP_REVERT, side="sell", score=100, ts_ms=now_ms)
+        keep_buy = _sig(mod, kind=mod.KIND_VWAP_REVERT, side="buy", score=100, ts_ms=now_ms)
+        up_ev._apply_regime_guard("600519.SH", now_ms, [hot_sell, keep_buy])
+        assert hot_sell.score == pytest.approx(100 * mod.INTRADAY_COUNTER_PENALTY)
+        assert hot_sell.score >= 60
+        assert keep_buy.score == pytest.approx(100.0)
 
-        down_q = {"600519.SH": {
-            "name": "X", "now": 9.6, "close": 10.0,
-            "volume": 10000.0, "amount": 9.81 * 10000.0 * 100.0,
-        }}
         assert down_ev._regime("600519.SH") == "trend_down"
-        down_sigs = down_ev.evaluate(down_q, vwap_cfg, now_ms=now_ms, context=False)
-        assert not [s for s in down_sigs if s.kind == mod.KIND_VWAP_REVERT and s.side == "buy"]
+        hot_buy = _sig(mod, kind=mod.KIND_VWAP_REVERT, side="buy", score=100, ts_ms=now_ms)
+        down_ev._apply_regime_guard("600519.SH", now_ms, [hot_buy])
+        assert hot_buy.score == pytest.approx(100 * mod.INTRADAY_COUNTER_PENALTY)
+        assert hot_buy.score >= 60  # 高分逆势低吸降权后仍可做T
 
     def test_virtual_time_rewind_does_not_block_interval(self, fresh_module):
         """回放切到更早交易日时, 上一轮未来时间戳不能把新一轮信号全部挡在间隔外。"""
@@ -2481,7 +2526,7 @@ class TestDailyRegime:
 
         ts = int(datetime(2026, 12, 18, 10, 30).timestamp() * 1000)
 
-        # 普通日线下跌: 逆势 buy 分数 ×0.5, sell 不变, 写入提示文案
+        # 普通日线下跌: 逆势 buy 轻降权 (×0.85), sell 不变, 写入提示文案
         normal_down = _FakeDailyRepo(
             daily_df=_daily_df([100.0] * 15 + [98.0] * 5, date(2026, 12, 17))
         )
@@ -2491,35 +2536,43 @@ class TestDailyRegime:
         out = [buy, sell]
         ev._apply_daily_regime_bias("600519.SH", ts, out)
         assert len(out) == 2
-        assert buy.score == pytest.approx(40.0)
+        assert buy.score == pytest.approx(80 * mod.DAILY_COUNTER_PENALTY)
         assert sell.score == pytest.approx(80.0)
         assert buy.daily_regime == "trend_down"
         assert "日线单边下跌" in buy.daily_hint
 
-        # 强日线下跌: 逆势 buy 直接被过滤
+        # 强日线下跌: 逆势 buy 更深降权 (×0.7) 但不硬删, 高分仍可做T
         strong_down = _FakeDailyRepo(
             daily_df=_daily_df([100.0] * 15 + [90.0] * 5, date(2026, 12, 17))
         )
         ev2 = mod.SignalEvaluator(daily_repo=strong_down)
         out2 = [
-            _sig(mod, kind=mod.KIND_PRICE, side="buy", score=90),
-            _sig(mod, kind=mod.KIND_PRICE, side="sell", score=90),
+            _sig(mod, kind=mod.KIND_PRICE, side="buy", score=100),
+            _sig(mod, kind=mod.KIND_PRICE, side="sell", score=100),
         ]
         ev2._apply_daily_regime_bias("600519.SH", ts, out2)
-        assert [s.side for s in out2] == ["sell"]
+        assert [s.side for s in out2] == ["buy", "sell"]
+        buy2, sell2 = out2
+        assert buy2.score == pytest.approx(100 * mod.DAILY_STRONG_COUNTER_PENALTY)
+        assert buy2.score >= 60
+        assert sell2.score == pytest.approx(100.0)
 
-        # 强日线上涨: 逆势 sell 被过滤, buy 保留
+        # 强日线上涨: 逆势 sell 降权但保留, 高分仍可在趋势中做T高抛
         strong_up = _FakeDailyRepo(
             daily_df=_daily_df([100.0] * 15 + [110.0] * 5, date(2026, 12, 17))
         )
         ev3 = mod.SignalEvaluator(daily_repo=strong_up)
         out3 = [
-            _sig(mod, kind=mod.KIND_PRICE, side="buy", score=90),
-            _sig(mod, kind=mod.KIND_PRICE, side="sell", score=90),
+            _sig(mod, kind=mod.KIND_PRICE, side="buy", score=100),
+            _sig(mod, kind=mod.KIND_PRICE, side="sell", score=100),
         ]
         ev3._apply_daily_regime_bias("600519.SH", ts, out3)
-        assert [s.side for s in out3] == ["buy"]
-        assert out3[0].daily_regime == "trend_up"
+        assert [s.side for s in out3] == ["buy", "sell"]
+        buy3, sell3 = out3
+        assert buy3.score == pytest.approx(100.0)
+        assert sell3.score == pytest.approx(100 * mod.DAILY_STRONG_COUNTER_PENALTY)
+        assert sell3.score >= 60
+        assert buy3.daily_regime == "trend_up"
 
         # 震荡: 不改分, 仍带日线提示
         range_repo = _FakeDailyRepo(
@@ -2553,12 +2606,51 @@ class TestDailyRegime:
         assert sigs[0].daily_regime == "trend_down"
         assert sigs[0].daily_hint
 
-        # 下跌 -3.5% → price_change side=buy, 被强日线下跌过滤
+        # 下跌 -3.5% → price_change side=buy 降权到阈值线下, 但不再硬删除
         sigs2 = ev.evaluate(
             {"600519.SH": {"name": "X", "now": 9.65, "close": 10.0}},
             cfg, now_ms=now_ms + 60_000, context=False,
         )
-        assert not [s for s in sigs2 if s.kind == mod.KIND_PRICE and s.side == "buy"]
+        buys2 = [s for s in sigs2 if s.kind == mod.KIND_PRICE and s.side == "buy"]
+        assert buys2 and buys2[0].score < 60
+
+    def test_evaluate_isolates_daily_bias_per_symbol(self, fresh_module, monkeypatch):
+        """多标的同轮评估: 后评估标的的守卫/日线定调不得污染前一个标的。"""
+        mod = fresh_module
+        regimes = {
+            "600519.SH": {
+                "regime": "trend_down",
+                "summary": "日线单边下跌",
+                "strength": "normal",
+            },
+            "00700.HK": {
+                "regime": "trend_up",
+                "summary": "日线单边上涨",
+                "strength": "normal",
+            },
+        }
+        monkeypatch.setattr(
+            mod, "daily_regime_for_symbol",
+            lambda symbol, asof, repo=None, now_ts=None: dict(regimes[symbol]),
+        )
+        ev = mod.SignalEvaluator(daily_repo=object())
+        cfg = _cfg(mod, mod.KIND_PRICE)
+        now_ms = int(datetime(2026, 12, 18, 10, 30).timestamp() * 1000)
+        quotes = {
+            # 下跌日 + 上涨: 卖侧顺势, 不被后一个上涨日标的惩罚
+            "600519.SH": {"name": "A", "now": 10.35, "close": 10.0},
+            "00700.HK": {"name": "B", "price": "415.0", "lastPrice": "400.0"},
+        }
+        sigs = ev.evaluate(quotes, cfg, now_ms=now_ms, context=False)
+        by_symbol = {s.symbol: s for s in sigs if s.kind == mod.KIND_PRICE}
+        a = by_symbol["600519.SH"]
+        b = by_symbol["00700.HK"]
+        assert a.side == "sell" and b.side == "sell"
+        assert a.daily_regime == "trend_down"
+        assert "日线单边下跌" in a.daily_hint
+        assert a.score > b.score  # B 被自身 trend_up 逆势惩罚, A 保持原分
+        assert b.daily_regime == "trend_up"
+        assert "日线单边上涨" in b.daily_hint
 
     def test_aggregate_keeps_daily_fields(self, fresh_module):
         mod = fresh_module
