@@ -41,6 +41,9 @@ def fresh_module(tmp_data_dir, monkeypatch):
     except Exception:
         pass
     monkeypatch.setattr(mod, "POLLER", mod.TSignalPoller())
+    cache = getattr(mod, "_DAILY_REGIME_CACHE", None)
+    if cache is not None:
+        cache.clear()
     return mod
 
 
@@ -2245,3 +2248,319 @@ class TestSymbolOverrides:
             "vwap_revert", "boll_revert", "grid",
             "rsi_extreme", "volume_divergence", "big_order_imbalance",
         ]
+
+
+# ── 日线定调: 行情性质与盘中方向偏置 ──────────────────────────
+
+
+def _daily_df(closes, end_date, later=None):
+    import polars as pl
+
+    dates = [end_date - timedelta(days=len(closes) - 1 - i) for i in range(len(closes))]
+    rows = [{"date": d, "close": float(c)} for d, c in zip(dates, closes, strict=True)]
+    if later:
+        rows.extend({"date": d, "close": float(c)} for d, c in later)
+    df = pl.DataFrame(rows)
+    df = df.with_columns(pl.col("date").cast(pl.Date))
+    return df
+
+
+class _FakeDailyRepo:
+    def __init__(self, daily_df=None, raw_df=None, raise_error=False):
+        self.daily_df = daily_df
+        self.raw_df = raw_df
+        self.raise_error = raise_error
+        self.calls: list[tuple[str, str]] = []
+
+    def get_daily(self, symbol, start, end, columns=None):
+        self.calls.append(("enriched", symbol))
+        if self.raise_error:
+            raise RuntimeError("boom")
+        import polars as pl
+        return self.daily_df if self.daily_df is not None else pl.DataFrame()
+
+    def get_daily_raw(self, symbol, start, end, columns=None):
+        self.calls.append(("raw", symbol))
+        if self.raise_error:
+            raise RuntimeError("boom")
+        import polars as pl
+        return self.raw_df if self.raw_df is not None else pl.DataFrame()
+
+
+class TestDailyRegime:
+    def test_classify_trend_up_down_range_strength(self, fresh_module):
+        mod = fresh_module
+        from datetime import date
+
+        end = date(2026, 12, 17)
+        strong_up = mod._classify_daily_regime(
+            "600519.SH", "2026-12-18", [100.0] * 15 + [110.0] * 5, end
+        )
+        assert strong_up["regime"] == "trend_up"
+        assert strong_up["strength"] == "strong"
+        assert strong_up["preferred_side"] == "buy"
+        assert "日线单边上涨" in strong_up["summary"]
+
+        normal_up = mod._classify_daily_regime(
+            "600519.SH", "2026-12-18", [100.0] * 15 + [102.0] * 5, end
+        )
+        assert normal_up["regime"] == "trend_up"
+        assert normal_up["strength"] == "normal"
+
+        strong_down = mod._classify_daily_regime(
+            "600519.SH", "2026-12-18", [100.0] * 15 + [90.0] * 5, end
+        )
+        assert strong_down["regime"] == "trend_down"
+        assert strong_down["strength"] == "strong"
+        assert strong_down["preferred_side"] == "sell"
+        assert "日线单边下跌" in strong_down["summary"]
+
+        normal_down = mod._classify_daily_regime(
+            "600519.SH", "2026-12-18", [100.0] * 15 + [98.0] * 5, end
+        )
+        assert normal_down["regime"] == "trend_down"
+        assert normal_down["strength"] == "normal"
+
+        range_info = mod._classify_daily_regime(
+            "600519.SH", "2026-12-18", [100.0] * 20, end
+        )
+        assert range_info["regime"] == "range"
+        assert range_info["strength"] == ""
+        assert range_info["preferred_side"] == ""
+
+        short_info = mod._classify_daily_regime(
+            "600519.SH", "2026-12-18", [100.0] * 19, end
+        )
+        assert short_info["regime"] == "unknown"
+
+    def test_momentum5_and_position60_refine_action_hint(self, fresh_module):
+        mod = fresh_module
+        from datetime import date
+
+        end = date(2026, 12, 17)
+        # 60 日窗口内低位拉起后加速: 强上涨 + 60 日高位
+        closes_high = [100.0] * 40 + [102.0] * 15 + [120.0] * 5
+        high = mod._classify_daily_regime("600519.SH", "2026-12-18", closes_high, end)
+        assert high["regime"] == "trend_up" and high["strength"] == "strong"
+        assert high["momentum5_pct"] == pytest.approx(17.65, abs=0.02)
+        assert high["position60_pct"] == pytest.approx(100.0)
+        assert "60日位置偏高" in high["action"]
+        assert "避免追涨" in high["summary"]
+
+        # 20 日仍是强上涨, 但 5 日动能明显转弱 → 提示等回踩企稳
+        closes_weak = [80.0] * 14 + [200.0, 180.0, 170.0, 160.0, 150.0, 140.0]
+        weak = mod._classify_daily_regime("600519.SH", "2026-12-18", closes_weak, end)
+        assert weak["regime"] == "trend_up"
+        assert weak["momentum5_pct"] < -10
+        assert "5日动能转弱" in weak["action"]
+
+        # 60 日低位下跌: 仍提示别急于抄底; 短线反弹时提示优先反弹减仓
+        closes_low = [100.0 - 0.4 * i for i in range(60)]
+        low = mod._classify_daily_regime("600519.SH", "2026-12-18", closes_low, end)
+        assert low["regime"] == "trend_down"
+        assert low["position60_pct"] == pytest.approx(0.0)
+        assert "60日位置偏低" in low["action"]
+
+        closes_bounce = [100.0] * 54 + [80.0, 82.0, 84.0, 86.0, 88.0, 90.0]
+        bounce = mod._classify_daily_regime(
+            "600519.SH", "2026-12-18", closes_bounce, end
+        )
+        assert bounce["regime"] == "trend_down"
+        assert bounce["momentum5_pct"] > 10
+        assert "5日出现反弹动能" in bounce["action"]
+
+    def test_as_of_filters_future_bars(self, fresh_module):
+        """回放 12-18 时严格只用 < 12-18 日线, 当日及之后大阳线不能影响定调。"""
+        mod = fresh_module
+        from datetime import date
+
+        df = _daily_df(
+            [100.0] * 15 + [90.0] * 5,
+            date(2026, 12, 17),
+            later=[(date(2026, 12, 18), 500.0), (date(2026, 12, 21), 999.0)],
+        )
+        repo = _FakeDailyRepo(daily_df=df)
+        info = mod.daily_regime_for_symbol("600519.SH", date(2026, 12, 18), repo)
+        assert info["regime"] == "trend_down"
+        assert info["last_date"] == "2026-12-17"
+        # 同标的下一交易日会纳入 12-18 的大阳线, 定调切换
+        info_next = mod.daily_regime_for_symbol("600519.SH", date(2026, 12, 21), repo)
+        assert info_next["last_date"] == "2026-12-18"
+
+    def test_hk_uses_raw_and_cn_prefers_enriched(self, fresh_module):
+        mod = fresh_module
+        from datetime import date
+
+        end = date(2026, 12, 17)
+        up_df = _daily_df([100.0] * 15 + [110.0] * 5, end)
+        repo = _FakeDailyRepo(daily_df=up_df, raw_df=up_df)
+        mod.daily_regime_for_symbol("600519.SH", date(2026, 12, 18), repo)
+        assert ("enriched", "600519.SH") in repo.calls
+
+        repo.calls.clear()
+        mod.daily_regime_for_symbol("02513.HK", date(2026, 12, 18), repo)
+        assert ("raw", "02513.HK") in repo.calls
+        assert ("enriched", "02513.HK") not in repo.calls
+
+    def test_insufficient_stale_and_error_return_unknown(self, fresh_module):
+        mod = fresh_module
+        from datetime import date
+
+        repo_short = _FakeDailyRepo(
+            daily_df=_daily_df([100.0] * 12, date(2026, 12, 17))
+        )
+        assert mod.daily_regime_for_symbol(
+            "600519.SH", date(2026, 12, 18), repo_short
+        )["regime"] == "unknown"
+
+        stale_repo = _FakeDailyRepo(
+            daily_df=_daily_df([100.0] * 20, date(2026, 11, 20))
+        )
+        assert mod.daily_regime_for_symbol(
+            "600519.SH", date(2026, 12, 18), stale_repo
+        )["regime"] == "unknown"
+
+        err_repo = _FakeDailyRepo(raise_error=True)
+        info = mod.daily_regime_for_symbol(
+            "600519.SH", date(2026, 12, 18), err_repo
+        )
+        assert info["regime"] == "unknown"
+        assert "日线数据不足" in info["label"]
+
+    def test_evaluator_bias_normal_and_strong_without_context(self, fresh_module):
+        mod = fresh_module
+        from datetime import date
+
+        ts = int(datetime(2026, 12, 18, 10, 30).timestamp() * 1000)
+
+        # 普通日线下跌: 逆势 buy 分数 ×0.5, sell 不变, 写入提示文案
+        normal_down = _FakeDailyRepo(
+            daily_df=_daily_df([100.0] * 15 + [98.0] * 5, date(2026, 12, 17))
+        )
+        ev = mod.SignalEvaluator(daily_repo=normal_down)
+        buy = _sig(mod, kind=mod.KIND_PRICE, side="buy", score=80)
+        sell = _sig(mod, kind=mod.KIND_PRICE, side="sell", score=80)
+        out = [buy, sell]
+        ev._apply_daily_regime_bias("600519.SH", ts, out)
+        assert len(out) == 2
+        assert buy.score == pytest.approx(40.0)
+        assert sell.score == pytest.approx(80.0)
+        assert buy.daily_regime == "trend_down"
+        assert "日线单边下跌" in buy.daily_hint
+
+        # 强日线下跌: 逆势 buy 直接被过滤
+        strong_down = _FakeDailyRepo(
+            daily_df=_daily_df([100.0] * 15 + [90.0] * 5, date(2026, 12, 17))
+        )
+        ev2 = mod.SignalEvaluator(daily_repo=strong_down)
+        out2 = [
+            _sig(mod, kind=mod.KIND_PRICE, side="buy", score=90),
+            _sig(mod, kind=mod.KIND_PRICE, side="sell", score=90),
+        ]
+        ev2._apply_daily_regime_bias("600519.SH", ts, out2)
+        assert [s.side for s in out2] == ["sell"]
+
+        # 强日线上涨: 逆势 sell 被过滤, buy 保留
+        strong_up = _FakeDailyRepo(
+            daily_df=_daily_df([100.0] * 15 + [110.0] * 5, date(2026, 12, 17))
+        )
+        ev3 = mod.SignalEvaluator(daily_repo=strong_up)
+        out3 = [
+            _sig(mod, kind=mod.KIND_PRICE, side="buy", score=90),
+            _sig(mod, kind=mod.KIND_PRICE, side="sell", score=90),
+        ]
+        ev3._apply_daily_regime_bias("600519.SH", ts, out3)
+        assert [s.side for s in out3] == ["buy"]
+        assert out3[0].daily_regime == "trend_up"
+
+        # 震荡: 不改分, 仍带日线提示
+        range_repo = _FakeDailyRepo(
+            daily_df=_daily_df([100.0] * 20, date(2026, 12, 17))
+        )
+        ev4 = mod.SignalEvaluator(daily_repo=range_repo)
+        r_buy = _sig(mod, kind=mod.KIND_PRICE, side="buy", score=80)
+        out4 = [r_buy]
+        ev4._apply_daily_regime_bias("600519.SH", ts, out4)
+        assert out4 == [r_buy]
+        assert r_buy.score == pytest.approx(80.0)
+        assert r_buy.daily_regime == "range"
+        assert "区间震荡" in r_buy.daily_hint
+
+    def test_evaluate_applies_daily_bias_even_context_false(self, fresh_module):
+        mod = fresh_module
+        from datetime import date
+
+        strong_down = _FakeDailyRepo(
+            daily_df=_daily_df([100.0] * 15 + [90.0] * 5, date(2026, 12, 17))
+        )
+        ev = mod.SignalEvaluator(daily_repo=strong_down)
+        cfg = _cfg(mod, mod.KIND_PRICE)
+        now_ms = int(datetime(2026, 12, 18, 10, 30).timestamp() * 1000)
+        # 上涨 +3.5% → price_change 反向 side=sell, 强日线下跌允许 sell
+        sigs = ev.evaluate(
+            {"600519.SH": {"name": "X", "now": 10.35, "close": 10.0}},
+            cfg, now_ms=now_ms, context=False,
+        )
+        assert sigs and sigs[0].side == "sell"
+        assert sigs[0].daily_regime == "trend_down"
+        assert sigs[0].daily_hint
+
+        # 下跌 -3.5% → price_change side=buy, 被强日线下跌过滤
+        sigs2 = ev.evaluate(
+            {"600519.SH": {"name": "X", "now": 9.65, "close": 10.0}},
+            cfg, now_ms=now_ms + 60_000, context=False,
+        )
+        assert not [s for s in sigs2 if s.kind == mod.KIND_PRICE and s.side == "buy"]
+
+    def test_aggregate_keeps_daily_fields(self, fresh_module):
+        mod = fresh_module
+        p = mod.TSignalPoller()
+        t0 = int(datetime(2026, 12, 18, 10, 30).timestamp() * 1000)
+        s = _sig(mod, kind=mod.KIND_PRICE, side="buy", score=75, ts_ms=t0, price=10.0)
+        s.daily_regime = "trend_up"
+        s.daily_hint = "日线单边上涨，当前更适合低吸回补"
+        out = p._score_and_gate(
+            [s], {**mod.load_config(), "signal_score_threshold": 0}, now_ms=t0
+        )
+        assert len(out) == 1
+        assert out[0].daily_regime == "trend_up"
+        assert out[0].daily_hint == "日线单边上涨，当前更适合低吸回补"
+
+    def test_daily_regime_endpoint(self, fresh_module, monkeypatch):
+        mod = fresh_module
+        from datetime import date
+
+        repo = _FakeDailyRepo(
+            raw_df=_daily_df([100.0] * 15 + [110.0] * 5, date(2026, 12, 17))
+        )
+        monkeypatch.setattr(mod, "_get_repo_from_app", lambda: repo)
+        monkeypatch.setattr(mod, "_signal_session_day", lambda: "2026-12-18")
+        info = mod.get_position_daily_regime("02513.hk")
+        assert info["symbol"] == "02513.HK"
+        assert info["as_of"] == "2026-12-18"
+        assert info["regime"] == "trend_up"
+        assert info["label"] == "日线单边上涨"
+        assert "低吸" in info["action"]
+
+    def test_repository_get_daily_raw_reads_market_dir(self, tmp_path):
+        from datetime import date
+        from types import SimpleNamespace
+
+        import polars as pl
+
+        from app.tickflow.repository import KlineRepository
+
+        path = tmp_path / "kline_daily_hk" / "date=2026-12-17" / "part.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({
+            "symbol": ["02513.HK", "00700.HK"],
+            "date": [date(2026, 12, 17), date(2026, 12, 17)],
+            "close": [500.0, 300.0],
+        }).write_parquet(path)
+        repo = KlineRepository.__new__(KlineRepository)
+        repo.store = SimpleNamespace(data_dir=tmp_path)
+        out = repo.get_daily_raw(
+            "02513.HK", date(2026, 12, 10), date(2026, 12, 18), columns=["date", "close"]
+        )
+        assert out.height == 1
+        assert float(out["close"][0]) == pytest.approx(500.0)

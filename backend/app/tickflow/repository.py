@@ -33,7 +33,7 @@ from app.enriched_generation import (
     get_enriched_generation,
 )
 from app.market_time import cn_today
-from app.parquet import scan_enriched_parquet
+from app.parquet import scan_daily_parquet, scan_enriched_parquet
 
 logger = logging.getLogger(__name__)
 
@@ -500,6 +500,37 @@ class KlineRepository:
         # 只返回最新日
         df = df.filter(pl.col("date") == latest)
         return df, latest
+
+    def get_daily_raw(
+        self,
+        symbol: str,
+        start: date,
+        end: date,
+        columns: list[str] | None = None,
+    ) -> pl.DataFrame:
+        """单标的原始日K (未复权、未 enriched), 按 symbol 后缀路由市场目录。
+
+        港美股 enriched 可能滞后于原始日K (如港股最新收盘只同步了原始表),
+        持仓T 日线定调需要最新已收盘日线, 因此直接读仓库标准化原始日线 parquet。
+        """
+        from app.markets import market_of
+
+        try:
+            market = market_of(symbol)
+            glob = str(self.store.data_dir / daily_dirname("stock", market) / "**" / "*.parquet")
+            lf = scan_daily_parquet(glob).filter(
+                (pl.col("symbol") == symbol)
+                & (pl.col("date") >= start)
+                & (pl.col("date") <= end)
+            ).sort("date")
+            if columns:
+                schema_names = lf.collect_schema().names()
+                existing = [c for c in columns if c in schema_names]
+                lf = lf.select(existing)
+            return lf.collect()
+        except Exception as e:
+            logger.warning("原始日K查询(%s)失败: %s", symbol, e)
+            return pl.DataFrame()
 
     def get_daily_market(
         self,

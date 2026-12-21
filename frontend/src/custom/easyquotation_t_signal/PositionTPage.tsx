@@ -25,6 +25,7 @@ import {
   tSignalApi,
   type SymbolOverride,
   type TSignalConfig,
+  type TSignalDailyRegime,
   type TSignalItem,
   type TSignalStatItem,
 } from './api'
@@ -35,6 +36,94 @@ const statusKey = () => [...QK, 'status'] as const
 const configKey = () => [...QK, 'config'] as const
 const positionsKey = () => [...QK, 'positions'] as const
 const signalsKey = () => [...QK, 'signals', 'recent'] as const
+const dailyRegimeKey = (symbol: string) => [...QK, 'daily-regime', symbol] as const
+
+function dailyRegimeTone(regime?: string) {
+  if (regime === 'trend_up') {
+    return {
+      box: 'border-bull/30 bg-bull/5',
+      label: 'text-bull',
+      chip: 'border-bull/30 bg-bull/10 text-bull',
+    }
+  }
+  if (regime === 'trend_down') {
+    return {
+      box: 'border-bear/30 bg-bear/5',
+      label: 'text-bear',
+      chip: 'border-bear/30 bg-bear/10 text-bear',
+    }
+  }
+  if (regime === 'range') {
+    return {
+      box: 'border-accent/25 bg-accent/5',
+      label: 'text-accent',
+      chip: 'border-accent/30 bg-accent/10 text-accent',
+    }
+  }
+  return {
+    box: 'border-border bg-elevated/40',
+    label: 'text-muted',
+    chip: 'border-border bg-muted/40 text-muted',
+  }
+}
+
+function DailyRegimeBanner({
+  data,
+  loading,
+  error,
+}: {
+  data?: TSignalDailyRegime
+  loading: boolean
+  error: boolean
+}) {
+  if (loading && !data) {
+    return (
+      <div className="shrink-0 rounded-card border border-border bg-elevated/40 px-3 py-2 text-xs text-muted">
+        日线定调加载中...
+      </div>
+    )
+  }
+  if (error || !data) {
+    return (
+      <div className="shrink-0 rounded-card border border-border bg-elevated/40 px-3 py-2 text-xs text-muted">
+        日线定调暂不可用
+      </div>
+    )
+  }
+  const tone = dailyRegimeTone(data.regime)
+  const spread = typeof data.spread_pct === 'number' ? data.spread_pct : null
+  const momentum5 = typeof data.momentum5_pct === 'number' ? data.momentum5_pct : null
+  const position60 = typeof data.position60_pct === 'number' ? data.position60_pct : null
+  return (
+    <div className={`shrink-0 rounded-card border px-3 py-2 text-xs ${tone.box}`}>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <span className={`font-medium ${tone.label}`}>日线定调 · {data.label}</span>
+        {data.strength === 'strong' && (
+          <span className={`px-1.5 py-0.5 rounded border text-[10px] ${tone.chip}`}>强单边</span>
+        )}
+        {spread !== null && (
+          <span className="font-mono text-[10px] text-muted">
+            MA5-MA20 {spread > 0 ? '+' : ''}{spread.toFixed(2)}%
+          </span>
+        )}
+        {momentum5 !== null && (
+          <span className="font-mono text-[10px] text-muted">
+            5日 {momentum5 > 0 ? '+' : ''}{momentum5.toFixed(2)}%
+          </span>
+        )}
+        {position60 !== null && (
+          <span className="font-mono text-[10px] text-muted">
+            60日位置 {position60.toFixed(0)}%
+          </span>
+        )}
+        {data.last_date && (
+          <span className="text-[10px] text-muted">截至 {data.last_date}</span>
+        )}
+      </div>
+      <div className="mt-0.5 leading-relaxed text-secondary">{data.action}</div>
+    </div>
+  )
+}
 
 interface ConfigDraft {
   price_change_pct_threshold: string
@@ -678,6 +767,12 @@ export function PositionTPage() {
     queryFn: () => tSignalApi.stats(5),
     refetchInterval: 60_000,
   })
+  const dailyRegimeQ = useQuery({
+    queryKey: dailyRegimeKey(selectedSymbol),
+    queryFn: () => tSignalApi.dailyRegime(selectedSymbol),
+    enabled: !!selectedSymbol,
+    refetchInterval: intradayRefetchMs || 30_000,
+  })
   // 日期过滤完全由服务端 ?today=1 负责：mock 回放历史日期时服务端按
   // 回放交易日过滤，前端不能再按浏览器真实今天二次过滤（否则 18 号回放信号全被丢弃）。
   const todaySignals = useMemo(() => signalsQ.data?.items ?? [], [signalsQ.data])
@@ -1061,21 +1156,30 @@ export function PositionTPage() {
                   intradayKind 走 free_realtime 模块的 /api/free-realtime/intraday（real/mock 视图跟随页头切换），
                   而不是 /api/kline/minute（后者会回退 TickFlow 免费服务，但免费服务不支持分钟K，会失败）。 */}
               {selectedSymbol ? (
-                <StockPanel
-                  // key=标的: 切换标的时整体重挂载。StockPanel 内部用
-                  // onDataChange(子 effect) + symbol变化重置(父 effect) 组合,
-                  // 而 React 子 effect 先于父 effect 执行 —— 切回已缓存标的时
-                  // 父的重置会抹掉子刚上报的数据且子不再重报, 分时面板因此
-                  // 消失 (需手动刷新)。重挂载走「首次挂载跳过重置」的路径, 彻底规避。
-                  key={selectedSymbol}
-                  symbol={selectedSymbol}
-                  showIntraday
-                  intradayKind={activeSource}
-                  height={560}
-                  className="min-w-0 min-h-0 overflow-y-auto"
-                  refetchIntervalMs={intradayRefetchMs}
-                  tradeMarks={tradeMarks}
-                />
+                <div className="min-w-0 min-h-0 flex flex-col gap-2 overflow-hidden">
+                  <DailyRegimeBanner
+                    data={dailyRegimeQ.data}
+                    loading={dailyRegimeQ.isLoading}
+                    error={dailyRegimeQ.isError}
+                  />
+                  <div className="min-w-0 min-h-0 flex-1 overflow-y-auto">
+                    <StockPanel
+                      // key=标的: 切换标的时整体重挂载。StockPanel 内部用
+                      // onDataChange(子 effect) + symbol变化重置(父 effect) 组合,
+                      // 而 React 子 effect 先于父 effect 执行 —— 切回已缓存标的时
+                      // 父的重置会抹掉子刚上报的数据且子不再重报, 分时面板因此
+                      // 消失 (需手动刷新)。重挂载走「首次挂载跳过重置」的路径, 彻底规避。
+                      key={selectedSymbol}
+                      symbol={selectedSymbol}
+                      showIntraday
+                      intradayKind={activeSource}
+                      height={560}
+                      className="min-w-0 min-h-0 overflow-y-auto"
+                      refetchIntervalMs={intradayRefetchMs}
+                      tradeMarks={tradeMarks}
+                    />
+                  </div>
+                </div>
               ) : (
                 <EmptyState
                   icon={BellRing}
@@ -1187,6 +1291,15 @@ export function PositionTPage() {
                   {detailSignal.detail || '无'}
                 </div>
               </div>
+
+              {detailSignal.daily_hint && (
+                <div>
+                  <div className="text-muted mb-1">日线定调</div>
+                  <div className="rounded-btn border border-border bg-elevated/30 p-3 leading-relaxed text-foreground">
+                    {detailSignal.daily_hint}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="mt-4 flex justify-end">

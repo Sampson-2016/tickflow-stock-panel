@@ -6,6 +6,7 @@ export type SymbolOverride = TSignalConfig['symbol_overrides'][string]
 export type TSignalStatus = Awaited<ReturnType<typeof api.tSignalStatus>>
 export type TSignalItem = Awaited<ReturnType<typeof api.tSignalRecent>>['items'][number]
 export type TSignalKind = TSignalItem['kind']
+export type TSignalDailyRegime = Awaited<ReturnType<typeof api.tSignalDailyRegime>>
 
 export type PositionTItem = Awaited<ReturnType<typeof api.tSignalListPositions>>['items'][number]
 export type IntradayBar = Awaited<ReturnType<typeof api.tSignalIntraday>>['bars'][number]
@@ -29,6 +30,7 @@ export const tSignalApi = {
   removePosition: api.tSignalRemovePosition,
   setPositionEnabled: api.tSignalSetPositionEnabled,
   intraday: api.tSignalIntraday,
+  dailyRegime: api.tSignalDailyRegime,
   positionSignals: api.tSignalPositionSignals,
 }
 

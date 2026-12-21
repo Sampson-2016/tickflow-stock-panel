@@ -58,7 +58,7 @@ import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -264,6 +264,45 @@ REVERSE_FLIP_MIN_PCT = 1.5
 REVERSE_FLIP_SCORE_MARGIN = 15.0
 # 高置信门槛: 达到该分数或由多策略共振的信号推送/大图标, 其余仅标注观察
 HIGH_CONFIDENCE_SCORE = 75.0
+# 日线定调: 用截至前一交易日的 20 根日线 MA5/MA20 判断趋势, 给盘中信号做方向偏置
+DAILY_REGIME_BARS = 20
+DAILY_TREND_SPREAD_PCT = 1.0          # |MA5-MA20|/MA20 ≥ 1% 才算明确单边
+DAILY_STRONG_TREND_SPREAD_PCT = 3.0   # ≥ 3% 视为强单边, 逆势方向直接过滤
+DAILY_COUNTER_PENALTY = 0.5           # 普通单边趋势下逆势候选降分
+# 辅助节奏/位置: 5 日涨跌看短线动能, 60 日收盘区间位置看高位/低位
+DAILY_MOMENTUM_BARS = 5
+DAILY_MOMENTUM_STRONG_PCT = 3.0
+DAILY_POSITION_BARS = 60
+DAILY_HIGH_POSITION_PCT = 80.0
+DAILY_LOW_POSITION_PCT = 20.0
+DAILY_FETCH_DAYS = 120                # 自然日窗口, 保证可覆盖 60 个交易日
+DAILY_CACHE_TTL_SEC = 600.0
+DAILY_STALE_BUSINESS_DAYS = 12
+_DAILY_REGIME_CACHE: dict[tuple[int, str, str], tuple[float, dict[str, Any]]] = {}
+_DAILY_REGIME_LOCK = threading.Lock()
+
+DAILY_REGIME_META: dict[str, dict[str, str]] = {
+    "trend_up": {
+        "label": "日线单边上涨",
+        "action": "当前更适合低吸回补、持有待涨，谨慎先卖后买（避免卖飞）",
+        "preferred_side": "buy",
+    },
+    "trend_down": {
+        "label": "日线单边下跌",
+        "action": "当前更适合反弹减仓/先卖后买（必要时降仓空仓），谨慎低吸（避免越买越套）",
+        "preferred_side": "sell",
+    },
+    "range": {
+        "label": "日线区间震荡",
+        "action": "当前适合区间内双向低吸高抛",
+        "preferred_side": "",
+    },
+    "unknown": {
+        "label": "日线数据不足",
+        "action": "暂不按日线定调，仅参考盘中信号",
+        "preferred_side": "",
+    },
+}
 
 
 @dataclass
@@ -282,6 +321,8 @@ class TSignal:
     score: float = 0.0      # 共振打分: 0-100, 阈值处=60 (聚合信号为总分)
     kinds: list[str] = field(default_factory=list)  # 聚合信号: 参与共振的策略 kind 列表 (按分数降序)
     gate_level: int = 0     # 恶化档位: 每再深一档 → 闸门升级重报 (分批 BS 场景); 0=无跨档
+    daily_regime: str = ""  # 日线定调: trend_up/trend_down/range; 空=未取得
+    daily_hint: str = ""    # 日线操作提示文案 (随列表详情/推送展示)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -475,6 +516,225 @@ def _minute_of_day(ts_ms: int) -> int | None:
     return dt.hour * 60 + dt.minute
 
 
+# ================================================================
+# 日线定调: 截至前一交易日的 20 根日线判断趋势, 给盘中 T 信号做方向偏置
+# ================================================================
+
+def _get_repo_from_app():
+    """从 FastAPI app.state 取 KlineRepository; 测试/未初始化环境返回 None。"""
+    try:
+        from app.main import app
+
+        return getattr(app.state, "repo", None)
+    except Exception:
+        return None
+
+
+def _coerce_date(value: Any) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if value is None:
+        return None
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except (ValueError, TypeError):
+        return None
+
+
+def _daily_business_days_between(start: date, end: date) -> int:
+    """(start, end] 区间的工作日数, 用于校验日线新鲜度。"""
+    if end <= start:
+        return 0
+    days = 0
+    cur = start + timedelta(days=1)
+    while cur <= end:
+        if cur.weekday() < 5:
+            days += 1
+        cur += timedelta(days=1)
+    return days
+
+
+def _unknown_daily_regime(
+    symbol: str, as_of: str, bars: int = 0, last_date: str = ""
+) -> dict[str, Any]:
+    meta = DAILY_REGIME_META["unknown"]
+    return {
+        "symbol": symbol,
+        "as_of": as_of,
+        "last_date": last_date,
+        "bars": bars,
+        "regime": "unknown",
+        "strength": "",
+        "label": meta["label"],
+        "action": meta["action"],
+        "summary": f"{meta['label']}，{meta['action']}",
+        "preferred_side": "",
+        "ma5": None,
+        "ma20": None,
+        "spread_pct": None,
+        "close": None,
+        "momentum5_pct": None,
+        "position60_pct": None,
+    }
+
+
+def _classify_daily_regime(
+    symbol: str, as_of: str, closes: list[float], last_date: date | None
+) -> dict[str, Any]:
+    """MA5 相对 MA20 的偏离定调: ≥+1% 上涨, ≤-1% 下跌, 其余震荡。
+
+    使用完成日线收盘价; 偏离 ≥3% 标为强单边, 用于更严格地过滤逆势方向。
+    另计算 5 日涨跌(短线动能)与 60 日收盘区间位置, 用于细化操作提示文案。
+    """
+    last_iso = last_date.isoformat() if last_date else ""
+    if len(closes) < DAILY_REGIME_BARS:
+        return _unknown_daily_regime(symbol, as_of, bars=len(closes), last_date=last_iso)
+    window = closes[-DAILY_REGIME_BARS:]
+    ma5 = sum(window[-5:]) / 5.0
+    ma20 = sum(window) / 20.0
+    if ma20 <= 0:
+        return _unknown_daily_regime(symbol, as_of, bars=len(closes), last_date=last_iso)
+    spread_pct = (ma5 - ma20) / ma20 * 100.0
+    if spread_pct >= DAILY_TREND_SPREAD_PCT:
+        regime = "trend_up"
+    elif spread_pct <= -DAILY_TREND_SPREAD_PCT:
+        regime = "trend_down"
+    else:
+        regime = "range"
+    if regime in ("trend_up", "trend_down") and abs(spread_pct) >= DAILY_STRONG_TREND_SPREAD_PCT:
+        strength = "strong"
+    else:
+        strength = "normal" if regime != "range" else ""
+
+    momentum5_pct: float | None = None
+    if len(closes) >= DAILY_MOMENTUM_BARS + 1:
+        base = closes[-(DAILY_MOMENTUM_BARS + 1)]
+        if base > 0:
+            momentum5_pct = (closes[-1] - base) / base * 100.0
+    position60_pct: float | None = None
+    if len(closes) >= DAILY_POSITION_BARS:
+        w60 = closes[-DAILY_POSITION_BARS:]
+        hi, lo = max(w60), min(w60)
+        position60_pct = (closes[-1] - lo) / (hi - lo) * 100.0 if hi > lo else 50.0
+
+    meta = DAILY_REGIME_META[regime]
+    suffixes: list[str] = []
+    if regime == "trend_up":
+        if momentum5_pct is not None and momentum5_pct <= -DAILY_MOMENTUM_STRONG_PCT:
+            suffixes.append("5日动能转弱，等回踩企稳再低吸")
+        if position60_pct is not None and position60_pct >= DAILY_HIGH_POSITION_PCT:
+            suffixes.append("60日位置偏高，避免追涨")
+    elif regime == "trend_down":
+        if momentum5_pct is not None and momentum5_pct >= DAILY_MOMENTUM_STRONG_PCT:
+            suffixes.append("5日出现反弹动能，优先反弹减仓，不追高")
+        if position60_pct is not None and position60_pct <= DAILY_LOW_POSITION_PCT:
+            suffixes.append("60日位置偏低，仍避免急于抄底")
+    action = meta["action"]
+    if suffixes:
+        action = f"{action}；{'；'.join(suffixes)}"
+    summary = f"{meta['label']}，{action}"
+    return {
+        "symbol": symbol,
+        "as_of": as_of,
+        "last_date": last_iso,
+        "bars": len(closes),
+        "regime": regime,
+        "strength": strength,
+        "label": meta["label"],
+        "action": action,
+        "summary": summary,
+        "preferred_side": meta["preferred_side"],
+        "ma5": round(ma5, 3),
+        "ma20": round(ma20, 3),
+        "spread_pct": round(spread_pct, 2),
+        "close": round(window[-1], 3),
+        "momentum5_pct": round(momentum5_pct, 2) if momentum5_pct is not None else None,
+        "position60_pct": round(position60_pct, 1) if position60_pct is not None else None,
+    }
+
+
+def daily_regime_for_symbol(
+    symbol: str,
+    as_of: str | date,
+    repo: Any = None,
+    now_ts: float | None = None,
+) -> dict[str, Any]:
+    """按 as_of 交易日定调日线行情 (严格使用 date < as_of 的已完成日线)。
+
+    A 股优先读仓库 enriched 日线 (前复权 close), 港股/缺失时回退原始日线。
+    结果按 (repo, symbol, as_of) 缓存 10 分钟, 避免实时评估每轮扫盘。
+    """
+    sym = str(symbol or "").strip().upper()
+    as_of_date = _coerce_date(as_of) or datetime.now().date()
+    as_of_str = as_of_date.isoformat()
+    if repo is None:
+        return _unknown_daily_regime(sym, as_of_str)
+
+    cache_key = (id(repo), sym, as_of_str)
+    now_t = time.time() if now_ts is None else float(now_ts)
+    with _DAILY_REGIME_LOCK:
+        cached = _DAILY_REGIME_CACHE.get(cache_key)
+    if cached is not None:
+        ttl = DAILY_CACHE_TTL_SEC if cached[1].get("regime") != "unknown" else 60.0
+        if now_t - cached[0] < ttl:
+            return dict(cached[1])
+
+    end = as_of_date - timedelta(days=1)
+    start = end - timedelta(days=DAILY_FETCH_DAYS)
+    df = None
+    if market_of(sym) == "cn":
+        try:
+            df = repo.get_daily(sym, start, end, columns=["date", "close"])
+        except Exception as e:
+            logger.warning("t_signal daily regime enriched load %s failed: %s", sym, e)
+        if (df is None or df.is_empty()) and hasattr(repo, "get_daily_raw"):
+            try:
+                df = repo.get_daily_raw(sym, start, end, columns=["date", "close"])
+            except Exception as e:
+                logger.warning("t_signal daily regime raw load %s failed: %s", sym, e)
+    else:
+        try:
+            df = repo.get_daily_raw(sym, start, end, columns=["date", "close"])
+        except Exception as e:
+            logger.warning("t_signal daily regime raw load %s failed: %s", sym, e)
+
+    rows: list[tuple[date, float]] = []
+    if df is not None and not df.is_empty() and "date" in df.columns and "close" in df.columns:
+        for dval, cval in df.select(["date", "close"]).iter_rows():
+            d = _coerce_date(dval)
+            try:
+                c = float(cval)
+            except (TypeError, ValueError):
+                continue
+            if d is None or d >= as_of_date or c <= 0 or c != c or c == float("inf"):
+                continue
+            rows.append((d, c))
+    rows.sort(key=lambda item: item[0])
+
+    if not rows:
+        if cached is not None and cached[1].get("regime") != "unknown":
+            return dict(cached[1])
+        info = _unknown_daily_regime(sym, as_of_str)
+    else:
+        last_d = rows[-1][0]
+        closes = [c for _, c in rows]
+        if _daily_business_days_between(last_d, as_of_date) > DAILY_STALE_BUSINESS_DAYS:
+            logger.info(
+                "t_signal daily regime skip %s: daily kline stale (last=%s, as_of=%s)",
+                sym, last_d, as_of_str,
+            )
+            info = _unknown_daily_regime(
+                sym, as_of_str, bars=len(closes), last_date=last_d.isoformat()
+            )
+        else:
+            info = _classify_daily_regime(sym, as_of_str, closes, last_d)
+    with _DAILY_REGIME_LOCK:
+        _DAILY_REGIME_CACHE[cache_key] = (now_t, dict(info))
+    return info
+
+
 class SignalEvaluator:
     """从原始 quote 评估各策略候选信号并打分 (0-100, 阈值处=60)。
 
@@ -527,7 +787,11 @@ class SignalEvaluator:
     DIV_RECENT_BARS = 3
     DIV_SHRINK_RATIO = 0.7
 
-    def __init__(self, bar_store: IntradayKlineStore | None = None) -> None:
+    def __init__(
+        self,
+        bar_store: IntradayKlineStore | None = None,
+        daily_repo: Any = None,
+    ) -> None:
         self._vol_history: dict[str, deque[float]] = {}
         # 新策略依赖的进程内价格窗口 (每标的最近 N 轮价格)
         self._price_history: dict[str, deque[float]] = {}
@@ -538,6 +802,7 @@ class SignalEvaluator:
         # 一旦确认过拐头, 该方向本时段后续候选不再反复过滤 (避免闸门被 sweep 后重报)
         self._opening_turn: dict[str, set[str]] = {}
         self._bar_store = bar_store
+        self.daily_repo = daily_repo
 
     # ── 跨日清零 ──────────────────────────────────────────────
     def _maybe_reset_day(self, symbol: str, day: str) -> None:
@@ -822,6 +1087,40 @@ class SignalEvaluator:
         ]
         signals[:] = kept
 
+    def _apply_daily_regime_bias(
+        self,
+        symbol: str,
+        now_ms: int,
+        signals: list[TSignal],
+    ) -> None:
+        """日线定调偏置 (不依赖 context 开关, mock 回放同样生效)。
+
+        日线单边上涨: 逆势方向为 sell, 普通趋势分×0.5, 强趋势直接过滤;
+        日线单边下跌: 逆势方向为 buy, 普通趋势分×0.5, 强趋势直接过滤;
+        震荡/数据不足: 不改分, 仅附加提示文案。
+        """
+        if not signals or self.daily_repo is None:
+            return
+        info = daily_regime_for_symbol(symbol, self._day_of(now_ms), self.daily_repo)
+        regime = str(info.get("regime") or "unknown")
+        hint = str(info.get("summary") or "")
+        strength = str(info.get("strength") or "")
+        for s in signals:
+            s.daily_regime = regime
+            s.daily_hint = hint
+        if regime == "trend_up":
+            counter_side = "sell"
+        elif regime == "trend_down":
+            counter_side = "buy"
+        else:
+            return
+        if strength == "strong":
+            signals[:] = [s for s in signals if s.side != counter_side]
+            return
+        for s in signals:
+            if s.side == counter_side:
+                s.score = round(_clamp(s.score * DAILY_COUNTER_PENALTY), 1)
+
     @staticmethod
     def _session_factor(now_ms: int, symbol: str = "") -> float:
         """按标的所属市场的时段权重: 早盘开市 30 分钟内 ×0.8, 尾盘收盘前 30 分钟 ×1.1。
@@ -1053,6 +1352,7 @@ class SignalEvaluator:
                 "regime_filter": bool((cfg or {}).get("regime_filter", True)),
                 "session_weight": bool((cfg or {}).get("session_weight", True)),
             }, signals, vwap)
+        self._apply_daily_regime_bias(symbol, now_ms, signals)
 
     def _current_vwap(self, raw: dict[str, Any]) -> float | None:
         """当日累计成交额 / 累计成交量(股); 口径异常返回 None。"""
@@ -1547,6 +1847,7 @@ class SignalEvaluator:
                 "regime_filter": bool((cfg or {}).get("regime_filter", True)),
                 "session_weight": bool((cfg or {}).get("session_weight", True)),
             }, signals, self._current_vwap(norm))
+        self._apply_daily_regime_bias(symbol, now_ms, signals)
 
 
 # ================================================================
@@ -2371,6 +2672,8 @@ class FeishuPusher:
             f"- **{KIND_LABELS.get(s.kind, s.kind)}** ({s.severity})\n  {s.detail}"
             for s in group
         ]
+        if first.daily_hint:
+            lines.append(f"- **日线定调**\n  {first.daily_hint}")
         body = "\n".join(lines)
         # 失败静默 (webhook_adapter 内部有重试 + WARNING 日志)
         ok = send_feishu_card(url, title, subtitle, body, secret)
@@ -2414,6 +2717,12 @@ class TSignalPoller:
         self._last_side_signal: dict[str, TSignal] = {}
         # 上一轮 mock 虚拟时间: 时间轴回退表示开始新一回放, 需复位运行时状态
         self._last_mock_now_ms = 0
+
+    def _sync_daily_repo(self) -> None:
+        if self._evaluator.daily_repo is None:
+            repo = _get_repo_from_app()
+            if repo is not None:
+                self._evaluator.daily_repo = repo
 
     @property
     def running(self) -> bool:
@@ -2573,6 +2882,7 @@ class TSignalPoller:
             if now_price is not None:
                 self._intraday.append(sym, now_ms, now_price, volume, persist=True)
 
+        self._sync_daily_repo()
         signals = self._evaluator.evaluate(quotes, cfg, now_ms)
 
         # 共振打分 + 边沿闸门过滤 + 落盘 + 计数 + 胜率登记
@@ -2676,6 +2986,7 @@ class TSignalPoller:
 
         # mock 链路跳过语境修正层 (regime/时段/买卖流为真实微观结构设计,
         # 对合成随机游走只有噪声抑制效果; 阈值处单策略 60 分可直接过共振线)
+        self._sync_daily_repo()
         signals = self._evaluator.evaluate(quotes, cfg, now_ms, context=(source == "real"))
         # mock 链路：虚拟行情产生的信号打 source 标记（落库/推送均可区分）
         if source != "real":
@@ -2773,6 +3084,8 @@ class TSignalPoller:
                 score=total,
                 kinds=[c.kind for c in ranked],
                 gate_level=gate_level,
+                daily_regime=top.daily_regime,
+                daily_hint=top.daily_hint,
             ))
 
         # 边沿闸门 (替代纯时间冷却) + 落盘 + 胜率登记
@@ -3128,6 +3441,18 @@ def put_position_config(symbol: str, payload: dict[str, Any]) -> dict[str, Any]:
         return save_config(cfg)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.get("/positions/{symbol}/daily-regime")
+def get_position_daily_regime(symbol: str) -> dict[str, Any]:
+    """单票日线定调: 当前行情性质与更适合的盘中操作方向。"""
+    sym = symbol.strip().upper()
+    day = _signal_session_day()
+    try:
+        as_of: str | date = date.fromisoformat(day)
+    except ValueError:
+        as_of = datetime.now().date()
+    return daily_regime_for_symbol(sym, as_of, repo=_get_repo_from_app())
 
 
 @router.get("/positions/{symbol}/intraday")

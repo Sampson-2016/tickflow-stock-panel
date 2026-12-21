@@ -3465,10 +3465,31 @@ export const api = {  health: () => request<{ status: string; version: string; m
         source?: string
         score?: number
         kinds?: string[]
+        daily_regime?: string
+        daily_hint?: string
       }>
       count: number
     }>(`/api/custom/t-signal/recent?${params.toString()}`)
   },
+  tSignalDailyRegime: (symbol: string) =>
+    request<{
+      symbol: string
+      as_of: string
+      last_date: string
+      bars: number
+      regime: 'trend_up' | 'trend_down' | 'range' | 'unknown'
+      strength: '' | 'normal' | 'strong'
+      label: string
+      action: string
+      summary: string
+      preferred_side: '' | 'buy' | 'sell'
+      ma5: number | null
+      ma20: number | null
+      spread_pct: number | null
+      close: number | null
+      momentum5_pct: number | null
+      position60_pct: number | null
+    }>(`/api/custom/t-signal/positions/${encodeURIComponent(symbol)}/daily-regime`),
   // 策略胜率统计 (信号后 +15 分钟方向命中 ±0.3% 记 hit; damped=已自动降权)
   tSignalStats: (days = 5) =>
     request<{
