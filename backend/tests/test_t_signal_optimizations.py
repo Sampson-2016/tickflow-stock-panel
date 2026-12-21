@@ -669,6 +669,20 @@ class TestMockCleanup:
         assert all(r.get("source") != "mock" for r in tracker._records)
         assert all(rec.get("source") != "mock" for rec in tracker._pending.values())
 
+    def test_clear_mock_decrements_today_counter(self, fresh_module):
+        """清空 mock 测试数据时同步扣减今日信号计数，避免状态栏与列表数量不一致。"""
+        mod = fresh_module
+        poller = mod.POLLER
+        store = poller.signal_store()
+        store.append(_sig(mod, source="mock"))
+        store.append(_sig(mod, source="mock"))
+        store.append(_sig(mod, source="real"))
+        poller._signals_today = 5
+        poller._signals_today_date = datetime.now().strftime("%Y-%m-%d")
+        cleaned = poller.clear_mock_test_data()
+        assert cleaned["signals"] == 2
+        assert poller._signals_today == 3
+
     def test_clear_mock_resets_gate_same_day_refire(self, fresh_module, monkeypatch):
         """清理后同日重跑 mock: 残留闸门不再吞首报。"""
         mod = fresh_module

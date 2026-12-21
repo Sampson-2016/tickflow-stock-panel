@@ -2229,6 +2229,10 @@ class TSignalPoller:
         """
         removed_signals = self._store.purge_source("mock")
         removed_outcomes = self._outcomes.purge_source("mock")
+        # 今日计数同步扣减 mock 部分，否则「信号配置 · 今日信号」会残留旧 run 的计数
+        with self._signals_lock:
+            if self._signals_today_date == datetime.now().strftime("%Y-%m-%d"):
+                self._signals_today = max(0, self._signals_today - removed_signals)
         self._gate.reset()
         self._evaluator.reset_runtime()
         self._last_symbol_fire.clear()

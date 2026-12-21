@@ -60,6 +60,8 @@ export interface IntradayTradeMark {
   ts_ms: number
   side: 'buy' | 'sell'
   price: number
+  /** 当前点击查看详情的信号：用独立颜色/大点/竖线突出显示。 */
+  highlighted?: boolean
 }
 
 interface Props {
@@ -87,6 +89,7 @@ interface Props {
 
 const MARK_BUY = '#F04438'
 const MARK_SELL = '#12B76A'
+const MARK_ACTIVE = '#8B5CF6'
 
 /** epoch ms → 北京时间 'HH:MM' (浏览器本地时区, 与用户环境一致)。 */
 function tsToTimeLabel(ts: number): string {
@@ -94,38 +97,63 @@ function tsToTimeLabel(ts: number): string {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
-/** B/S 标记散点 series: silent 不干扰十字光标与双击画线交互。 */
+/** B/S 标记散点 series: silent 不干扰十字光标与双击画线交互。
+ *  普通信号一组；当前点击的信号单独成组置顶，用紫色大点 + 虚线竖线突出。 */
 function tradeMarkSeries(marks: IntradayTradeMark[] | undefined, mapTs: (ts: number) => any): any[] {
   if (!marks || marks.length === 0) return []
-  const data = marks
-    .filter((m) => Number.isFinite(m.ts_ms) && isValidPrice(m.price))
-    .map((m) => ({
-      value: [mapTs(m.ts_ms), m.price],
-      itemStyle: { color: m.side === 'sell' ? MARK_SELL : MARK_BUY },
-      label: {
-        show: true,
-        formatter: m.side === 'sell' ? 'S' : 'B',
-        position: m.side === 'sell' ? 'top' : 'bottom',
-        color: m.side === 'sell' ? MARK_SELL : MARK_BUY,
-        fontSize: 10,
-        fontWeight: 700,
-        fontFamily: 'JetBrains Mono, monospace',
-        distance: 4,
-      },
-    }))
-  if (data.length === 0) return []
-  return [{
-    name: 'T信号',
+  const valid = marks.filter((m) => Number.isFinite(m.ts_ms) && isValidPrice(m.price))
+  const build = (list: IntradayTradeMark[], active: boolean) => ({
+    name: active ? 'T信号当前' : 'T信号',
     type: 'scatter',
     xAxisIndex: 0,
     yAxisIndex: 0,
     symbol: 'circle',
-    symbolSize: 12,
-    z: 12,
+    symbolSize: active ? 18 : 12,
+    z: active ? 20 : 12,
     silent: true,
     cursor: 'default',
-    data,
-  }]
+    data: list.map((m) => {
+      const color = active ? MARK_ACTIVE : (m.side === 'sell' ? MARK_SELL : MARK_BUY)
+      return {
+        value: [mapTs(m.ts_ms), m.price],
+        itemStyle: active
+          ? {
+              color,
+              borderColor: '#FFFFFF',
+              borderWidth: 2,
+              shadowBlur: 10,
+              shadowColor: 'rgba(139,92,246,0.75)',
+            }
+          : { color },
+        label: {
+          show: true,
+          formatter: m.side === 'sell' ? 'S' : 'B',
+          position: m.side === 'sell' ? 'top' : 'bottom',
+          color,
+          fontSize: active ? 13 : 10,
+          fontWeight: 700,
+          fontFamily: 'JetBrains Mono, monospace',
+          distance: active ? 6 : 4,
+        },
+      }
+    }),
+    ...(active && list.length > 0 ? {
+      markLine: {
+        symbol: 'none',
+        silent: true,
+        animation: false,
+        lineStyle: { color: MARK_ACTIVE, type: 'dashed', width: 1.2 },
+        label: { show: false },
+        data: [{ xAxis: mapTs(list[0].ts_ms) }],
+      },
+    } : {}),
+  })
+  const series: any[] = []
+  const regular = valid.filter((m) => !m.highlighted)
+  const highlighted = valid.filter((m) => m.highlighted)
+  if (regular.length > 0) series.push(build(regular, false))
+  if (highlighted.length > 0) series.push(build(highlighted, true))
+  return series
 }
 
 function fmtAmt(v: number): string {

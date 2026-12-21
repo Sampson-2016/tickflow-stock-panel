@@ -57,6 +57,32 @@ const toDraft = (c: TSignalConfig): ConfigDraft => ({
   strategies: [...(c.strategies ?? [])],
 })
 
+function formatSignalPrice(price: number): string {
+  if (!Number.isFinite(price) || price <= 0) return '-'
+  return price >= 10 ? price.toFixed(2) : price.toFixed(3)
+}
+
+function signalSideMeta(side?: string) {
+  const buy = side === 'buy'
+  const sell = side === 'sell'
+  return {
+    buy,
+    sell,
+    label: buy ? '买入' : sell ? '卖出' : '中性',
+    mark: buy ? 'B' : sell ? 'S' : '·',
+    row: buy
+      ? 'border-l-bull bg-bull/5 hover:bg-bull/10'
+      : sell
+        ? 'border-l-bear bg-bear/5 hover:bg-bear/10'
+        : 'border-l-border hover:bg-accent/5',
+    chip: buy
+      ? 'border-bull/30 bg-bull/10 text-bull'
+      : sell
+        ? 'border-bear/30 bg-bear/10 text-bear'
+        : 'border-border bg-muted/40 text-muted',
+  }
+}
+
 // 策略选项：key 与后端 STRATEGY_KINDS 对应
 const STRATEGY_OPTIONS: Array<{ key: string; label: string; desc: string }> = [
   { key: 'price_change', label: '涨跌幅阈值', desc: '现价相对昨收波动超阈值' },
@@ -513,7 +539,7 @@ function PositionRow({
   })()
   return (
     <div
-      className={`flex items-center gap-3 px-3 py-2 border-b border-border last:border-b-0 cursor-pointer hover:bg-elevated/50 ${
+      className={`h-[54px] flex items-center gap-3 px-3 border-b border-border last:border-b-0 cursor-pointer hover:bg-elevated/50 ${
         active ? 'bg-accent/10' : ''
       }`}
       onClick={onSelect}
@@ -583,6 +609,8 @@ export function PositionTPage() {
   const [configSymbol, setConfigSymbol] = useState<string | null>(null)
   // 点击「今日信号」时展示该条完整判定依据（列表里 detail 被截断）
   const [detailSignal, setDetailSignal] = useState<TSignalItem | null>(null)
+  // 今日信号按股票筛选（'all' = 全部）
+  const [signalFilter, setSignalFilter] = useState<string>('all')
   // 配置区折叠状态：默认折叠，让列表+详情占主屏
   const [configCollapsed, setConfigCollapsed] = useState(true)
   // 数据源视图：real 真实行情 / mock 测试页虚拟行情
@@ -666,13 +694,67 @@ export function PositionTPage() {
               ts_ms: s.ts_ms,
               side: (s.side === 'sell' ? 'sell' : 'buy') as 'buy' | 'sell',
               price: s.price,
+              highlighted: !!detailSignal
+                && detailSignal.symbol === s.symbol
+                && detailSignal.ts_ms === s.ts_ms
+                && detailSignal.kind === s.kind
+                && detailSignal.side === s.side
+                && detailSignal.price === s.price,
             }))
         : undefined,
-    [todaySignals, selectedSymbol],
+    [todaySignals, selectedSymbol, detailSignal],
   )
+  const detailSideMeta = detailSignal ? signalSideMeta(detailSignal.side) : null
   const status = statusQ.data
   const config = configQ.data
   const positions = positionsQ.data?.items ?? []
+
+  const signalFilterOptions = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const s of todaySignals) {
+      counts.set(s.symbol, (counts.get(s.symbol) ?? 0) + 1)
+    }
+    const seen = new Set<string>()
+    const options: Array<{ symbol: string; label: string; count: number }> = []
+    for (const p of positions) {
+      if (seen.has(p.symbol)) continue
+      seen.add(p.symbol)
+      options.push({ symbol: p.symbol, label: p.name || p.symbol, count: counts.get(p.symbol) ?? 0 })
+    }
+    for (const s of todaySignals) {
+      if (seen.has(s.symbol)) continue
+      seen.add(s.symbol)
+      options.push({ symbol: s.symbol, label: s.name || s.symbol, count: counts.get(s.symbol) ?? 0 })
+    }
+    return options
+  }, [positions, todaySignals])
+
+  const filteredSignals = useMemo(() => {
+    const rows = signalFilter === 'all'
+      ? todaySignals
+      : todaySignals.filter((s) => s.symbol === signalFilter)
+    return [...rows].sort(
+      (a, b) => b.ts_ms - a.ts_ms || (b.score ?? 0) - (a.score ?? 0),
+    )
+  }, [todaySignals, signalFilter])
+
+  const budgetFullOptions = useMemo(() => {
+    if (!config) return []
+    return signalFilterOptions.filter((o) => {
+      if (signalFilter !== 'all' && o.symbol !== signalFilter) return false
+      const override = config.symbol_overrides?.[o.symbol]?.max_daily_signals_per_symbol
+      const limit = typeof override === 'number'
+        ? override
+        : config.max_daily_signals_per_symbol
+      return typeof limit === 'number' && limit > 0 && o.count >= limit
+    })
+  }, [config, signalFilterOptions, signalFilter])
+
+  useEffect(() => {
+    if (signalFilter !== 'all' && !signalFilterOptions.some((o) => o.symbol === signalFilter)) {
+      setSignalFilter('all')
+    }
+  }, [signalFilter, signalFilterOptions])
 
   // mock 循环停止后自动切回真实数据源，避免停在无数据的 mock 视图。
   // 注意：必须等测试页状态真正加载（isSuccess）后再判断，否则刷新瞬间
@@ -741,7 +823,7 @@ export function PositionTPage() {
         </p>
       </header>
 
-      <div className="flex-1 overflow-auto px-6 py-4 space-y-4">
+      <div className="flex-1 min-h-0 overflow-hidden px-6 py-4 flex flex-col gap-4">
         {statusQ.isLoading || configQ.isLoading ? (
           <div className="text-sm text-muted py-8 text-center">加载中...</div>
         ) : !status || !config ? (
@@ -751,7 +833,7 @@ export function PositionTPage() {
             {/* 可折叠配置区：折叠后只显示状态条。
                 行情拉取已由「分时行情配置」统一收口（间隔/时段/模块开关），
                 此处仅保留阈值与策略配置，不再有全局启停。 */}
-            <div className="bg-surface border border-border rounded-card overflow-hidden">
+            <div className="bg-surface border border-border rounded-card overflow-hidden shrink-0">
               <button
                 type="button"
                 onClick={() => setConfigCollapsed((v) => !v)}
@@ -760,7 +842,7 @@ export function PositionTPage() {
                 <div className="flex items-center gap-3 min-w-0">
                   <BellRing className="h-4 w-4 text-accent shrink-0" />
                   <span className="text-sm font-medium text-foreground">
-                    信号配置 · 今日信号 {status.signals_today}
+                    信号配置 · 今日信号 {todaySignals.length}
                   </span>
                   <span className="text-[11px] text-muted shrink-0">
                     {status.enabled_position_count}/{status.position_count} 启用
@@ -772,7 +854,7 @@ export function PositionTPage() {
                 />
               </button>
               {!configCollapsed && (
-                <div className="border-t border-border">
+                <div className="border-t border-border max-h-[45vh] overflow-y-auto">
                   <ConfigCard config={config} />
                 </div>
               )}
@@ -782,9 +864,9 @@ export function PositionTPage() {
                 左列 = 持仓T列表(上半) + 今日信号(下半)，各占一半高度、各自滚动；右列 = 详情占满剩余宽度 */}
             <div className="grid grid-cols-1 lg:grid-cols-[300px_1fr] gap-4 flex-1 min-h-0">
               {/* 左列容器 */}
-              <div className="flex flex-col gap-4 min-h-0">
-                {/* 持仓 T 列表（上半） */}
-                <div className="bg-surface border border-border rounded-card flex flex-col overflow-hidden flex-1 min-h-0">
+              <div className="flex flex-col gap-3 min-h-0">
+                {/* 持仓 T 列表（上半）：最多展示 3 行，超出滚动，避免占半屏留白 */}
+                <div className="bg-surface border border-border rounded-card flex flex-col overflow-hidden shrink-0">
                   <div className="flex items-center justify-between px-4 py-2 border-b border-border">
                     <h2 className="text-sm font-medium text-foreground">
                       持仓 T 列表 ({positions.length})
@@ -804,7 +886,7 @@ export function PositionTPage() {
                       hint="点击「添加」输入项目 symbol (300308.SZ / 00700.HK), 添加后启用即可开始日内监控。"
                     />
                   ) : (
-                    <div className="overflow-auto">
+                    <div className="overflow-y-auto max-h-[162px]">
                       {positions.map((p) => (
                         <PositionRow
                           key={p.symbol}
@@ -829,9 +911,54 @@ export function PositionTPage() {
                   <div className="flex items-center justify-between px-4 py-2 border-b border-border text-xs flex-shrink-0">
                     <h2 className="text-sm font-medium text-foreground flex items-center gap-1.5">
                       <BellRing className="h-3.5 w-3.5 text-accent" />
-                      今日信号 ({todaySignals.length})
+                      今日信号 (
+                      {signalFilter === 'all'
+                        ? todaySignals.length
+                        : `${filteredSignals.length}/${todaySignals.length}`}
+                      )
                     </h2>
                   </div>
+                  {signalFilterOptions.length > 0 && (
+                    <div className="px-3 py-1.5 border-b border-border flex flex-wrap gap-1 flex-shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setSignalFilter('all')}
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] transition-colors ${
+                          signalFilter === 'all'
+                            ? 'border-accent/50 bg-accent/15 text-accent'
+                            : 'border-border bg-elevated text-secondary hover:text-foreground'
+                        }`}
+                      >
+                        全部
+                        <span className="font-mono opacity-70">{todaySignals.length}</span>
+                      </button>
+                      {signalFilterOptions.map((o) => {
+                        const active = signalFilter === o.symbol
+                        return (
+                          <button
+                            key={o.symbol}
+                            type="button"
+                            title={`${o.symbol} · 今日 ${o.count} 条信号`}
+                            onClick={() => setSignalFilter(o.symbol)}
+                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] transition-colors ${
+                              active
+                                ? 'border-accent/50 bg-accent/15 text-accent'
+                                : 'border-border bg-elevated text-secondary hover:text-foreground'
+                            }`}
+                          >
+                            {o.label}
+                            <span className="font-mono opacity-70">{o.count}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  )}
+                  {budgetFullOptions.length > 0 && (
+                    <div className="px-3 py-1.5 border-b border-border bg-warn/10 text-[10px] leading-relaxed text-warn flex-shrink-0">
+                      {budgetFullOptions.map((o) => o.label).join('、')}
+                      {' '}今日信号已达日预算上限，后续不再触发；可在「信号配置」调高「日信号预算」或设为 0（不限）。
+                    </div>
+                  )}
                   {/* 策略胜率 chips（近 5 天，+15 分钟方向命中；damped=已自动降权） */}
                   {(statsQ.data?.items ?? []).filter((st) => st.n > 0).length > 0 && (
                     <div className="px-4 py-1.5 border-b border-border flex flex-wrap gap-1.5 flex-shrink-0">
@@ -846,7 +973,7 @@ export function PositionTPage() {
                               st.damped
                                 ? 'bg-muted/40 text-muted line-through'
                                 : (st.hit_rate ?? 0) >= 0.5
-                                  ? 'bg-up/10 text-up'
+                                  ? 'bg-bull/10 text-bull'
                                   : 'bg-muted/30 text-secondary'
                             }`}
                           >
@@ -859,63 +986,73 @@ export function PositionTPage() {
                         ))}
                     </div>
                   )}
-                  <div className="overflow-auto">
-                    {todaySignals.length === 0 ? (
-                      <div className="px-3 py-4 text-xs text-muted">今日暂无信号</div>
+                  <div className="flex-1 min-h-0 overflow-auto">
+                    {filteredSignals.length === 0 ? (
+                      <div className="px-3 py-4 text-xs text-muted">
+                        {todaySignals.length === 0 ? '今日暂无信号' : '该标的今日暂无信号'}
+                      </div>
                     ) : (
-                      [...todaySignals]
-                        .sort((a, b) => b.ts_ms - a.ts_ms)
-                        .map((s, i) => {
-                          const t = new Date(s.ts_ms)
-                          const hhmmss = `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}:${String(t.getSeconds()).padStart(2, '0')}`
-                          const buy = s.side !== 'sell'
-                          // 策略名与上方「信号配置」勾选项同名（key 与后端 TSignal.kind 一致）
-                          const strategyLabel =
-                            STRATEGY_OPTIONS.find((o) => o.key === s.kind)?.label ?? s.kind
-                          return (
-                            <button
-                              key={`${s.ts_ms}-${s.symbol}-${s.kind}-${i}`}
-                              onClick={() => {
-                                setSelectedSymbol(s.symbol)
-                                setDetailSignal(s)
-                              }}
-                              className="w-full text-left px-3 py-1.5 border-b border-line/30 last:border-b-0 hover:bg-accent/5 flex items-start gap-2 text-xs"
+                      filteredSignals.map((s, i) => {
+                        const t = new Date(s.ts_ms)
+                        const hhmmss = `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}:${String(t.getSeconds()).padStart(2, '0')}`
+                        const sideMeta = signalSideMeta(s.side)
+                        // 策略名与上方「信号配置」勾选项同名（key 与后端 TSignal.kind 一致）
+                        const strategyLabel =
+                          STRATEGY_OPTIONS.find((o) => o.key === s.kind)?.label ?? s.kind
+                        return (
+                          <button
+                            key={`${s.ts_ms}-${s.symbol}-${s.kind}-${i}`}
+                            onClick={() => {
+                              setSelectedSymbol(s.symbol)
+                              setDetailSignal(s)
+                            }}
+                            className={`w-full text-left px-3 py-2 border-b border-l-2 border-line/30 last:border-b-0 flex items-start gap-2 text-xs ${sideMeta.row}`}
+                          >
+                            <span
+                              className={`flex-shrink-0 mt-0.5 w-5 h-5 grid place-items-center rounded border font-mono font-bold text-[11px] ${sideMeta.chip}`}
                             >
-                              <span
-                                className={`flex-shrink-0 mt-0.5 px-1 rounded font-mono font-bold text-[10px] leading-4 ${
-                                  s.side === ''
-                                    ? 'bg-muted/40 text-muted'
-                                    : buy
-                                      ? 'bg-up/10 text-up'
-                                      : 'bg-down/10 text-down'
-                                }`}
-                              >
-                                {s.side === '' ? '·' : buy ? 'B' : 'S'}
+                              {sideMeta.mark}
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="flex items-center gap-1.5 min-w-0">
+                                <span className="font-medium truncate">{s.name || s.symbol}</span>
+                                <span className="ml-auto shrink-0 text-[11px] text-muted font-mono">{hhmmss}</span>
                               </span>
-                              <span className="min-w-0">
-                                <span className="font-medium">{s.name || s.symbol}</span>
-                                <span className="text-muted ml-1.5 font-mono">{hhmmss}</span>
-                                <span className="ml-1.5 px-1 rounded bg-muted/40 text-muted text-[10px]">
-                                  {strategyLabel}
+                              <span className="mt-0.5 flex items-center gap-1.5 flex-wrap">
+                                <span className="font-mono font-semibold text-foreground">
+                                  {formatSignalPrice(s.price)}
                                 </span>
-                                {/* 共振总分（聚合信号才有 score） */}
-                                {typeof s.score === 'number' && s.score > 0 && (
+                                {s.price > 0 && (
                                   <span
-                                    className={`ml-1 px-1 rounded font-mono text-[10px] ${
-                                      s.score >= 80
-                                        ? 'bg-up/10 text-up'
-                                        : 'bg-accent/10 text-accent'
+                                    className={`font-mono text-[10px] ${
+                                      s.change_pct >= 0 ? 'text-bull' : 'text-bear'
                                     }`}
-                                    title={s.kinds?.length ? `共振策略: ${s.kinds.join(', ')}` : '共振总分'}
                                   >
-                                    {Math.round(s.score)}分
+                                    {s.change_pct >= 0 ? '+' : ''}
+                                    {s.change_pct.toFixed(2)}%
                                   </span>
                                 )}
-                                <span className="block text-muted truncate" title={s.detail}>{s.detail}</span>
+                                <span className="px-1 rounded bg-muted/40 text-muted text-[10px]">
+                                  {strategyLabel}
+                                </span>
+                                {/* 买入/卖出 + 共振总分（聚合信号才有 score） */}
+                                <span
+                                  className={`inline-flex items-center gap-1 px-1.5 py-px rounded border font-medium text-[10px] ${sideMeta.chip}`}
+                                  title={s.kinds?.length ? `共振策略: ${s.kinds.join(', ')}` : '共振总分'}
+                                >
+                                  <span>{sideMeta.label}</span>
+                                  {typeof s.score === 'number' && s.score > 0 && (
+                                    <span className="font-mono">{Math.round(s.score)}分</span>
+                                  )}
+                                </span>
                               </span>
-                            </button>
-                          )
-                        })
+                              <span className="mt-0.5 block text-muted truncate" title={s.detail}>
+                                {s.detail}
+                              </span>
+                            </span>
+                          </button>
+                        )
+                      })
                     )}
                   </div>
                 </div>
@@ -936,7 +1073,7 @@ export function PositionTPage() {
                   showIntraday
                   intradayKind={activeSource}
                   height={560}
-                  className="min-w-0"
+                  className="min-w-0 min-h-0 overflow-y-auto"
                   refetchIntervalMs={intradayRefetchMs}
                   tradeMarks={tradeMarks}
                 />
@@ -952,20 +1089,21 @@ export function PositionTPage() {
         )}
       </div>
 
-      {/* 今日信号详情：列表里 detail 一行截断，点击后完整展示判定依据 */}
+      {/* 今日信号详情：列表里 detail 一行截断，点击后完整展示判定依据。
+          固定在左侧，不遮挡右侧分时图（当前信号会在分时图上用紫色高亮）。 */}
       {detailSignal && (
         <div
-          className="fixed inset-0 z-50 grid place-items-center bg-black/60"
-          onClick={() => setDetailSignal(null)}
+          className="fixed left-4 top-20 z-50 w-[320px] max-w-[calc(100vw-32px)] max-h-[calc(100vh-104px)] overflow-y-auto bg-surface border border-border rounded-card p-4 shadow-2xl"
+          aria-label="信号详情"
         >
-          <div
-            className="bg-surface border border-border rounded-card p-5 w-[520px] max-w-[calc(100vw-32px)] shadow-xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between mb-4">
-              <h3 className="text-sm font-medium text-foreground flex items-center gap-2">
-                <BellRing className="h-4 w-4 text-accent" /> 信号详情
-              </h3>
+          <div className="flex items-center justify-between mb-3">
+            <h3 className="text-sm font-medium text-foreground flex items-center gap-2">
+              <BellRing className="h-4 w-4 text-accent" /> 信号详情
+              <span className="inline-flex items-center gap-1 text-[10px] font-normal text-muted">
+                <span className="inline-block w-2 h-2 rounded-full bg-[#8B5CF6]" />
+                分时图已标出
+              </span>
+            </h3>
               <button
                 type="button"
                 onClick={() => setDetailSignal(null)}
@@ -978,17 +1116,13 @@ export function PositionTPage() {
 
             <div className="space-y-3 text-xs">
               <div className="flex items-center gap-2">
-                <span
-                  className={`px-1.5 rounded font-mono font-bold text-[11px] ${
-                    detailSignal.side === 'buy'
-                      ? 'bg-up/10 text-up'
-                      : detailSignal.side === 'sell'
-                        ? 'bg-down/10 text-down'
-                        : 'bg-muted/40 text-muted'
-                  }`}
-                >
-                  {detailSignal.side === 'buy' ? 'B' : detailSignal.side === 'sell' ? 'S' : '·'}
-                </span>
+                {detailSideMeta && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded border font-bold text-[11px] ${detailSideMeta.chip}`}
+                  >
+                    {detailSideMeta.mark} {detailSideMeta.label}
+                  </span>
+                )}
                 <span className="font-medium text-foreground">
                   {detailSignal.name || detailSignal.symbol}
                 </span>
@@ -1065,7 +1199,6 @@ export function PositionTPage() {
                 关闭
               </button>
             </div>
-          </div>
         </div>
       )}
 
