@@ -207,13 +207,15 @@ def evaluate(
         # 理论应相等（同一交易日收盘）。差异 > 20%（超过 A 股单日涨跌幅上限）
         # 说明发生除权除息、日K基准未复权 → MA5 被污染，跳过该标的。
         prev_close = row.get("prev_close")
-        if prev_close and prev_close > 0 and closes[-1] > 0:
-            if abs(float(prev_close) - closes[-1]) / closes[-1] > _XDXR_GAP_THRESHOLD:
-                logger.info(
-                    "overbought_oversold skip %s: possible xdxr (prev_close=%.2f, raw_close=%.2f)",
-                    symbol, float(prev_close), closes[-1],
-                )
-                continue
+        if (
+            prev_close and prev_close > 0 and closes[-1] > 0
+            and abs(float(prev_close) - closes[-1]) / closes[-1] > _XDXR_GAP_THRESHOLD
+        ):
+            logger.info(
+                "overbought_oversold skip %s: possible xdxr (prev_close=%.2f, raw_close=%.2f)",
+                symbol, float(prev_close), closes[-1],
+            )
+            continue
         ma5 = (sum(closes) + float(last)) / 5.0
         if ma5 <= 0:
             continue

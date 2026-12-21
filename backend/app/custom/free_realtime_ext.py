@@ -1023,16 +1023,21 @@ def startup(context: ExtensionContext) -> None:
                     # 会放大噪声造成连环推送。仅 real 链路判断；mock 走虚拟时钟不受影响。
                     if source == "real" and fr_scheduler.is_auction_now():
                         return
+                    # 只评估本模块 enabled 候选（见 filter_oo_candidate_quotes 说明）
+                    enabled = set(fr_config.list_overbought_enabled_symbols())
+                    eval_df = filter_oo_candidate_quotes(df, enabled)
+                    if eval_df.is_empty():
+                        return
                     try:
                         repo = _get_repo_from_app()
                     except Exception:
                         return
-                    sigs = overbought_oversold.evaluate(df, repo)
-                    # 本轮成功报价标的集合：供推送层区分「有报价但条件解除」与
-                    # 「漏数据/停牌（条件未知）」，后者须保留闸门 active 状态。
+                    sigs = overbought_oversold.evaluate(eval_df, repo)
+                    # 本轮成功报价标的集合：只统计候选池，用于推送层识别条件解除。
+                    # 用全市场 df 会把 15 只票都登记为「已报价」，污染闸门解除口径。
                     try:
                         quoted = {
-                            str(s).strip().upper() for s in df["symbol"].to_list() if s
+                            str(s).strip().upper() for s in eval_df["symbol"].to_list() if s
                         }
                     except Exception:
                         quoted = set()
@@ -1060,6 +1065,23 @@ def startup(context: ExtensionContext) -> None:
         oo_report.auto_start_report_scheduler()
     except Exception as e:
         logger.warning("free_realtime scheduler auto-start failed: %s", e)
+
+
+def filter_oo_candidate_quotes(df, enabled: set[str]):
+    """把调度器的全市场行情 df 收敛到超买超卖模块 enabled 候选池。
+
+    调度器把 持仓T + 自选股 + 超买超卖 三池合并成一个全市场 df 传给每个
+    module callback。不过滤则持仓T/自选股的票会用全局默认阈值一起评估推送
+    （用户实测：只启用 2 个候选却推了 15 只票）。页面接口 get_signals 同样
+    只取 enabled 候选，两边口径必须一致。
+    """
+    if not enabled:
+        return df.clear()
+    try:
+        return df.filter(df["symbol"].is_in(list(enabled)))
+    except Exception:
+        # df 结构异常时保守返回空，避免污染推送闸门
+        return df.clear()
 
 
 def _get_repo_from_app():

@@ -128,3 +128,50 @@ class TestPushCrossDay:
             )
         # 跨日后 last_fire 被重置为今日时间
         assert ext._oo_push_gate._day == "2026-12-20"
+
+
+class TestCandidateFilter:
+    """回调只评估本模块 enabled 候选，不推持仓T/自选股流入的票。
+
+    用户实测 bug：页面只启用 2 个 ETF 候选，飞书却推了 15 只 A 股。
+    根因是调度器把三池合并的全市场 df 直接丢给 evaluate。
+    """
+
+    def test_filters_to_enabled_symbols(self):
+        import polars as pl
+        from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+
+        rows = [
+            {"symbol": "300308.SZ", "last_price": 100.0},
+            {"symbol": "600000.SH", "last_price": 10.0},  # 持仓T流入
+            {"symbol": "000001.SZ", "last_price": 12.0},  # 自选股流入
+        ]
+        df = pl.DataFrame(rows, schema=FREE_REALTIME_SCHEMA)
+        out = ext.filter_oo_candidate_quotes(df, {"300308.SZ"})
+        assert out["symbol"].to_list() == ["300308.SZ"]
+
+    def test_empty_enabled_returns_empty(self):
+        import polars as pl
+        from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+
+        df = pl.DataFrame(
+            [{"symbol": "300308.SZ", "last_price": 100.0}],
+            schema=FREE_REALTIME_SCHEMA,
+        )
+        out = ext.filter_oo_candidate_quotes(df, set())
+        assert out.is_empty()
+
+    def test_multiple_enabled_kept(self):
+        import polars as pl
+        from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+
+        df = pl.DataFrame(
+            [
+                {"symbol": "300308.SZ", "last_price": 100.0},
+                {"symbol": "600000.SH", "last_price": 10.0},
+                {"symbol": "300757.SZ", "last_price": 50.0},
+            ],
+            schema=FREE_REALTIME_SCHEMA,
+        )
+        out = ext.filter_oo_candidate_quotes(df, {"300308.SZ", "300757.SZ"})
+        assert set(out["symbol"].to_list()) == {"300308.SZ", "300757.SZ"}
