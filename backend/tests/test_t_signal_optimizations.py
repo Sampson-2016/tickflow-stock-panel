@@ -230,6 +230,75 @@ class TestScoreAndGate:
         sides = sorted(s.side for s in out)
         assert sides == ["buy", "sell"]
 
+    def test_virtual_time_drives_cooldown_and_day(self, fresh_module, monkeypatch):
+        """mock 加速回放传入虚拟 now_ms: 冷却/闸门时间/交易日都按行情时间算。"""
+        mod, poller = self._poller(fresh_module, monkeypatch, cooldown=90)
+        cfg = {
+            **mod.load_config(),
+            "cooldown_seconds": 90,
+            "min_symbol_interval_sec": 0,
+            "max_daily_signals_per_symbol": 0,
+            "symbol_overrides": {},
+        }
+        t0 = int(datetime(2026, 12, 21, 10, 0, 0).timestamp() * 1000)
+        captured: dict = {}
+        real_feed = poller._gate.feed
+
+        def spy_feed(key, cond, level=0, now=None, min_refire_sec=60.0, day=None):
+            captured.update(day=day, now=now)
+            return real_feed(key, cond, level=level, now=now,
+                             min_refire_sec=min_refire_sec, day=day)
+
+        monkeypatch.setattr(poller._gate, "feed", spy_feed)
+        first = _sig(mod, kind="price_change", side="buy", score=70.0, ts_ms=t0)
+        assert len(poller._score_and_gate([first], cfg, now_ms=t0)) == 1
+        assert captured["day"] == "2026-12-21"
+        assert captured["now"] == pytest.approx(t0 / 1000.0)
+
+        # 解触后 30s 再入 < 90s 冷却 → 拦下
+        poller._score_and_gate([], cfg, now_ms=t0 + 10_000)
+        blocked = _sig(mod, kind="price_change", side="buy", score=70.0, ts_ms=t0 + 30_000)
+        assert poller._score_and_gate([blocked], cfg, now_ms=t0 + 30_000) == []
+        # 冷却期内被拦时闸门会保留 active, 先解触再在 >90s 处重入 → 放行
+        poller._score_and_gate([], cfg, now_ms=t0 + 60_000)
+        later = _sig(mod, kind="price_change", side="buy", score=70.0, ts_ms=t0 + 100_000)
+        assert len(poller._score_and_gate([later], cfg, now_ms=t0 + 100_000)) == 1
+
+    def test_virtual_time_drives_min_interval_and_daily_budget(
+        self, fresh_module, monkeypatch
+    ):
+        mod, poller = self._poller(fresh_module, monkeypatch, cooldown=0)
+        cfg = {
+            **mod.load_config(),
+            "cooldown_seconds": 0,
+            "min_symbol_interval_sec": 180,
+            "max_daily_signals_per_symbol": 0,
+            "symbol_overrides": {},
+        }
+        t0 = int(datetime(2026, 12, 21, 10, 0, 0).timestamp() * 1000)
+        buy = _sig(mod, kind="price_change", side="buy", score=70.0, ts_ms=t0)
+        assert len(poller._score_and_gate([buy], cfg, now_ms=t0)) == 1
+        sell_soon = _sig(mod, kind="price_change", side="sell", score=70.0,
+                         change_pct=-3.5, ts_ms=t0 + 60_000)
+        assert poller._score_and_gate([sell_soon], cfg, now_ms=t0 + 60_000) == []
+        sell_later = _sig(mod, kind="price_change", side="sell", score=70.0,
+                          change_pct=-3.5, ts_ms=t0 + 200_000)
+        assert len(poller._score_and_gate([sell_later], cfg, now_ms=t0 + 200_000)) == 1
+
+        # 日预算按虚拟时间归属交易日; 次日重新计量
+        p2 = mod.TSignalPoller()
+        budget_cfg = {
+            **cfg,
+            "min_symbol_interval_sec": 0,
+            "max_daily_signals_per_symbol": 1,
+        }
+        assert len(p2._score_and_gate([buy], budget_cfg, now_ms=t0)) == 1
+        assert p2._score_and_gate([sell_soon], budget_cfg, now_ms=t0 + 60_000) == []
+        next_day = _sig(mod, kind="price_change", side="buy", score=70.0,
+                        ts_ms=t0 + 86_400_000)
+        assert len(p2._score_and_gate([next_day], budget_cfg,
+                                      now_ms=t0 + 86_400_000)) == 1
+
     def test_gate_day_param_passed(self, fresh_module, monkeypatch):
         """闸门 feed 必须携带交易日 (跨日复位由 SignalGate 完成)。"""
         mod, poller = self._poller(fresh_module, monkeypatch)
@@ -1014,6 +1083,33 @@ class TestSymbolSessionTime:
         assert len(sigs) == 1
         assert sigs[0].kind == mod.KIND_PRICE
         assert sigs[0].symbol == "02513.HK"
+
+
+    def test_hk_default_strategies_emit_grid_and_vwap_revert(self):
+        """港股默认配置应评估网格/VWAP 等共用策略, 仍跳过盘口与量比。"""
+        from app.custom import easyquotation_t_signal as mod
+
+        ev = mod.SignalEvaluator()
+        now_ms = int(datetime(2026, 12, 21, 10, 5, 0).timestamp() * 1000)
+        quotes = {"02513.HK": {
+            "name": "智谱",
+            "now": 500.0,
+            "close": 520.0,
+            "open": 520.0,
+            "high": 521.0,
+            "low": 499.0,
+            "volume": 1000.0,
+            "amount": 51_500_000.0,  # vwap=515, 现价偏离 -2.9%
+            "bid1_volume": 900.0,
+            "ask1_volume": 100.0,
+        }}
+        sigs = ev.evaluate(quotes, {**mod.DEFAULT_CONFIG, "symbol_overrides": {}},
+                           now_ms=now_ms, context=False)
+        kinds = {s.kind for s in sigs if s.symbol == "02513.HK"}
+        assert mod.KIND_GRID in kinds
+        assert mod.KIND_VWAP_REVERT in kinds
+        assert mod.KIND_VOLUME not in kinds
+        assert mod.KIND_BIG_ORDER not in kinds
 
 
 class TestMockNamesAndPushTitle:

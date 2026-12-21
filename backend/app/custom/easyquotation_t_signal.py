@@ -735,14 +735,17 @@ class SignalEvaluator:
             strategies = set(STRATEGY_KINDS) if raw_strategies is None else set(raw_strategies)
             name = str(raw.get("name") or symbol)
 
-            # 按市场分流: A 股走全部策略, 港股仅涨跌幅 (无盘口/无 turnover)
+            # 按市场分流: A 股/港股共用价格与分钟 bar 策略; 港股跳过盘口与量比
             if is_a_stock(symbol):
                 self._evaluate_a_stock(
                     symbol, raw, name, price_th, vol_th, imb_th, strategies, now_ms, signals,
                     cfg=scfg, context=context,
                 )
-            elif is_hk_stock(symbol) and KIND_PRICE in strategies:
-                self._evaluate_hk(symbol, raw, name, price_th, now_ms, signals)
+            elif is_hk_stock(symbol):
+                self._evaluate_hk(
+                    symbol, raw, name, price_th, strategies, now_ms, signals,
+                    cfg=scfg, context=context,
+                )
             # 其他市场直接跳过
 
         return signals
@@ -1296,15 +1299,17 @@ class SignalEvaluator:
         raw: dict[str, Any],
         name: str,
         price_th: float,
+        strategies: set[str],
         now_ms: int,
         signals: list[TSignal],
+        cfg: dict[str, Any] | None = None,
+        context: bool = True,
     ) -> None:
-        """港股: 仅评估涨跌幅阈值。
+        """港股评估: 涨跌幅 + 价格/分钟 bar 类策略 (与 A 股共用实现)。
 
         字段: price / lastPrice (腾讯 hkquote; 均为字符串), 兼容统一行情
         schema 的 now / prev_close (mock 与调度器标准化链路使用这套键)。
-        无 bid/ask: 买卖盘规则跳过。
-        无 volume turnover: 量比规则跳过 (港股 amount 跨日波动剧烈, 量比无意义)。
+        无 bid/ask: 盘口失衡跳过; 量比口径不适用港股 (amount 跨日波动剧烈) 跳过。
         """
         self._maybe_reset_day(symbol, self._day_of(now_ms))
         price = self._safe_float(raw.get("price"))
@@ -1319,8 +1324,11 @@ class SignalEvaluator:
             return
 
         change_pct = (price - prev_close) / prev_close * 100.0
+        norm = dict(raw)
+        norm["now"] = price
+        norm["prev_close"] = prev_close
 
-        if abs(change_pct) >= price_th:
+        if KIND_PRICE in strategies and abs(change_pct) >= price_th:
             direction = "上涨" if change_pct > 0 else "下跌"
             signals.append(TSignal(
                 kind=KIND_PRICE,
@@ -1335,6 +1343,18 @@ class SignalEvaluator:
                 side="sell" if change_pct > 0 else "buy",
                 score=_clamp(abs(change_pct) / price_th * 60.0),
             ))
+
+        self._evaluate_t_strategies(
+            symbol, norm, name, price, prev_close, change_pct, strategies, now_ms, signals
+        )
+        self._evaluate_extra_strategies(
+            symbol, norm, name, price, prev_close, change_pct, strategies, now_ms, signals
+        )
+        if context:
+            self._apply_context(symbol, now_ms, {
+                "regime_filter": bool((cfg or {}).get("regime_filter", True)),
+                "session_weight": bool((cfg or {}).get("session_weight", True)),
+            }, signals, self._current_vwap(norm))
 
 
 # ================================================================
@@ -2337,7 +2357,7 @@ class TSignalPoller:
         signals = self._evaluator.evaluate(quotes, cfg, now_ms)
 
         # 共振打分 + 边沿闸门过滤 + 落盘 + 计数 + 胜率登记
-        accepted = self._score_and_gate(signals, cfg)
+        accepted = self._score_and_gate(signals, cfg, now_ms=now_ms)
 
         # 今日计数
         self._count_signals(len(accepted))
@@ -2430,7 +2450,7 @@ class TSignalPoller:
             for s in signals:
                 s.source = source
         # 共振打分 + 边沿闸门过滤 + 落盘 + 计数 + 胜率登记
-        accepted = self._score_and_gate(signals, cfg)
+        accepted = self._score_and_gate(signals, cfg, now_ms=now_ms)
 
         # 今日计数
         self._count_signals(len(accepted))
@@ -2442,7 +2462,12 @@ class TSignalPoller:
         if source == "real":
             self._outcomes.settle(self._intraday, now_ms)
 
-    def _score_and_gate(self, signals: list[TSignal], cfg: dict[str, Any]) -> list[TSignal]:
+    def _score_and_gate(
+        self,
+        signals: list[TSignal],
+        cfg: dict[str, Any],
+        now_ms: int | None = None,
+    ) -> list[TSignal]:
         """共振打分 + 边沿触发的推送闸门。
 
         共振聚合 (按 symbol+side 分组):
@@ -2459,7 +2484,10 @@ class TSignalPoller:
 
         自适应降权: 候选打分先乘 OutcomeTracker.weight (胜率过低的标的×策略组合静默化)。
         """
-        day = datetime.now().strftime("%Y-%m-%d")
+        # mock 回放加速时虚拟时间跳跃很快; 冷却/间隔/预算必须用传入的
+        # 行情时间戳, 否则挂钟只走了几秒, 后续信号会被 90s/180s 冷却吞掉。
+        ref_ms = int(now_ms) if now_ms is not None else int(time.time() * 1000)
+        day = datetime.fromtimestamp(ref_ms / 1000).strftime("%Y-%m-%d")
         scfg_cache: dict[str, dict[str, Any]] = {}
 
         def scfg_for(sym: str) -> dict[str, Any]:
@@ -2509,7 +2537,7 @@ class TSignalPoller:
         # 同标的跨方向最小间隔 + 日预算: 闸门 key 是 (symbol,kind,side),
         # 买卖两向互不设防 — 震荡行情会几分钟内买卖来回打脸, 高频信号
         # 也覆盖不了做 T 成本, 在闸门前按标的维度再过滤一层
-        now_t = time.time()
+        now_t = ref_ms / 1000.0
         # 已在闸门 active 里的 key 是「条件持续/恶化升级」的重报, 不算打脸,
         # 跳过间隔检查 (升级本身有档位门槛, 自限频); 只挡新条件的翻转
         active_keys = set(self._gate.snapshot()["active"].keys())
@@ -2547,7 +2575,7 @@ class TSignalPoller:
                 level = int(abs(s.change_pct) / threshold)
             else:
                 level = s.gate_level
-            if self._gate.feed(key, True, level=level, min_refire_sec=cooldown, day=day):
+            if self._gate.feed(key, True, level=level, now=now_t, min_refire_sec=cooldown, day=day):
                 accepted.append(s)
                 self._last_symbol_fire[s.symbol] = now_t
                 self._symbol_day_budget[f"{day}|{s.symbol}"] = (
@@ -2577,10 +2605,11 @@ class TSignalPoller:
         self._gate.restore(snapshot)
         # 跨方向间隔 + 日预算也要同步撤销: 否则回滚后的重试会被
         # 刚登记的 last_symbol_fire 挡住 min_interval 秒, 等于白回滚
-        day = datetime.now().strftime("%Y-%m-%d")
         for s in accepted:
             if self._last_symbol_fire.get(s.symbol) is not None:
                 self._last_symbol_fire.pop(s.symbol, None)
+            # 回滚日期与放行时同一口径 (虚拟时间交易的预算 key 不能按挂钟回滚)
+            day = datetime.fromtimestamp(s.ts_ms / 1000).strftime("%Y-%m-%d")
             bkey = f"{day}|{s.symbol}"
             if bkey in self._symbol_day_budget:
                 self._symbol_day_budget[bkey] -= 1
