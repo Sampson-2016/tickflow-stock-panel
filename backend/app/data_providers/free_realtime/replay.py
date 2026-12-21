@@ -42,6 +42,8 @@ _RAW_CACHE_TTL = 900.0
 # 可用日期列表内存缓存: symbol -> (expire_ts, dates)
 _dates_cache: dict[str, tuple] = {}
 _DATES_CACHE_TTL = 3600.0
+# 可用日期列表磁盘缓存 TTL (重启后也尽量避免重复拉取日期列表)
+_DATES_META_TTL = 12 * 3600.0
 
 
 def _cache_dir() -> Path:
@@ -198,26 +200,94 @@ def parse_sina_kline(rows: list[dict], date_str: str, span_min: int) -> dict:
 # ── 对外接口 ────────────────────────────────────────────────
 
 
+def _dates_meta_path(symbol: str) -> Path:
+    return _cache_dir() / f"_dates_{symbol}.json"
+
+
+def _cached_bar_dates(symbol: str) -> list[str]:
+    """扫描本地 replay_cache，返回该标的已缓存分钟线的交易日 (降序)。"""
+    prefix = f"{symbol}_"
+    dates: set[str] = set()
+    try:
+        for path in _cache_dir().iterdir():
+            if not path.is_file() or not path.name.endswith(".json"):
+                continue
+            if path.name.startswith("_dates_") or not path.name.startswith(prefix):
+                continue
+            date_str = path.name[len(prefix):-5]
+            try:
+                datetime.strptime(date_str, "%Y-%m-%d")
+            except ValueError:
+                continue
+            dates.add(date_str)
+    except OSError:
+        return []
+    return sorted(dates, reverse=True)
+
+
+def _read_dates_meta(symbol: str) -> tuple[float, list[str]] | None:
+    try:
+        raw = json.loads(_dates_meta_path(symbol).read_text(encoding="utf-8"))
+        dates = [str(d) for d in raw.get("dates") or []]
+        return float(raw.get("updated_at") or 0.0), dates
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+
+
+def _write_dates_meta(symbol: str, dates: list[str], now_ts: float) -> None:
+    try:
+        _dates_meta_path(symbol).write_text(
+            json.dumps({"updated_at": now_ts, "dates": dates}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except OSError as e:
+        logger.debug("replay dates cache write failed: %s", e)
+
+
+def _merge_dates(*groups: list[str]) -> list[str]:
+    merged: set[str] = set()
+    for dates in groups:
+        merged.update(dates)
+    return sorted(merged, reverse=True)
+
+
 def list_replay_dates(symbol: str) -> list[str]:
-    """该标的最近可回放的交易日列表 (降序, 约 50 个交易日; 腾讯 m15 窗口)。"""
+    """该标的最近可回放的交易日列表 (降序, 约 50 个交易日; 腾讯 m15 窗口)。
+
+    优先使用内存/磁盘日期缓存与本地已缓存分钟线日期；仅在日期列表缓存
+    过期或缺失时才访问外部源，外部源失败时回退到本地已有日期。
+    """
     now_ts = datetime.now().timestamp()
     cached = _dates_cache.get(symbol)
     if cached and now_ts < cached[0]:
         return list(cached[1])
+    local_dates = _cached_bar_dates(symbol)
+    meta = _read_dates_meta(symbol)
+    if meta is not None and now_ts - meta[0] < _DATES_META_TTL:
+        dates = _merge_dates(meta[1], local_dates)
+        if dates:
+            _dates_cache[symbol] = (now_ts + _DATES_CACHE_TTL, dates)
+            return dates
     try:
         raw = _tencent_mkline(symbol, "m15", 800)
     except Exception as e:
         logger.warning("replay dates fetch failed for %s: %s", symbol, e)
-        return []
-    dates: list[str] = []
+        fallback = _merge_dates(meta[1] if meta else [], local_dates)
+        if fallback:
+            _dates_cache[symbol] = (now_ts + _DATES_CACHE_TTL, fallback)
+        return fallback
+    network_dates: list[str] = []
     for b in raw:
         d = str(b[0])[:8]
         if len(d) == 8:
             d = f"{d[:4]}-{d[4:6]}-{d[6:]}"
-            if d not in dates:
-                dates.append(d)
-    dates.sort(reverse=True)
+            if d not in network_dates:
+                network_dates.append(d)
+    network_dates.sort(reverse=True)
+    dates = _merge_dates(network_dates, local_dates)
     _dates_cache[symbol] = (now_ts + _DATES_CACHE_TTL, dates)
+    if dates:
+        _write_dates_meta(symbol, dates, now_ts)
     return dates
 
 

@@ -3755,10 +3755,18 @@ export const api = {  health: () => request<{ status: string; version: string; m
       `/api/free-realtime/test/mock/replay-days?symbol=${encodeURIComponent(symbol)}`,
     ),
   freeRealtimeTestClear: (kind: 'real' | 'mock') =>
-    request<{ ok: boolean; removed: number; kind: string }>(
+    request<{ ok: boolean; removed: number; kind: string; t_signal?: Record<string, number> }>(
       `/api/free-realtime/test/clear?kind=${kind}`,
       { method: 'POST' },
     ),
+  freeRealtimeTestMockReset: () =>
+    request<{
+      ok: boolean
+      removed: number
+      t_signal: Record<string, number>
+      overbought_gate_reset: boolean
+      replay_cache_preserved: boolean
+    }>('/api/free-realtime/test/mock/reset', { method: 'POST' }),
   freeRealtimeTestCollectSymbols: () =>
     request<{
       symbols: string[]

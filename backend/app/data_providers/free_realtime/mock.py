@@ -126,7 +126,7 @@ class MockProvider(FreeRealtimeProvider):
             "fail_rate": 0.0,                    # 0~1 概率性失败
             "seed": 42,                          # 确定性
             "interval_seconds": 1.0,             # 基础间隔（PR4 加速用）
-            "acceleration": 1,                   # 1/3/10/30/60/120
+            "acceleration": 1,                   # 1/3/10/30/60/120/300/600
             "start_time": "09:15",              # 虚拟时钟起点（可选）
         }
     """
@@ -163,6 +163,10 @@ class MockProvider(FreeRealtimeProvider):
         self._replay_days.clear()
         self._fail_remaining = 0
         self._init_mock_clock()
+
+    def clear_replay_memory(self) -> None:
+        """仅清空内存回放引用; 磁盘 replay_cache 原始分钟线保留。"""
+        self._replay_days.clear()
 
     def set_tick_interval(self, seconds: float) -> None:
         """仅更新 tick 间隔（虚拟时钟推进步长），不重置价格序列与 RNG。

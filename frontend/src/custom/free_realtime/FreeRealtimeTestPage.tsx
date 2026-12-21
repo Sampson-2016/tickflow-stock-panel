@@ -125,16 +125,35 @@ export function FreeRealtimeTestPage() {
     mutationFn: freeRealtimeApi.testRealStop,
     onSuccess: () => qc.invalidateQueries({ queryKey: FR_TEST_STATUS_KEY }),
   })
+  function invalidateMockDerivedQueries() {
+    // 刷新状态（tick_count/last_tick_ms 归零）+ 分时预览（曲线清空）
+    // 不能只 invalidate 测试页 status，分时图用的是 StockIntradayChart 的独立 query
+    // （['free-realtime', 'intraday', symbol, kind]），必须用前缀匹配清掉所有 intraday 缓存
+    qc.invalidateQueries({ queryKey: FR_TEST_STATUS_KEY })
+    qc.invalidateQueries({ queryKey: ['free-realtime', 'intraday'] })
+    qc.invalidateQueries({ queryKey: ['t-signal', 'signals'] })
+    qc.invalidateQueries({ queryKey: ['t-signal', 'stats'] })
+    qc.invalidateQueries({ queryKey: ['free-realtime-overbought', 'signals'] })
+  }
   const clearMut = useMutation({
     mutationFn: (kind: 'real' | 'mock') => freeRealtimeApi.testClear(kind),
     onSuccess: (r) => {
       toast(`已清空 ${r.kind} 落盘 (${r.removed} 项)`, 'success')
-      // 刷新状态（tick_count/last_tick_ms 归零）+ 分时预览（曲线清空）
-      // 不能只 invalidate 测试页 status，分时图用的是 StockIntradayChart 的独立 query
-      // （['free-realtime', 'intraday', symbol, kind]），必须用前缀匹配清掉所有 intraday 缓存
-      qc.invalidateQueries({ queryKey: FR_TEST_STATUS_KEY })
-      qc.invalidateQueries({ queryKey: ['free-realtime', 'intraday'] })
+      if (r.kind === 'mock') {
+        invalidateMockDerivedQueries()
+      } else {
+        qc.invalidateQueries({ queryKey: FR_TEST_STATUS_KEY })
+        qc.invalidateQueries({ queryKey: ['free-realtime', 'intraday'] })
+      }
     },
+  })
+  const resetReplayMut = useMutation({
+    mutationFn: freeRealtimeApi.testMockReset,
+    onSuccess: (r) => {
+      toast(`已重置回放状态 (清理 ${r.removed} 项)，分钟线缓存已保留`, 'success')
+      invalidateMockDerivedQueries()
+    },
+    onError: (e: Error) => toast(e.message, 'error'),
   })
   const wechatRawMut = useMutation({
     mutationFn: () => freeRealtimeApi.testWechatSend(false),
@@ -315,6 +334,9 @@ export function FreeRealtimeTestPage() {
               <p className="mt-1 text-xs text-muted-foreground/70">
                 切换模式/日期需先停止 mock；盘口买卖失衡策略在回放模式下不产生信号（真实分钟线无盘口）。
               </p>
+              <p className="mt-1 text-xs text-muted-foreground/70">
+                真实分钟 K 线按「标的 + 日期」缓存在本地；「重置回放(保留缓存)」只清理回放产生的分时引用及持仓T/超买超卖信号，下次启动优先复用缓存，仅在缺失时重新抓取。
+              </p>
             </div>
           )}
 
@@ -339,7 +361,7 @@ export function FreeRealtimeTestPage() {
             <span className="text-sm text-muted-foreground">
               mock 时间起点
               <span className="ml-1 text-xs text-muted-foreground/70">
-                从该时刻按倍率节奏生成 tick（1x 即真实交易节奏，画完整天约 5.25 小时）
+                从该时刻按倍率节奏生成 tick（1x 即真实交易节奏，画完整天约 5.25 小时；最高 600x）
               </span>
             </span>
             <div className="mt-1 flex flex-wrap gap-2">
@@ -377,6 +399,18 @@ export function FreeRealtimeTestPage() {
               onClick={() => clearMut.mutate('mock')}
             >
               <Trash2 className="size-4" /> 清空 mock 落盘
+            </button>
+            <button
+              className={BTN_SECONDARY}
+              onClick={() => resetReplayMut.mutate()}
+              disabled={resetReplayMut.isPending || !!status?.mock_running}
+              title={
+                status?.mock_running
+                  ? '请先停止 mock'
+                  : '清空 mock 分时引用、持仓T/超买超卖信号与闸门；保留已抓取的真实分钟K线缓存'
+              }
+            >
+              <RefreshCcw className="size-4" /> 重置回放(保留缓存)
             </button>
           </div>
 

@@ -455,7 +455,9 @@ _test_state: dict[str, Any] = {
     "real_tick_count": 0,
 }
 # 加速倍率白名单
-_ACCELERATIONS = (1, 3, 10, 30, 60, 120)
+_ACCELERATIONS = (1, 3, 10, 30, 60, 120, 300, 600)
+# 流式 mock 最小睡眠间隔 (600x/6s 间隔时约 100 tick/s)
+_MIN_MOCK_SLEEP_SEC = 0.01
 # mock 虚拟时钟起点白名单（"09:15" 早盘集合竞价起 / "10:30" 等其他交易时段点）
 _ALLOWED_START_TIMES = ("09:15", "09:30", "10:30", "11:00", "13:00", "14:00")
 
@@ -497,7 +499,8 @@ def get_mock_config() -> dict:
 def get_replay_days(symbol: str) -> dict:
     """真实分时回放: 返回该标的最近可回放的交易日列表（降序）。
 
-    数据源为东财 1 分钟 K 线（约最近 30 个交易日），结果服务端缓存 1 小时。
+    数据源为腾讯分钟 K 线，结果优先复用内存/磁盘日期缓存与本地已抓取的
+    replay_cache 分钟线日期，仅在缓存缺失时访问外部源。
     拉取失败返回 error 字段，前端展示提示。
     """
     from app.data_providers.free_realtime.replay import list_replay_dates
@@ -740,36 +743,74 @@ def test_status() -> dict:
         }
 
 
+def _clear_mock_replay_runtime() -> tuple[int, dict[str, int]]:
+    """清空 mock 回放产生运行时引用与信号状态, 保留 replay_cache 原始分钟线。"""
+    scheduler = fr_scheduler.FreeRealtimeScheduler.get_instance()
+    removed = scheduler.store().clear_kind("mock")
+    with _test_state["lock"]:
+        _test_state["mock_tick_count"] = 0
+        _test_state["last_tick_ms"] = 0.0
+    # 联动清理持仓T的 mock 测试数据 (懒加载避免模块级循环导入; 失败不阻塞主清空)
+    t_signal_cleaned: dict[str, int] = {}
+    try:
+        from app.custom.easyquotation_t_signal import POLLER as T_SIGNAL_POLLER
+
+        t_signal_cleaned = T_SIGNAL_POLLER.clear_mock_test_data()
+    except Exception as e:  # pragma: no cover - 防御: 清理联动不应拖垮测试页
+        logger.warning("clear mock: 持仓T测试数据清理失败: %s", e)
+    # 释放 MockProvider 内存中的回放日引用，下次启动从磁盘 replay_cache 重新加载
+    try:
+        from app.data_providers.free_realtime.registry import get_provider
+
+        provider = get_provider("mock")
+        clear_fn = getattr(provider, "clear_replay_memory", None)
+        if callable(clear_fn):
+            clear_fn()
+    except Exception as e:  # pragma: no cover - 防御
+        logger.debug("clear mock: MockProvider 回放内存清理失败: %s", e)
+    # 超买超卖推送闸门复位，否则同日重跑时残留 active 会吞掉首报
+    try:
+        _oo_push_gate.reset()
+    except Exception as e:  # pragma: no cover - 防御
+        logger.warning("clear mock: 超买超卖闸门复位失败: %s", e)
+    return removed, t_signal_cleaned
+
+
+@test_router.post("/mock/reset")
+def reset_mock_replay() -> dict:
+    """重置回放状态: 清空 mock 分时引用、持仓T/超买超卖信号与闸门，保留分钟线缓存。"""
+    with _test_state["lock"]:
+        if _test_state["mock_running"]:
+            raise HTTPException(status_code=400, detail="mock 运行中，请先停止")
+    removed, t_signal_cleaned = _clear_mock_replay_runtime()
+    return {
+        "ok": True,
+        "removed": removed,
+        "t_signal": t_signal_cleaned,
+        "overbought_gate_reset": True,
+        "replay_cache_preserved": True,
+    }
+
+
 @test_router.post("/clear")
 def clear_storage(kind: str = "real") -> dict:
     """一键清空指定 kind 的所有落盘 + 内存窗口 + 测试状态计数。
 
-    kind=mock 时联动清理持仓T的 mock 测试数据 (source=mock 的信号/胜率落盘、
-    闸门与评估器状态、内存分钟 bar), 否则重跑 mock 时旧信号仍在列表里、
-    同日首报会被残留闸门吞掉。
+    kind=mock 时联动清理持仓T/超买超卖信号状态与 MockProvider 内存回放引用，
+    但不删除 user_data/replay_cache 中已抓取的真实分钟线，下次启动可直接复用。
     """
     if kind not in ("real", "mock"):
         raise HTTPException(status_code=400, detail="kind must be real/mock")
-    scheduler = fr_scheduler.FreeRealtimeScheduler.get_instance()
-    removed = scheduler.store().clear_kind(kind)
-    # 同步清空测试页状态：对应 kind 的 tick_count 归零 + last_tick_ms 归零
-    # 否则前端 status query 仍返回旧值，用户看到「tick 数量不为 0」
-    with _test_state["lock"]:
-        if kind == "mock":
-            _test_state["mock_tick_count"] = 0
-        else:
-            _test_state["real_tick_count"] = 0
-        # mock 和 real 共用 last_tick_ms 字段；清空任一 kind 都归零更直观
-        _test_state["last_tick_ms"] = 0.0
-    # 联动清理持仓T的 mock 测试数据 (懒加载避免模块级循环导入; 失败不阻塞主清空)
-    t_signal_cleaned: dict[str, int] = {}
     if kind == "mock":
-        try:
-            from app.custom.easyquotation_t_signal import POLLER as T_SIGNAL_POLLER
-
-            t_signal_cleaned = T_SIGNAL_POLLER.clear_mock_test_data()
-        except Exception as e:  # pragma: no cover - 防御: 清理联动不应拖垮测试页
-            logger.warning("clear mock: 持仓T测试数据清理失败: %s", e)
+        removed, t_signal_cleaned = _clear_mock_replay_runtime()
+    else:
+        scheduler = fr_scheduler.FreeRealtimeScheduler.get_instance()
+        removed = scheduler.store().clear_kind("real")
+        # 同步清空测试页状态：real tick_count 归零 + last_tick_ms 归零
+        with _test_state["lock"]:
+            _test_state["real_tick_count"] = 0
+            _test_state["last_tick_ms"] = 0.0
+        t_signal_cleaned = {}
     return {"ok": True, "removed": removed, "kind": kind, "t_signal": t_signal_cleaned}
 
 
@@ -953,14 +994,15 @@ def _mock_loop() -> None:
         # 真实睡眠间隔 = interval_sec / acceleration
         # interval_sec 与真实循环查询同口径（用户在「A股免费实时行情」配置面板设置）
         accel = max(1, int(cfg.get("acceleration", 1)))
-        sleep_sec = max(0.05, interval_sec / accel)
+        sleep_sec = max(_MIN_MOCK_SLEEP_SEC, interval_sec / accel)
         slept = 0.0
+        step = min(0.05, sleep_sec)
         while slept < sleep_sec:
             with _test_state["lock"]:
                 if not _test_state["mock_running"]:
                     break
-            time.sleep(0.05)
-            slept += 0.05
+            time.sleep(step)
+            slept += step
 
 
 def _real_loop() -> None:

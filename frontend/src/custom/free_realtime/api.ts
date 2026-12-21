@@ -47,6 +47,7 @@ export const freeRealtimeApi = {
   testStatus: api.freeRealtimeTestStatus,
   testReplayDays: api.freeRealtimeTestReplayDays,
   testClear: api.freeRealtimeTestClear,
+  testMockReset: api.freeRealtimeTestMockReset,
   testCollectSymbols: api.freeRealtimeTestCollectSymbols,
   testWechatSend: (useAi: boolean) => api.wechatMonitorCheck(useAi),
 }
@@ -70,7 +71,7 @@ export const MODULE_LABELS = {
   watchlist: '自选股',
 } as const
 
-export const ACCELERATIONS = [1, 3, 10, 30, 60, 120] as const
+export const ACCELERATIONS = [1, 3, 10, 30, 60, 120, 300, 600] as const
 
 // 共享样式（与项目 easyquotation_t_signal 同口径，避免暗色主题看不清）
 export const INPUT_CLS =

@@ -1,7 +1,9 @@
 """Tests for /api/free-realtime/test/* test page endpoints."""
 from __future__ import annotations
 
+import json
 import time
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -52,6 +54,7 @@ class TestMockConfig:
         assert "accelerations" in data
         assert 1 in data["accelerations"]
         assert 120 in data["accelerations"]
+        assert 600 in data["accelerations"]
 
     def test_put_updates(self, client):
         resp = client.put(
@@ -63,6 +66,14 @@ class TestMockConfig:
         assert cfg["volatility_pct"] == 0.05
         assert cfg["seed"] == 7
         assert cfg["acceleration"] == 10
+
+    def test_put_supports_higher_acceleration(self, client):
+        resp = client.put(
+            "/api/free-realtime/test/mock/config",
+            json={"acceleration": 600},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["config"]["acceleration"] == 600
 
     def test_invalid_acceleration_rejected(self, client):
         resp = client.put(
@@ -145,6 +156,69 @@ class TestClearStorage:
         resp = client.post("/api/free-realtime/test/clear?kind=real")
         assert resp.status_code == 200
         assert "removed" in resp.json()
+
+
+class TestMockReset:
+    def test_reset_clears_runtime_and_preserves_replay_cache(
+        self, client, tmp_path, monkeypatch
+    ):
+        import app.custom.easyquotation_t_signal as t_signal_mod
+        from app.config import settings
+        from app.data_providers.free_realtime.registry import get_provider
+        from app.services.free_realtime.scheduler import FreeRealtimeScheduler
+
+        monkeypatch.setattr(settings, "data_dir", tmp_path)
+        cache_dir = tmp_path / "user_data" / "replay_cache"
+        cache_dir.mkdir(parents=True)
+        cache_file = cache_dir / "600000.SH_2026-12-18.json"
+        cache_file.write_text(
+            json.dumps({"date": "2026-12-18", "bars": [{"m": 571}]}),
+            encoding="utf-8",
+        )
+
+        cleared_kinds: list[str] = []
+        store = FreeRealtimeScheduler.get_instance().store()
+        monkeypatch.setattr(store, "clear_kind", lambda kind: cleared_kinds.append(kind) or 4)
+
+        t_cleaned: list[str] = []
+        fake_poller = SimpleNamespace(
+            clear_mock_test_data=lambda: t_cleaned.append("t")
+            or {"signals": 2, "outcomes": 1, "memory_bars": 0}
+        )
+        monkeypatch.setattr(t_signal_mod, "POLLER", fake_poller)
+
+        provider = get_provider("mock")
+        provider_cleared: list[str] = []
+        monkeypatch.setattr(
+            provider,
+            "clear_replay_memory",
+            lambda: provider_cleared.append("mock"),
+        )
+
+        free_realtime_ext._test_state["mock_tick_count"] = 9
+        gate = free_realtime_ext._oo_push_gate
+        gate.reset()
+        gate.feed("600000.SH:overbought", True, level=1, now=time.time(), day="2026-12-18")
+
+        resp = client.post("/api/free-realtime/test/mock/reset")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        assert data["removed"] == 4
+        assert data["t_signal"]["signals"] == 2
+        assert data["overbought_gate_reset"] is True
+        assert data["replay_cache_preserved"] is True
+        assert cleared_kinds == ["mock"]
+        assert t_cleaned == ["t"]
+        assert provider_cleared == ["mock"]
+        assert free_realtime_ext._test_state["mock_tick_count"] == 0
+        assert gate.snapshot()["active"] == {}
+        assert cache_file.exists()
+
+    def test_reset_rejected_while_mock_running(self, client):
+        free_realtime_ext._test_state["mock_running"] = True
+        resp = client.post("/api/free-realtime/test/mock/reset")
+        assert resp.status_code == 400
 
 
 class TestIntradayApi:
