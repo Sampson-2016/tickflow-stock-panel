@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# tickflow-stock-panel — 一键启动前后端 + 公众号监控面板
+# tickflow-stock-panel — 一键启动前后端
 #
 # 用法:
-#   ./dev.sh                          # 默认 backend:3018  frontend:3011  monitor:8080
+#   ./dev.sh                          # 默认 backend:3018  frontend:3011
 #   BACKEND_PORT=8000 ./dev.sh        # 改后端端口
 #   FRONTEND_PORT=5173 ./dev.sh       # 改前端端口
-#   MONITOR_PORT=9090 ./dev.sh        # 改监控面板端口
+#   MONITOR=1 ./dev.sh                # （可选）额外启动公众号监控面板
 #   MONITOR_DIR=/path/to/wechat-monitor ./dev.sh   # 指定监控项目路径
+#   MONITOR_PORT=9090 ./dev.sh        # 改监控面板端口
 #
-# Ctrl-C 同时关闭三端。
+# 公众号监控面板默认不启动（需求已搁置）。需要时用 MONITOR=1 显式开启。
+# Ctrl-C 同时关闭所有已启动的服务。
 
 set -euo pipefail
 
@@ -16,10 +18,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="$ROOT/backend"
 FRONTEND_DIR="$ROOT/frontend"
 
-# 公众号监控项目路径（默认指向已部署的 wechat-monitor 目录）
+# 公众号监控面板：默认关闭（需求搁置）。设 MONITOR=1 时按下方路径/端口启动。
+ENABLE_MONITOR="${MONITOR:-0}"
 MONITOR_DIR="${MONITOR_DIR:-$HOME/WorkBuddy/2026-12-20-19-02-07/wechat-monitor}"
 MONITOR_PORT="${MONITOR_PORT:-8080}"
-# 监控面板默认跳过 AI 总结以外的额外依赖，纯 httpx 即可跑（本机已有 python3）
 
 # Read only the launcher-owned keys from .env. Do not source the whole file:
 # .env is data, not a shell script, and may contain values that are unsafe or
@@ -127,7 +129,9 @@ free_port() {
 }
 free_port backend  "$BACKEND_PORT"
 free_port frontend "$FRONTEND_PORT"
-free_port monitor  "$MONITOR_PORT"
+if [ "$ENABLE_MONITOR" = "1" ]; then
+  free_port monitor  "$MONITOR_PORT"
+fi
 
 # ===== 3. 依赖安装 =====
 if [ ! -d "$BACKEND_DIR/.venv" ] || [ "${#BACKEND_EXTRA_ARGS[@]}" -gt 0 ]; then
@@ -148,7 +152,7 @@ if [ ! -d "$FRONTEND_DIR/node_modules" ]; then
 fi
 
 # 公众号监控面板：仅需 httpx，缺了才装（装进监控项目自己的 .venv 不污染全局）
-if [ -d "$MONITOR_DIR" ]; then
+if [ "$ENABLE_MONITOR" = "1" ] && [ -d "$MONITOR_DIR" ]; then
   if ! python3 -c "import httpx" >/dev/null 2>&1; then
     info "监控面板 — 安装 httpx 依赖..."
     ( cd "$MONITOR_DIR" && python3 -m venv .venv && ./.venv/bin/pip install -q httpx )
@@ -185,9 +189,15 @@ echo -e "${BLUE}│${NC}  ${GREEN}tickflow-stock-panel${NC}                     
 echo -e "${BLUE}│${NC}                                              ${BLUE}│${NC}"
 echo -e "${BLUE}│${NC}  backend   ${YELLOW}http://$DISPLAY_HOST:$BACKEND_PORT${NC}          ${BLUE}│${NC}"
 echo -e "${BLUE}│${NC}  frontend  ${YELLOW}http://$DISPLAY_HOST:$FRONTEND_PORT${NC}          ${BLUE}│${NC}"
-echo -e "${BLUE}│${NC}  monitor   ${YELLOW}http://$DISPLAY_HOST:$MONITOR_PORT${NC}          ${BLUE}│${NC}"
+if [ "$ENABLE_MONITOR" = "1" ]; then
+  echo -e "${BLUE}│${NC}  monitor   ${YELLOW}http://$DISPLAY_HOST:$MONITOR_PORT${NC}          ${BLUE}│${NC}"
+fi
 echo -e "${BLUE}│${NC}                                              ${BLUE}│${NC}"
-echo -e "${BLUE}│${NC}  Ctrl-C 同时关闭三端                          ${BLUE}│${NC}"
+if [ "$ENABLE_MONITOR" = "1" ]; then
+  echo -e "${BLUE}│${NC}  Ctrl-C 同时关闭三端                          ${BLUE}│${NC}"
+else
+  echo -e "${BLUE}│${NC}  Ctrl-C 同时关闭两端                          ${BLUE}│${NC}"
+fi
 echo -e "${BLUE}╰──────────────────────────────────────────────╯${NC}"
 echo
 
@@ -209,26 +219,28 @@ PIDS+=("$!")
 ) &
 PIDS+=("$!")
 
-# 公众号监控面板（可选：MONITOR_DIR 不存在时跳过，仅提示）
-if [ -d "$MONITOR_DIR" ]; then
-  (
-    cd "$MONITOR_DIR"
-    # 加载监控项目自己的 .env（含企业微信/MiniMax 配置）
-    if [ -f ".env" ]; then set -a; source ".env"; set +a; fi
-    # 本地调试时 wewe-rss 地址用 localhost（Docker 内才是容器名）
-    export WEWE_BASE_URL="${WEWE_BASE_URL:-http://localhost:4000}"
-    # 优先用监控项目自己的 venv 里的 python，否则用系统 python3
-    if [ -x ".venv/bin/python" ]; then
-      PY=".venv/bin/python"
-    else
-      PY="python3"
-    fi
-    "$PY" panel.py --port "$MONITOR_PORT" 2>&1 \
-      | prefix_awk "$(printf "${GRAY}[monitor ]${NC} ")"
-  ) &
-  PIDS+=("$!")
-else
-  warn "未找到监控项目目录 $MONITOR_DIR，跳过监控面板。可用 MONITOR_DIR=... 指定。"
+# 公众号监控面板（默认不启动；设 MONITOR=1 时启动，MONITOR_DIR 不存在则提示并跳过）
+if [ "$ENABLE_MONITOR" = "1" ]; then
+  if [ -d "$MONITOR_DIR" ]; then
+    (
+      cd "$MONITOR_DIR"
+      # 加载监控项目自己的 .env（含企业微信/MiniMax 配置）
+      if [ -f ".env" ]; then set -a; source ".env"; set +a; fi
+      # 本地调试时 wewe-rss 地址用 localhost（Docker 内才是容器名）
+      export WEWE_BASE_URL="${WEWE_BASE_URL:-http://localhost:4000}"
+      # 优先用监控项目自己的 venv 里的 python，否则用系统 python3
+      if [ -x ".venv/bin/python" ]; then
+        PY=".venv/bin/python"
+      else
+        PY="python3"
+      fi
+      "$PY" panel.py --port "$MONITOR_PORT" 2>&1 \
+        | prefix_awk "$(printf "${GRAY}[monitor ]${NC} ")"
+    ) &
+    PIDS+=("$!")
+  else
+    warn "未找到监控项目目录 $MONITOR_DIR，跳过监控面板。可用 MONITOR_DIR=... 指定。"
+  fi
 fi
 
 # 等任一退出(bash 4.3+)或全部退出(老 bash)
