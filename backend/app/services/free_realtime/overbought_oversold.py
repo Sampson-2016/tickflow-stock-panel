@@ -103,13 +103,20 @@ def _load_recent_closes(repository, symbol: str, n: int = 4) -> list[float]:
     end = today - timedelta(days=1)
     start = end - timedelta(days=15)  # 多取一些防止停牌
     try:
+        # 同时读 raw_close 与 close：分区 parquet 若缺 raw_close 列，扫描时
+        # missing_columns="insert" 会用 null 填充（见 app/parquet.py）。若只过滤
+        # 掉 null，最近几天会被静默丢弃、退回到更早的窗口 → MA5 基准错几天到一周
+        # （实测用户截图：图上日K到 12-18，评估 MA5 却用 12-07~12-10）。
+        # 因此 raw_close 缺失/为 0 时回退用同一行 close（前复权价），保证取到的
+        # 仍是最近 n 个交易日；前复权价与未复权价对 MA5 偏离影响有限（比例缩放），
+        # 远好于退回陈旧窗口。
         df: pl.DataFrame = repository.get_daily(
-            symbol, start, end, columns=["date", "raw_close"]
+            symbol, start, end, columns=["date", "raw_close", "close"]
         )
     except Exception as e:
         logger.warning("overbought_oversold load %s failed: %s", symbol, e)
         return cached[1][:n] if cached else []
-    if df.is_empty() or "raw_close" not in df.columns:
+    if df.is_empty() or "date" not in df.columns:
         return cached[1][:n] if cached else []
     # 新鲜度校验：最近收盘日距今不得超过容差（停牌股宁可跳过也不给错信号）
     sorted_df = df.sort("date")
@@ -124,8 +131,26 @@ def _load_recent_closes(repository, symbol: str, n: int = 4) -> list[float]:
             symbol, last_d, today,
         )
         return []
-    series = sorted_df.tail(30)["raw_close"].to_list()
-    closes = [v for v in series if v is not None and v > 0]
+
+    raw_vals = sorted_df["raw_close"].to_list() if "raw_close" in sorted_df.columns else [None] * sorted_df.height
+    close_vals = sorted_df["close"].to_list() if "close" in sorted_df.columns else [None] * sorted_df.height
+    dates = sorted_df["date"].to_list()
+    closes: list[float] = []
+    fallback_cnt = 0
+    for d, raw_v, close_v in zip(dates, raw_vals, close_vals):
+        v: float | None = None
+        if raw_v is not None and float(raw_v) > 0:
+            v = float(raw_v)
+        elif close_v is not None and float(close_v) > 0:
+            v = float(close_v)
+            fallback_cnt += 1
+        if v is not None and v > 0:
+            closes.append(v)
+    if fallback_cnt:
+        logger.warning(
+            "overbought_oversold %s: %d/%d 日 raw_close 缺失, 回退 close(前复权) 作 MA5 基准",
+            symbol, fallback_cnt, sorted_df.height,
+        )
     if closes:
         _closes_cache[cache_key] = (today, closes, last_d, now.timestamp())
     return closes[-n:]

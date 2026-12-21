@@ -319,3 +319,75 @@ class TestBusinessDayTolerance:
         closes = oo._load_recent_closes(HolidayRepo(), "600000.SH", 4)
         assert len(closes) == 4, "长假后日K不应被判为陈旧"
         oo._closes_cache.clear()
+
+
+class TestRawCloseFallback:
+    """服务器分区 parquet 缺 raw_close 列(null 填充)时,MSSD 不退回陈旧窗口。
+
+    用户实测 bug: 前端日K图(读 close/前复权)有 12-18 数据,但飞书推送 MA5
+    却用 12-07~12-10 的收盘价 → 评估器读到 raw_close=null 被静默过滤,
+    退回到了更早的 4 日窗口。修复: raw_close 缺失时回退同日 close。
+    """
+
+    def test_null_raw_close_falls_back_to_close(self):
+        from datetime import date as D, timedelta as TD
+
+        from app.services.free_realtime import overbought_oversold as oo
+
+        class PartialRawRepo:
+            """最近 4 天 raw_close 为 null,close 有值(模拟旧分区缺列)。"""
+
+            def get_daily(self, symbol, start, end, columns=None):
+                dates = [D.today() - TD(days=i) for i in range(7, -1, -1)]
+                # 前 4 天正常,最近 4 天 raw_close=null
+                raw = [400.0, 401.0, 402.0, 403.0, None, None, None, None]
+                close = [400.0, 401.0, 402.0, 403.0, 410.0, 411.0, 412.0, 413.0]
+                return pl.DataFrame({
+                    "symbol": [symbol] * 8, "date": dates,
+                    "raw_close": raw, "close": close,
+                })
+
+        oo._closes_cache.clear()
+        got = oo._load_recent_closes(PartialRawRepo(), "600000.SH", 4)
+        oo._closes_cache.clear()
+        # 必须拿到最近 4 天的 close(前复权),而不是退回 402/403/... 的旧窗口
+        assert got == [410.0, 411.0, 412.0, 413.0], got
+
+    def test_no_close_column_still_works(self):
+        """老 stub/无 close 列:仅过滤 null,行为不变(向后兼容)。"""
+        from datetime import date as D, timedelta as TD
+
+        from app.services.free_realtime import overbought_oversold as oo
+
+        class RawOnlyRepo:
+            def get_daily(self, symbol, start, end, columns=None):
+                dates = [D.today() - TD(days=i) for i in range(3, -1, -1)]
+                return pl.DataFrame({
+                    "symbol": [symbol] * 4, "date": dates,
+                    "raw_close": [10.0, 11.0, 12.0, 13.0],
+                })
+
+        oo._closes_cache.clear()
+        got = oo._load_recent_closes(RawOnlyRepo(), "600000.SH", 4)
+        oo._closes_cache.clear()
+        assert got == [10.0, 11.0, 12.0, 13.0]
+
+    def test_zero_raw_close_falls_back_to_close(self):
+        """raw_close=0(脏数据)也回退 close。"""
+        from datetime import date as D, timedelta as TD
+
+        from app.services.free_realtime import overbought_oversold as oo
+
+        class ZeroRawRepo:
+            def get_daily(self, symbol, start, end, columns=None):
+                dates = [D.today() - TD(days=i) for i in range(3, -1, -1)]
+                return pl.DataFrame({
+                    "symbol": [symbol] * 4, "date": dates,
+                    "raw_close": [0.0, 0.0, 0.0, 0.0],
+                    "close": [20.0, 21.0, 22.0, 23.0],
+                })
+
+        oo._closes_cache.clear()
+        got = oo._load_recent_closes(ZeroRawRepo(), "600000.SH", 4)
+        oo._closes_cache.clear()
+        assert got == [20.0, 21.0, 22.0, 23.0]
