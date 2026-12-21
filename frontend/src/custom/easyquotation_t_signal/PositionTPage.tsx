@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   Bell,
   BellRing,
+  Calculator,
   ChevronDown,
   ChevronRight,
   Plus,
@@ -21,6 +22,7 @@ import {
   useMockSwitchHidden,
 } from '@/custom/free_realtime/hooks'
 import { AddPositionDialog } from './AddPositionDialog'
+import { CostHintDialog } from './CostHintDialog'
 import {
   tSignalApi,
   type SymbolOverride,
@@ -707,6 +709,7 @@ export function PositionTPage() {
     setSearchParams(next, { replace: true })
   }
   const [addOpen, setAddOpen] = useState(false)
+  const [costOpen, setCostOpen] = useState(false)
   // 单票配置弹窗目标标的 (null = 关闭)
   const [configSymbol, setConfigSymbol] = useState<string | null>(null)
   // 点击「今日信号」时展示该条完整判定依据（列表里 detail 被截断）
@@ -904,25 +907,35 @@ export function PositionTPage() {
         <div className="flex items-center gap-2">
           <BellRing className="h-5 w-5 text-accent" />
           <h1 className="text-lg font-medium text-foreground">持仓 T</h1>
-          {!mockSwitchHidden && (
-            <div className="ml-auto flex rounded-btn border border-border overflow-hidden text-[11px]" title="数据源视图">
-              {(['real', 'mock'] as const).map((k) => (
-                <button
-                  key={k}
-                  type="button"
-                  disabled={k === 'mock' && !frTestStatusQ.data?.mock_running}
-                  className={`px-2 h-7 ${
-                    activeSource === k
-                      ? 'bg-accent text-white'
-                      : 'bg-elevated text-secondary hover:text-foreground disabled:opacity-40'
-                  }`}
-                  onClick={() => switchDataSource(k)}
-                >
-                  {k === 'real' ? '真实' : 'Mock'}
-                </button>
-              ))}
-            </div>
-          )}
+          <div className="ml-auto flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setCostOpen(true)}
+              className="inline-flex items-center gap-1 h-7 px-2.5 rounded-btn border border-border bg-elevated text-[11px] text-secondary hover:text-foreground hover:bg-elevated/70"
+              title="查看各市场做 T 成本并计算双边费用"
+            >
+              <Calculator className="h-3.5 w-3.5" /> 成本提示
+            </button>
+            {!mockSwitchHidden && (
+              <div className="flex rounded-btn border border-border overflow-hidden text-[11px]" title="数据源视图">
+                {(['real', 'mock'] as const).map((k) => (
+                  <button
+                    key={k}
+                    type="button"
+                    disabled={k === 'mock' && !frTestStatusQ.data?.mock_running}
+                    className={`px-2 h-7 ${
+                      activeSource === k
+                        ? 'bg-accent text-white'
+                        : 'bg-elevated text-secondary hover:text-foreground disabled:opacity-40'
+                    }`}
+                    onClick={() => switchDataSource(k)}
+                  >
+                    {k === 'real' ? '真实' : 'Mock'}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
         <p className="mt-1 text-xs text-secondary">
           主动维护「要做 T 的持仓」列表 — 行情拉取由「分时行情配置」（数据页）统一调度（间隔/时段/开关），命中规则即推飞书 + 落库。
@@ -1338,6 +1351,7 @@ export function PositionTPage() {
       )}
 
       <AddPositionDialog open={addOpen} onClose={() => setAddOpen(false)} />
+      {costOpen && <CostHintDialog onClose={() => setCostOpen(false)} />}
     </div>
   )
 }
