@@ -324,7 +324,7 @@ class TestScoreAndGate:
         assert poller._score_and_gate([blocked], cfg, now_ms=t0 + 30_000) == []
         # 冷却期内被拦时闸门会保留 active, 先解触再在 >90s 处重入 → 放行
         poller._score_and_gate([], cfg, now_ms=t0 + 60_000)
-        later = _sig(mod, kind="price_change", side="buy", score=70.0, ts_ms=t0 + 100_000)
+        later = _sig(mod, kind="price_change", side="buy", score=70.0, price=9.9, ts_ms=t0 + 100_000)
         assert len(poller._score_and_gate([later], cfg, now_ms=t0 + 100_000)) == 1
 
     def test_virtual_time_drives_min_interval_and_daily_budget(
@@ -1909,6 +1909,112 @@ class TestStrategyOptimizations:
             mod, kind="rsi_extreme", side="buy", score=90, price=10.15, ts_ms=t0 + 420_000,
         )
         assert len(poller._score_and_gate([buy_strong], cfg, now_ms=t0 + 420_000)) == 1
+
+    def test_same_side_requires_swing_excursion(self, fresh_module):
+        """同向重复提示需价格顺方向再走出一个波段, 价格没动不重复 BS。"""
+        mod = fresh_module
+        poller = mod.TSignalPoller()
+        cfg = {
+            **mod.DEFAULT_CONFIG,
+            "cooldown_seconds": 0,
+            "min_symbol_interval_sec": 0,
+            "max_daily_signals_per_symbol": 0,
+            "signal_score_threshold": 60,
+            "symbol_overrides": {},
+        }
+        t0 = int(datetime(2026, 12, 21, 10, 0).timestamp() * 1000)
+        buy = _sig(mod, kind="price_change", side="buy", score=70, price=10.0, ts_ms=t0)
+        assert len(poller._score_and_gate([buy], cfg, now_ms=t0)) == 1
+        # 同向买入但价格几乎没跌 (仅 -0.2%) → 拦截
+        flat = _sig(mod, kind="grid", side="buy", score=70, price=9.98, ts_ms=t0 + 300_000)
+        assert poller._score_and_gate([flat], cfg, now_ms=t0 + 300_000) == []
+        # 继续下跌 1% 走出波段 → 放行
+        deep = _sig(mod, kind="grid", side="buy", score=70, price=9.9, ts_ms=t0 + 360_000)
+        assert len(poller._score_and_gate([deep], cfg, now_ms=t0 + 360_000)) == 1
+
+    def test_trend_day_suppresses_counter_trend_mean_revert(self, fresh_module):
+        """趋势日 (context=False 回放同样生效) 过滤逆势均值回归: 涨势不卖、跌势不买。"""
+        mod = fresh_module
+        base = datetime(2026, 12, 21, 10, 0, 0)
+        now_ms = int((base + timedelta(minutes=21)).timestamp() * 1000)
+
+        up_store = mod.IntradayKlineStore()
+        up_ev = mod.SignalEvaluator(bar_store=up_store)
+        down_store = mod.IntradayKlineStore()
+        down_ev = mod.SignalEvaluator(bar_store=down_store)
+        for i in range(20):
+            ts = int((base + timedelta(minutes=i)).timestamp() * 1000)
+            up_p = 10.0 + 0.01 * i
+            up_store.append("600519.SH", ts, up_p, 1000.0 * (i + 1))
+            up_store.append("600519.SH", ts + 30_000, up_p + 0.005, 1000.0 * (i + 1) + 500)
+            dn_p = 10.0 - 0.01 * i
+            down_store.append("600519.SH", ts, dn_p, 1000.0 * (i + 1))
+            down_store.append("600519.SH", ts + 30_000, dn_p - 0.005, 1000.0 * (i + 1) + 500)
+        vwap_cfg = _cfg(mod, mod.KIND_VWAP_REVERT)
+        up_q = {"600519.SH": {
+            "name": "X", "now": 10.36, "close": 10.0,
+            "volume": 10000.0, "amount": 10.19 * 10000.0 * 100.0,
+        }}
+        assert up_ev._regime("600519.SH") == "trend_up"
+        up_sigs = up_ev.evaluate(up_q, vwap_cfg, now_ms=now_ms, context=False)
+        assert not [s for s in up_sigs if s.kind == mod.KIND_VWAP_REVERT and s.side == "sell"]
+
+        down_q = {"600519.SH": {
+            "name": "X", "now": 9.6, "close": 10.0,
+            "volume": 10000.0, "amount": 9.81 * 10000.0 * 100.0,
+        }}
+        assert down_ev._regime("600519.SH") == "trend_down"
+        down_sigs = down_ev.evaluate(down_q, vwap_cfg, now_ms=now_ms, context=False)
+        assert not [s for s in down_sigs if s.kind == mod.KIND_VWAP_REVERT and s.side == "buy"]
+
+    def test_virtual_time_rewind_does_not_block_interval(self, fresh_module):
+        """回放切到更早交易日时, 上一轮未来时间戳不能把新一轮信号全部挡在间隔外。"""
+        mod = fresh_module
+        poller = mod.TSignalPoller()
+        cfg = {
+            **mod.DEFAULT_CONFIG,
+            "cooldown_seconds": 0,
+            "min_symbol_interval_sec": 180,
+            "max_daily_signals_per_symbol": 0,
+            "signal_score_threshold": 60,
+            "symbol_overrides": {},
+        }
+        t_later = int(datetime(2026, 12, 21, 15, 0).timestamp() * 1000)
+        t_earlier = int(datetime(2026, 12, 18, 10, 0).timestamp() * 1000)
+        first = _sig(mod, kind="price_change", side="sell", score=80, ts_ms=t_later)
+        assert len(poller._score_and_gate([first], cfg, now_ms=t_later)) == 1
+        rewind = _sig(mod, kind="price_change", side="buy", score=80, ts_ms=t_earlier)
+        assert len(poller._score_and_gate([rewind], cfg, now_ms=t_earlier)) == 1
+
+    def test_mock_clock_rewind_resets_runtime_state(self, fresh_module, monkeypatch):
+        """mock 虚拟时钟回退 (切换回放日/重新回放) 自动复位闸门与间隔状态。"""
+        import polars as pl
+
+        from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+
+        mod = fresh_module
+        monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
+        poller = mod.TSignalPoller()
+        monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: ["02513.HK"])
+        future = int(datetime(2026, 12, 21, 15, 0).timestamp() * 1000)
+        earlier = int(datetime(2026, 12, 18, 10, 0).timestamp() * 1000)
+        poller._last_mock_now_ms = future
+        poller._last_symbol_fire["02513.HK"] = future / 1000.0
+        poller._gate.feed(("02513.HK", "grid", "sell"), True, level=3,
+                          now=future / 1000.0, day="2026-12-21")
+        row = {
+            "symbol": "02513.HK", "name": "智谱", "asset_type": "stock",
+            "last_price": 10.0, "open": 10.0, "prev_close": 10.0,
+            "high": 10.0, "low": 10.0, "change_pct": 0.0,
+            "volume": 1000.0, "amount": 10000.0,
+            "bid1_price": 10.0, "ask1_price": 10.01,
+            "bid1_volume": 100.0, "ask1_volume": 100.0,
+            "source": "mock", "ts_ms": earlier, "trade_date": datetime(2026, 12, 18).date(),
+        }
+        poller.on_realtime_df(pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA), source="mock")
+        assert poller._last_mock_now_ms == earlier
+        assert poller._last_symbol_fire == {}
+        assert poller._gate.snapshot()["active"] == {}
 
     def test_pushworthy_only_high_score_or_resonance(self, fresh_module):
         mod = fresh_module

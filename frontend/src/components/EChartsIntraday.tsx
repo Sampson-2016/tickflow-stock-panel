@@ -60,6 +60,8 @@ export interface IntradayTradeMark {
   ts_ms: number
   side: 'buy' | 'sell'
   price: number
+  /** 高置信(高分/多策略共振): 正常大小；低置信为观察级，画小点淡显不隐藏。 */
+  high?: boolean
   /** 当前点击查看详情的信号：用独立颜色/大点/竖线突出显示。 */
   highlighted?: boolean
 }
@@ -114,8 +116,10 @@ function tradeMarkSeries(marks: IntradayTradeMark[] | undefined, mapTs: (ts: num
     cursor: 'default',
     data: list.map((m) => {
       const color = active ? MARK_ACTIVE : (m.side === 'sell' ? MARK_SELL : MARK_BUY)
+      const high = active || m.high !== false
       return {
         value: [mapTs(m.ts_ms), m.price],
+        symbolSize: active ? 16 : (m.high === false ? 6 : 9),
         itemStyle: active
           ? {
               color,
@@ -124,16 +128,17 @@ function tradeMarkSeries(marks: IntradayTradeMark[] | undefined, mapTs: (ts: num
               shadowBlur: 10,
               shadowColor: 'rgba(139,92,246,0.75)',
             }
-          : { color },
+          : { color, opacity: high ? 1 : 0.55 },
         label: {
           show: true,
           formatter: m.side === 'sell' ? 'S' : 'B',
           position: m.side === 'sell' ? 'top' : 'bottom',
           color,
-          fontSize: active ? 11 : 9,
+          opacity: high ? 1 : 0.7,
+          fontSize: active ? 11 : (m.high === false ? 8 : 9),
           fontWeight: 700,
           fontFamily: 'JetBrains Mono, monospace',
-          distance: active ? 4 : 2,
+          distance: active ? 4 : (m.high === false ? 1 : 2),
         },
       }
     }),

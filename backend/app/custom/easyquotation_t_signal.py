@@ -254,10 +254,15 @@ MEAN_REVERT_KINDS = (
 )
 TREND_FOLLOW_KINDS = (KIND_RANGE_BREAK, KIND_ORB)
 OPENING_GUARD_MINUTES = 30  # 开盘后前 30 分钟均值回归类需短线拐头确认 (到 10:00 止)
+# 同方向波段滞回: 同向重复提示需价格继续顺方向走出足够波段 (替代纯时间冷却)
+SWING_ATR_MULT = 0.8
+SWING_MIN_PCT_FLOOR = 0.3
+SWING_MIN_PCT_CAP = 1.5
+SWING_FALLBACK_PCT = 0.5
 # 反向翻转滞回: 同一标的由买转卖(或反之)需价格顺新方向走出足够幅度或分数明显更高
 REVERSE_FLIP_MIN_PCT = 1.5
 REVERSE_FLIP_SCORE_MARGIN = 15.0
-# 高置信门槛: 达到该分数或由多策略共振的信号才推送/上图标, 其余仅落记录
+# 高置信门槛: 达到该分数或由多策略共振的信号推送/大图标, 其余仅标注观察
 HIGH_CONFIDENCE_SCORE = 75.0
 
 
@@ -785,6 +790,38 @@ class SignalEvaluator:
             kept.append(s)
         signals[:] = kept
 
+    def _apply_regime_guard(
+        self,
+        symbol: str,
+        now_ms: int,
+        signals: list[TSignal],
+    ) -> None:
+        """趋势日抑制逆势均值回归信号 (不依赖 context 开关, 回放链路同样生效)。
+
+        trend_up 只保留顺势偏多, 过滤均值回归类卖出; trend_down 反之。
+        仅在 bar 与评估属同一交易日时生效, 冷启动/跨日不干预。
+        """
+        if not signals:
+            return
+        bars = self._bars(symbol)
+        if len(bars) < self.REGIME_BARS:
+            return
+        try:
+            bar_day = self._day_of(int(bars[-1].get("ts_ms") or 0))
+        except (TypeError, ValueError, OSError, OverflowError):
+            return
+        if bar_day != self._day_of(now_ms):
+            return
+        regime = self._regime(symbol)
+        if regime not in ("trend_up", "trend_down"):
+            return
+        bad_side = "sell" if regime == "trend_up" else "buy"
+        kept = [
+            s for s in signals
+            if not (s.kind in MEAN_REVERT_KINDS and s.side == bad_side)
+        ]
+        signals[:] = kept
+
     @staticmethod
     def _session_factor(now_ms: int, symbol: str = "") -> float:
         """按标的所属市场的时段权重: 早盘开市 30 分钟内 ×0.8, 尾盘收盘前 30 分钟 ×1.1。
@@ -1001,8 +1038,9 @@ class SignalEvaluator:
 
         # ── 开盘 30 分钟: 均值回归需短线拐头确认, 避免单边途中逆势低卖/高买 ──
         self._apply_opening_momentum_guard(symbol, now_ms, signals)
-        # ── 10:00 后: 均值回归买入需止跌确认 (下跌途中不接飞刀) ──
         self._apply_turn_guard(symbol, now_ms, signals)
+        # 趋势日只做顺势回踩: 单边上涨不卖、单边下跌不买 (逆势均值回归类过滤)
+        self._apply_regime_guard(symbol, now_ms, signals)
 
         # ── 语境叠加: 主动买卖流 / regime / 时段 (需要 bar 预热) ──
         # context=False (mock 测试链路) 时跳过: regime/时段/买卖流都是为真实
@@ -1233,10 +1271,8 @@ class SignalEvaluator:
             center_label = "当日均价" if center == vwap and vwap is not None else "网格中枢"
             dev_pct = (now_price - center) / center * 100.0
             regime = self._regime(symbol)
-            blocked_trend = (
-                (regime == "trend_up" and dev_pct > 0)
-                or (regime == "trend_down" and dev_pct < 0)
-            )
+            # 网格只在震荡/无趋势时生效, 单边趋势日不做高抛低吸
+            blocked_trend = regime in ("trend_up", "trend_down")
             if step_pct > 0 and abs(dev_pct) >= step_pct and not blocked_trend:
                 level = max(1, int(abs(dev_pct) / step_pct))
                 tendency = "卖出 (高抛)" if dev_pct > 0 else "买入 (低吸)"
@@ -1505,6 +1541,7 @@ class SignalEvaluator:
         )
         self._apply_opening_momentum_guard(symbol, now_ms, signals)
         self._apply_turn_guard(symbol, now_ms, signals)
+        self._apply_regime_guard(symbol, now_ms, signals)
         if context:
             self._apply_context(symbol, now_ms, {
                 "regime_filter": bool((cfg or {}).get("regime_filter", True)),
@@ -2375,6 +2412,8 @@ class TSignalPoller:
         self._symbol_day_budget: dict[str, int] = {}
         # 每标的最近一次放行的方向信号: 反向翻转滞回 (避免几分钟内买卖来回打脸)
         self._last_side_signal: dict[str, TSignal] = {}
+        # 上一轮 mock 虚拟时间: 时间轴回退表示开始新一回放, 需复位运行时状态
+        self._last_mock_now_ms = 0
 
     @property
     def running(self) -> bool:
@@ -2412,6 +2451,7 @@ class TSignalPoller:
         self._last_symbol_fire.clear()
         self._symbol_day_budget.clear()
         self._last_side_signal.clear()
+        self._last_mock_now_ms = 0
         memory_bars = self._intraday.clear_memory()
         logger.info(
             "t_signal: 已清理 mock 测试数据 (信号 %d 条, 胜率记录 %d 条, 内存 bar %d 根)",
@@ -2610,6 +2650,18 @@ class TSignalPoller:
             return
         # mock tick 带虚拟时钟 ts_ms，分时攒点用它（与真实挂钟区分，曲线时间轴正确）
         now_ms = first_ts_ms if (source == "mock" and first_ts_ms) else int(time.time() * 1000)
+        if source == "mock" and first_ts_ms:
+            if self._last_mock_now_ms and now_ms < self._last_mock_now_ms:
+                # 虚拟时钟回退 (切换回放日期/重新回放): 上一轮闸门/窗口/分钟 bar
+                # 不能沿用, 否则残留 active 与未来时间戳会吞掉新一轮全部信号
+                self._gate.reset()
+                self._evaluator.reset_runtime()
+                self._last_symbol_fire.clear()
+                self._symbol_day_budget.clear()
+                self._last_side_signal.clear()
+                self._intraday.clear_memory()
+                logger.info("t_signal: mock 回放时钟回退, 已复位运行时状态")
+            self._last_mock_now_ms = now_ms
         self._positions.mark_tick_result(
             requested=enabled_symbols,
             succeeded=set(quotes.keys()),
@@ -2741,27 +2793,36 @@ class TSignalPoller:
             min_interval = max(0, int(scfg.get("min_symbol_interval_sec") or 0))
             budget = int(scfg.get("max_daily_signals_per_symbol") or 0)
             key = (s.symbol, s.kind, s.side)
-            # 反向翻转滞回: 由多转空(或反之)需价格顺新方向已走出足够幅度,
-            # 或新信号分数明显更高; 同一轮/跨日不约束。
+            # 同/反向波段滞回: 同向需再顺向走出一个波段; 反向需顺新方向
+            # 走出足够幅度, 或新信号分数明显更高; 同一轮/跨日不约束。
             last_sig = self._last_side_signal.get(s.symbol)
             if (
                 last_sig is not None
                 and last_sig.side in ("buy", "sell")
-                and last_sig.side != s.side
                 and last_sig.ts_ms < s.ts_ms
                 and last_sig.price > 0
                 and self._day_str(last_sig.ts_ms) == day
             ):
                 move_pct = (s.price - last_sig.price) / last_sig.price * 100.0
-                favorable = (
-                    (s.side == "sell" and move_pct >= REVERSE_FLIP_MIN_PCT)
-                    or (s.side == "buy" and move_pct <= -REVERSE_FLIP_MIN_PCT)
-                )
-                if not favorable and s.score < last_sig.score + REVERSE_FLIP_SCORE_MARGIN:
-                    continue
+                if last_sig.side != s.side:
+                    favorable = (
+                        (s.side == "sell" and move_pct >= REVERSE_FLIP_MIN_PCT)
+                        or (s.side == "buy" and move_pct <= -REVERSE_FLIP_MIN_PCT)
+                    )
+                    if not favorable and s.score < last_sig.score + REVERSE_FLIP_SCORE_MARGIN:
+                        continue
+                else:
+                    swing_pct = self._swing_min_pct(s.symbol)
+                    favorable = (
+                        (s.side == "sell" and move_pct >= swing_pct)
+                        or (s.side == "buy" and move_pct <= -swing_pct)
+                    )
+                    if not favorable:
+                        continue
             if min_interval > 0 and key not in active_keys:
                 last = self._last_symbol_fire.get(s.symbol)
-                if last is not None and now_t - last < min_interval:
+                # 虚拟时间回退到上一轮更早时刻时不视为冷却中 (跨日/重放)
+                if last is not None and now_t >= last and now_t - last < min_interval:
                     continue
             if budget > 0 and self._symbol_day_budget.get(f"{day}|{s.symbol}", 0) >= budget:
                 continue
@@ -2800,6 +2861,25 @@ class TSignalPoller:
         self._gate.sweep(seen)
         self._pending_rollback = (snapshot, list(accepted)) if accepted else None
         return accepted
+
+    def _swing_min_pct(self, symbol: str) -> float:
+        """同向波段阈值: 0.8×近20分钟平均振幅, 限制在 [floor, cap], 缺数据回退固定值。"""
+        bars = self._evaluator._bars(symbol)
+        if len(bars) >= 3:
+            rngs: list[float] = []
+            for b in bars[-20:]:
+                h = _safe_float(b.get("h"))
+                lo = _safe_float(b.get("l"))
+                c = _safe_float(b.get("c"))
+                if h is not None and lo is not None and c is not None and c > 0:
+                    rngs.append((h - lo) / c * 100.0)
+            if rngs:
+                atr_pct = sum(rngs) / len(rngs)
+                return max(
+                    SWING_MIN_PCT_FLOOR,
+                    min(SWING_MIN_PCT_CAP, SWING_ATR_MULT * atr_pct),
+                )
+        return SWING_FALLBACK_PCT
 
     @staticmethod
     def _day_str(ts_ms: int) -> str:

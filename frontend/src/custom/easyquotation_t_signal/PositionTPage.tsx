@@ -691,6 +691,8 @@ export function PositionTPage() {
               ts_ms: s.ts_ms,
               side: (s.side === 'sell' ? 'sell' : 'buy') as 'buy' | 'sell',
               price: s.price,
+              // 与后端 HIGH_CONFIDENCE_SCORE / pushworthy 口径一致: 高分或共振为主信号
+              high: (s.score ?? 0) >= 75 || (s.kinds?.length ?? 0) >= 2,
               highlighted: !!detailSignal
                 && detailSignal.symbol === s.symbol
                 && detailSignal.ts_ms === s.ts_ms
