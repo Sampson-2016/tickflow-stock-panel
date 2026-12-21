@@ -2287,6 +2287,25 @@ class _FakeDailyRepo:
         return self.raw_df if self.raw_df is not None else pl.DataFrame()
 
 
+class _FakeEtfRepo(_FakeDailyRepo):
+    def __init__(self, etf_df=None, raw_df=None):
+        super().__init__(raw_df=raw_df)
+        self.etf_df = etf_df
+
+    def resolve_asset_type(self, symbol):
+        return "etf"
+
+    def get_etf_daily(self, symbol, start, end, columns=None):
+        self.calls.append(("etf", symbol))
+        import polars as pl
+        return self.etf_df if self.etf_df is not None else pl.DataFrame()
+
+    def get_daily_raw(self, symbol, start, end, columns=None, asset_type="stock"):
+        self.calls.append((f"raw:{asset_type}", symbol))
+        import polars as pl
+        return self.raw_df if self.raw_df is not None else pl.DataFrame()
+
+
 class TestDailyRegime:
     def test_classify_trend_up_down_range_strength(self, fresh_module):
         mod = fresh_module
@@ -2525,6 +2544,49 @@ class TestDailyRegime:
         assert len(out) == 1
         assert out[0].daily_regime == "trend_up"
         assert out[0].daily_hint == "日线单边上涨，当前更适合低吸回补"
+
+    def test_etf_daily_routes_to_etf_daily_and_raw_fallback(self, fresh_module):
+        """588330.SH 等 ETF 必须走 get_etf_daily / kline_etf_daily, 不能只查股票目录。"""
+        mod = fresh_module
+        from datetime import date
+
+        end = date(2026, 12, 17)
+        up_df = _daily_df([100.0] * 15 + [110.0] * 5, end)
+        repo = _FakeEtfRepo(etf_df=up_df)
+        info = mod.daily_regime_for_symbol("588330.SH", date(2026, 12, 18), repo)
+        assert info["regime"] == "trend_up"
+        assert ("etf", "588330.SH") in repo.calls
+        assert ("enriched", "588330.SH") not in repo.calls
+
+        # ETF enriched 为空时回退原始 ETF 日线目录
+        repo_raw = _FakeEtfRepo(raw_df=up_df)
+        info_raw = mod.daily_regime_for_symbol("588330.SH", date(2026, 12, 18), repo_raw)
+        assert info_raw["regime"] == "trend_up"
+        assert ("raw:etf", "588330.SH") in repo_raw.calls
+
+    def test_repository_get_daily_raw_reads_etf_dir(self, tmp_path):
+        from datetime import date
+        from types import SimpleNamespace
+
+        import polars as pl
+
+        from app.tickflow.repository import KlineRepository
+
+        path = tmp_path / "kline_etf_daily" / "date=2026-12-17" / "part.parquet"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame({
+            "symbol": ["588330.SH"],
+            "date": [date(2026, 12, 17)],
+            "close": [0.767],
+        }).write_parquet(path)
+        repo = KlineRepository.__new__(KlineRepository)
+        repo.store = SimpleNamespace(data_dir=tmp_path)
+        out = repo.get_daily_raw(
+            "588330.SH", date(2026, 12, 10), date(2026, 12, 18),
+            columns=["date", "close"], asset_type="etf",
+        )
+        assert out.height == 1
+        assert float(out["close"][0]) == pytest.approx(0.767)
 
     def test_daily_regime_endpoint(self, fresh_module, monkeypatch):
         mod = fresh_module

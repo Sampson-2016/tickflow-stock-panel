@@ -507,17 +507,21 @@ class KlineRepository:
         start: date,
         end: date,
         columns: list[str] | None = None,
+        asset_type: str = "stock",
     ) -> pl.DataFrame:
-        """单标的原始日K (未复权、未 enriched), 按 symbol 后缀路由市场目录。
+        """单标的原始日K (未复权、未 enriched), 按资产类型与市场目录路由。
 
-        港美股 enriched 可能滞后于原始日K (如港股最新收盘只同步了原始表),
-        持仓T 日线定调需要最新已收盘日线, 因此直接读仓库标准化原始日线 parquet。
+        asset_type="etf" 读 kline_etf_daily; 港美股 enriched 可能滞后于原始日K
+        (如港股最新收盘只同步了原始表), 持仓T 日线定调需要最新已收盘日线,
+        因此直接读仓库标准化原始日线 parquet。
         """
         from app.markets import market_of
 
         try:
             market = market_of(symbol)
-            glob = str(self.store.data_dir / daily_dirname("stock", market) / "**" / "*.parquet")
+            glob = str(
+                self.store.data_dir / daily_dirname(asset_type, market) / "**" / "*.parquet"
+            )
             lf = scan_daily_parquet(glob).filter(
                 (pl.col("symbol") == symbol)
                 & (pl.col("date") >= start)

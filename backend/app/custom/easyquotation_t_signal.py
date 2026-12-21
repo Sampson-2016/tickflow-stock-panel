@@ -685,15 +685,42 @@ def daily_regime_for_symbol(
     start = end - timedelta(days=DAILY_FETCH_DAYS)
     df = None
     if market_of(sym) == "cn":
-        try:
-            df = repo.get_daily(sym, start, end, columns=["date", "close"])
-        except Exception as e:
-            logger.warning("t_signal daily regime enriched load %s failed: %s", sym, e)
-        if (df is None or df.is_empty()) and hasattr(repo, "get_daily_raw"):
+        asset_type = "stock"
+        resolver = getattr(repo, "resolve_asset_type", None)
+        if callable(resolver):
             try:
-                df = repo.get_daily_raw(sym, start, end, columns=["date", "close"])
+                resolved = str(resolver(sym) or "")
+                if resolved in ("stock", "etf", "index"):
+                    asset_type = resolved
             except Exception as e:
-                logger.warning("t_signal daily regime raw load %s failed: %s", sym, e)
+                logger.warning("t_signal daily regime resolve asset %s failed: %s", sym, e)
+        if asset_type == "etf":
+            try:
+                df = repo.get_etf_daily(sym, start, end, columns=["date", "close"])
+            except Exception as e:
+                logger.warning("t_signal daily regime etf load %s failed: %s", sym, e)
+            if (df is None or df.is_empty()) and hasattr(repo, "get_daily_raw"):
+                try:
+                    df = repo.get_daily_raw(
+                        sym, start, end, columns=["date", "close"], asset_type="etf"
+                    )
+                except Exception as e:
+                    logger.warning("t_signal daily regime etf raw load %s failed: %s", sym, e)
+        elif asset_type == "index":
+            try:
+                df = repo.get_index_daily(sym, start, end, columns=["date", "close"])
+            except Exception as e:
+                logger.warning("t_signal daily regime index load %s failed: %s", sym, e)
+        else:
+            try:
+                df = repo.get_daily(sym, start, end, columns=["date", "close"])
+            except Exception as e:
+                logger.warning("t_signal daily regime enriched load %s failed: %s", sym, e)
+            if (df is None or df.is_empty()) and hasattr(repo, "get_daily_raw"):
+                try:
+                    df = repo.get_daily_raw(sym, start, end, columns=["date", "close"])
+                except Exception as e:
+                    logger.warning("t_signal daily regime raw load %s failed: %s", sym, e)
     else:
         try:
             df = repo.get_daily_raw(sym, start, end, columns=["date", "close"])
