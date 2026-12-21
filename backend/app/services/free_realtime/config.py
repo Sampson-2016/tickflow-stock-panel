@@ -326,6 +326,19 @@ def set_overbought_thresholds(overbought: float, oversold: float) -> dict:
     return {"overbought_pct": get_overbought_pct(), "oversold_pct": get_oversold_pct()}
 
 
+def get_push_ma_detail() -> bool:
+    """群推送里是否附带 MA5 完整计算详情（前4日收盘+现价算式）。
+
+    默认 False：推送正文保持简洁（现价/MA5/偏离/阈值）。开关在「工具测试」页。
+    """
+    return bool(_load().get("free_realtime_push_ma_detail", False))
+
+
+def set_push_ma_detail(flag: bool) -> bool:
+    preferences.save({"free_realtime_push_ma_detail": bool(flag)})
+    return get_push_ma_detail()
+
+
 # ── 超买超卖收盘报告配置 ────────────────────────────────────
 _OO_REPORT_CATEGORIES = ("reached", "near", "far")
 
@@ -437,7 +450,7 @@ def snapshot() -> dict:
     if isinstance(raw_sources, list):
         avail = _available_set()
         seen: set[str] = set()
-        sources = [s for s in raw_sources if str(s) in avail and str(s) not in seen and not seen.add(str(s))]  # noqa: B009
+        sources = [s for s in raw_sources if str(s) in avail and str(s) not in seen and not seen.add(str(s))]
     else:
         sources = ["sina"]
     modules = {
@@ -464,5 +477,6 @@ def snapshot() -> dict:
         "modules": modules,
         "overbought_pct": _f("free_realtime_overbought_pct", 5.0),
         "oversold_pct": _f("free_realtime_oversold_pct", 5.0),
+        "push_ma_detail": _b("free_realtime_push_ma_detail", False),
         "available_sources": sorted(_available_set()),
     }

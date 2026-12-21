@@ -1,4 +1,4 @@
-import { Gauge, FlaskConical, TrendingUp } from 'lucide-react'
+import { FlaskConical, TrendingUp } from 'lucide-react'
 import type { FrontendExtension } from '@/extensions/types'
 import { FreeRealtimeConfigPage } from './FreeRealtimeConfigPage'
 import { FreeRealtimeTestPage } from './FreeRealtimeTestPage'
@@ -26,13 +26,6 @@ const extension: FrontendExtension = {
   ],
   navigation: [
     {
-      id: 'free-realtime-nav',
-      routeId: 'free-realtime-config',
-      label: 'A股免费实时行情',
-      icon: Gauge,
-      order: 470,
-    },
-    {
       id: 'free-realtime-overbought-nav',
       routeId: 'free-realtime-overbought-oversold',
       label: '超买超卖',
@@ -42,9 +35,9 @@ const extension: FrontendExtension = {
     {
       id: 'free-realtime-test-nav',
       routeId: 'free-realtime-test',
-      label: '免费行情测试',
+      label: '工具测试',
       icon: FlaskConical,
-      order: 480,
+      order: 500,
     },
   ],
 }

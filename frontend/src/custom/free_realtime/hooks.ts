@@ -1,9 +1,18 @@
 // 免费实时行情共享轮询 hooks — 统一 status query key 与轮询节奏
 import { useQuery } from '@tanstack/react-query'
+import { usePreferences } from '@/lib/useSharedQueries'
 import { freeRealtimeApi } from './api'
 
 export const FR_STATUS_KEY = ['free-realtime', 'status'] as const
 export const FR_TEST_STATUS_KEY = ['free-realtime-test', 'status'] as const
+/** 工具测试页（设置 → 菜单里的隐藏项 ID 即路由路径） */
+export const TOOL_TEST_NAV_PATH = '/free-realtime-test'
+
+/** 「工具测试」菜单被隐藏时返回 true：业务模块应固定使用真实行情、不展示 真实/Mock 切换按钮。 */
+export function useMockSwitchHidden(): boolean {
+  const { data: prefs } = usePreferences()
+  return (prefs?.nav_hidden ?? []).includes(TOOL_TEST_NAV_PATH)
+}
 
 /** 免费实时行情调度器状态（运行时 5s / 停止时 15s 轮询） */
 export function useFreeRealtimeSchedulerStatus(enabled = true) {

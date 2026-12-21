@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import time as _time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -80,6 +80,9 @@ class OverboughtSignal:
     deviation_pct: float   # 正=超买方向, 负=超卖方向
     direction: str          # "overbought" / "oversold"
     threshold_pct: float
+    # MA5 计算依据：最近 4 个交易日 raw_close（升序）+ 当日实时价 = MA5。
+    # 带默认值保持旧构造点（含测试）兼容；前端详情弹窗与群推送用它展示完整算式。
+    prev_closes: list[float] = field(default_factory=list)
 
 
 def _load_recent_closes(repository, symbol: str, n: int = 4) -> list[float]:
@@ -256,16 +259,28 @@ def evaluate(
                 symbol=symbol, name=name, ts_ms=ts_ms,
                 last_price=float(last), ma5=ma5,
                 deviation_pct=deviation, direction="overbought",
-                threshold_pct=overbought,
+                threshold_pct=overbought, prev_closes=closes,
             ))
         elif -deviation >= oversold:
             out.append(OverboughtSignal(
                 symbol=symbol, name=name, ts_ms=ts_ms,
                 last_price=float(last), ma5=ma5,
                 deviation_pct=deviation, direction="oversold",
-                threshold_pct=oversold,
+                threshold_pct=oversold, prev_closes=closes,
             ))
     return out
+
+
+def ma5_formula(sig: OverboughtSignal) -> str:
+    """MA5 完整算式：前4日收盘 + 当日实时价。
+
+    供群推送和前端详情弹窗共用，避免两处口径不一致。空 prev_closes
+    （旧数据/测试构造）时退化为只展示已聚合值。
+    """
+    if not sig.prev_closes:
+        return f"MA5 {sig.ma5:.2f}"
+    prev = "+".join(f"{c:.2f}" for c in sig.prev_closes)
+    return f"({prev}+{sig.last_price:.2f})/5={sig.ma5:.2f}"
 
 
 def to_dict(sig: OverboughtSignal) -> dict[str, Any]:
@@ -278,4 +293,6 @@ def to_dict(sig: OverboughtSignal) -> dict[str, Any]:
         "deviation_pct": sig.deviation_pct,
         "direction": sig.direction,
         "threshold_pct": sig.threshold_pct,
+        "prev_closes": list(sig.prev_closes),
+        "ma5_formula": ma5_formula(sig),
     }

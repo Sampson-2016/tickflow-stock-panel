@@ -42,9 +42,9 @@ function SharedSymbolsSection() {
   })
   const items = collectQ.data?.items ?? []
   return (
-    <section className="rounded border p-4">
+    <section className="rounded-card border border-border bg-base/30 p-4">
       <h2 className="mb-2 text-lg font-medium">标的来源（共享）</h2>
-      <p className="mb-3 text-sm text-muted-foreground">
+      <p className="mb-3 text-sm text-muted">
         调度器与测试页循环每轮实际拉取的标的，来自「持仓T / 自选股 / 超买超卖」三个模块已启用标的的合集。
       </p>
       {items.length === 0 ? (
@@ -92,7 +92,7 @@ function toDraft(c: FreeRealtimeConfig): Draft {
   }
 }
 
-export function FreeRealtimeConfigPage() {
+export function FreeRealtimeConfigPage({ embedded = false }: { embedded?: boolean }) {
   const qc = useQueryClient()
   const configQ = useQuery({
     queryKey: configKey(),
@@ -174,14 +174,20 @@ export function FreeRealtimeConfigPage() {
   const running = status?.running ?? false
 
   return (
-    <div className="mx-auto max-w-4xl space-y-6 p-4">
-      <header className="flex items-center justify-between">
-        <div>
-          <h1 className="text-xl font-semibold">A股免费实时行情</h1>
-          <p className="text-sm text-muted-foreground">
+    <div className={embedded ? 'space-y-4' : 'mx-auto max-w-4xl space-y-6 p-4'}>
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        {embedded ? (
+          <p className="text-xs text-muted">
             统一调度新浪 / 腾讯 / 东财免费接口；多源交替轮询，失败自动熔断。
           </p>
-        </div>
+        ) : (
+          <div>
+            <h1 className="text-xl font-semibold">分时行情配置</h1>
+            <p className="text-sm text-muted">
+              统一调度新浪 / 腾讯 / 东财免费接口；多源交替轮询，失败自动熔断。
+            </p>
+          </div>
+        )}
         <div className="flex gap-2">
           {running ? (
             <button
@@ -225,16 +231,16 @@ export function FreeRealtimeConfigPage() {
       {/* 标的来源（共享）：调度器/测试页循环每轮实际拉取的标的，中文名+代码+来源模块 */}
       <SharedSymbolsSection />
 
-      <section className="rounded border p-4">
+      <section className="rounded-card border border-border bg-base/30 p-4">
         <h2 className="mb-3 text-lg font-medium">全局配置</h2>
         {!draft ? (
-          <div className="text-muted-foreground">加载中…</div>
+          <div className="text-muted">加载中…</div>
         ) : (
           <div className="space-y-4">
             <div className="flex items-center justify-between">
               <div>
                 <div className="font-medium">全局开关</div>
-                <div className="text-sm text-muted-foreground">
+                <div className="text-sm text-muted">
                   关闭后调度器停止轮询；三个模块不再拉取数据
                 </div>
               </div>
@@ -249,7 +255,7 @@ export function FreeRealtimeConfigPage() {
 
             <div className="grid grid-cols-2 gap-3">
               <label className="block">
-                <span className="text-sm text-muted-foreground">轮询间隔 (秒)</span>
+                <span className="text-sm text-muted">轮询间隔 (秒)</span>
                 <input
                   className={INPUT_CLS}
                   type="number"
@@ -262,7 +268,7 @@ export function FreeRealtimeConfigPage() {
                 />
               </label>
               <label className="block">
-                <span className="text-sm text-muted-foreground">落盘保留天数</span>
+                <span className="text-sm text-muted">落盘保留天数</span>
                 <input
                   className={INPUT_CLS}
                   type="number"
@@ -277,7 +283,7 @@ export function FreeRealtimeConfigPage() {
             </div>
 
             <div>
-              <span className="text-sm text-muted-foreground">数据源（多选 = 交替轮询）</span>
+              <span className="text-sm text-muted">数据源（多选 = 交替轮询）</span>
               <div className="mt-1 flex flex-wrap gap-2">
                 {configQ.data?.available_sources.map((s) => (
                   <button
@@ -332,7 +338,7 @@ export function FreeRealtimeConfigPage() {
         )}
       </section>
 
-      <section className="rounded border p-4">
+      <section className="rounded-card border border-border bg-base/30 p-4">
         <h2 className="mb-3 text-lg font-medium">运行状态</h2>
         {status ? (
           <div className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
@@ -362,7 +368,7 @@ export function FreeRealtimeConfigPage() {
             {/* mock 落盘文件不在此处展示 — 本页面用于正式开发，mock 相关展示由测试页承担 */}
           </div>
         ) : (
-          <div className="text-muted-foreground">加载中…</div>
+          <div className="text-muted">加载中…</div>
         )}
       </section>
     </div>
@@ -372,7 +378,7 @@ export function FreeRealtimeConfigPage() {
 function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="rounded border p-2">
-      <div className="text-xs text-muted-foreground">{label}</div>
+      <div className="text-xs text-muted">{label}</div>
       <div className="font-medium">{value}</div>
     </div>
   )

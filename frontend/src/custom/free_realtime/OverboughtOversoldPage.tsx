@@ -13,6 +13,7 @@ import {
   Trash2,
   TrendingDown,
   TrendingUp,
+  X,
 } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
 import { EmptyState } from '@/components/EmptyState'
@@ -32,7 +33,7 @@ import {
   type FreeRealtimeOverboughtSymbol,
   type FreeRealtimeStatus,
 } from './api'
-import { FR_STATUS_KEY, useFreeRealtimeSchedulerStatus, useFreeRealtimeTestStatus } from './hooks'
+import { FR_STATUS_KEY, useFreeRealtimeSchedulerStatus, useFreeRealtimeTestStatus, useMockSwitchHidden } from './hooks'
 
 const QK = ['free-realtime-overbought'] as const
 const symbolsKey = () => [...QK, 'symbols'] as const
@@ -44,6 +45,8 @@ export function OverboughtOversoldPage() {
   const [configCollapsed, setConfigCollapsed] = useState(true)
   const [filter, setFilter] = useState<'all' | 'signals' | 'enabled'>('all')
   const [addOpen, setAddOpen] = useState(false)
+  // 点击信号卡片：切换右侧标的同时展示该条完整判定依据（含 MA5 算式）
+  const [detailSignal, setDetailSignal] = useState<FreeRealtimeOverboughtSignal | null>(null)
   // 数据源视图：real 真实行情 / mock 测试页虚拟行情（mock 运行中才可切）
   // sessionStorage 持久化：刷新页面后保持在原视图
   const [dataSource, setDataSource] = useState<'real' | 'mock'>(() => {
@@ -53,6 +56,9 @@ export function OverboughtOversoldPage() {
       return 'real'
     }
   })
+  // 「工具测试」在菜单设置中被隐藏时：不展示 真实/Mock 切换，固定使用真实行情
+  const mockSwitchHidden = useMockSwitchHidden()
+  const activeSource: 'real' | 'mock' = mockSwitchHidden ? 'real' : dataSource
   const switchDataSource = (k: 'real' | 'mock') => {
     setDataSource(k)
     try {
@@ -77,8 +83,8 @@ export function OverboughtOversoldPage() {
 
   // 在线评估信号（跟随数据源视图：mock 视图优先取 mock tick 评估）
   const signalsQ = useQuery({
-    queryKey: [...signalsKey(), dataSource],
-    queryFn: () => freeRealtimeApi.overboughtSignals(dataSource),
+    queryKey: [...signalsKey(), activeSource],
+    queryFn: () => freeRealtimeApi.overboughtSignals(activeSource),
     refetchInterval: (q) => {
       const frRunning = !!q.state.data?.evaluated && q.state.data?.evaluated > 0
       return frRunning ? 5000 : 15000
@@ -123,10 +129,10 @@ export function OverboughtOversoldPage() {
   // 必须等测试页状态真正加载（isSuccess）后再判断，否则刷新瞬间
   // mock_running 还是 undefined，会把持久化的 Mock 视图错误地切回真实。
   useEffect(() => {
-    if (frTestStatusQ.isSuccess && dataSource === 'mock' && !frTestStatusQ.data?.mock_running) {
+    if (frTestStatusQ.isSuccess && activeSource === 'mock' && !frTestStatusQ.data?.mock_running) {
       switchDataSource('real')
     }
-  }, [frTestStatusQ.isSuccess, frTestStatusQ.data, dataSource])
+  }, [frTestStatusQ.isSuccess, frTestStatusQ.data, activeSource])
 
   // 信号按 symbol 索引，便于列表加徽章
   const signalBySymbol = useMemo(() => {
@@ -162,24 +168,26 @@ export function OverboughtOversoldPage() {
           <h1 className="text-base font-semibold text-foreground">超买超卖</h1>
         </div>
         <div className="flex items-center gap-2">
-          {/* 数据源切换：mock 运行中才可切到 mock 视图 */}
-          <div className="flex rounded-btn border border-border overflow-hidden text-[11px]" title="数据源视图">
-            {(['real', 'mock'] as const).map((k) => (
-              <button
-                key={k}
-                type="button"
-                disabled={k === 'mock' && !mockRunning}
-                className={`px-2 h-7 ${
-                  dataSource === k
-                    ? 'bg-accent text-white'
-                    : 'bg-elevated text-secondary hover:text-foreground disabled:opacity-40'
-                }`}
-                onClick={() => switchDataSource(k)}
-              >
-                {k === 'real' ? '真实' : 'Mock'}
-              </button>
-            ))}
-          </div>
+          {/* 数据源切换：工具测试菜单隐藏后固定真实行情，不展示切换 */}
+          {!mockSwitchHidden && (
+            <div className="flex rounded-btn border border-border overflow-hidden text-[11px]" title="数据源视图">
+              {(['real', 'mock'] as const).map((k) => (
+                <button
+                  key={k}
+                  type="button"
+                  disabled={k === 'mock' && !mockRunning}
+                  className={`px-2 h-7 ${
+                    activeSource === k
+                      ? 'bg-accent text-white'
+                      : 'bg-elevated text-secondary hover:text-foreground disabled:opacity-40'
+                  }`}
+                  onClick={() => switchDataSource(k)}
+                >
+                  {k === 'real' ? '真实' : 'Mock'}
+                </button>
+              ))}
+            </div>
+          )}
           <button
             className={BTN_GHOST}
             onClick={() => {
@@ -321,7 +329,7 @@ export function OverboughtOversoldPage() {
                   <StockPanel
                     symbol={selectedSymbol}
                     showIntraday
-                    intradayKind={dataSource}
+                    intradayKind={activeSource}
                     height={520}
                     className="min-w-0"
                     refetchIntervalMs={intradayRefetchMs}
@@ -352,7 +360,10 @@ export function OverboughtOversoldPage() {
                         key={sig.symbol}
                         sig={sig}
                         selected={selectedSymbol === sig.symbol}
-                        onClick={() => setSelectedSymbol(sig.symbol)}
+                        onClick={() => {
+                          setSelectedSymbol(sig.symbol)
+                          setDetailSignal(sig)
+                        }}
                       />
                     ))}
                 </div>
@@ -368,6 +379,122 @@ export function OverboughtOversoldPage() {
         hideHkInput
         onAdd={(symbol, name) => addMut.mutateAsync({ symbol, name })}
       />
+
+      {/* 信号详情：卡片只显示结论数字，点击后展开 MA5 算式与偏离计算依据 */}
+      {detailSignal && (
+        <div
+          className="fixed inset-0 z-50 grid place-items-center bg-black/60"
+          onClick={() => setDetailSignal(null)}
+        >
+          <div
+            className="bg-surface border border-border rounded-card p-5 w-[520px] max-w-[calc(100vw-32px)] shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-sm font-medium text-foreground flex items-center gap-2">
+                <Activity className="h-4 w-4 text-accent" /> 信号详情
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDetailSignal(null)}
+                className="h-7 w-7 grid place-items-center rounded-btn text-muted hover:bg-elevated hover:text-foreground"
+                aria-label="关闭"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div className="flex items-center gap-2">
+                <span
+                  className={`px-1.5 rounded font-mono font-bold text-[11px] ${
+                    detailSignal.direction === 'overbought'
+                      ? 'bg-bull/10 text-bull'
+                      : 'bg-bear/10 text-bear'
+                  }`}
+                >
+                  {detailSignal.direction === 'overbought' ? '超买' : '超卖'}
+                </span>
+                <span className="font-medium text-foreground">
+                  {detailSignal.name || detailSignal.symbol}
+                </span>
+                <span className="font-mono text-muted">{detailSignal.symbol}</span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-y-2 rounded-btn bg-elevated/40 p-3">
+                <div>
+                  <span className="text-muted mr-2">行情时间</span>
+                  <span className="font-mono">
+                    {new Date(detailSignal.ts_ms).toLocaleString('zh-CN', { hour12: false })}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-muted mr-2">方向</span>
+                  <span>{detailSignal.direction === 'overbought' ? '超买' : '超卖'}</span>
+                </div>
+                <div>
+                  <span className="text-muted mr-2">现价</span>
+                  <span className="font-mono">{detailSignal.last_price.toFixed(2)}</span>
+                </div>
+                <div>
+                  <span className="text-muted mr-2">MA5</span>
+                  <span className="font-mono">{detailSignal.ma5.toFixed(2)}</span>
+                </div>
+                <div>
+                  <span className="text-muted mr-2">偏离</span>
+                  <span
+                    className={`font-mono ${
+                      detailSignal.direction === 'overbought' ? 'text-bull' : 'text-bear'
+                    }`}
+                  >
+                    {detailSignal.deviation_pct > 0 ? '+' : ''}
+                    {detailSignal.deviation_pct.toFixed(2)}%
+                  </span>
+                </div>
+                <div>
+                  <span className="text-muted mr-2">阈值</span>
+                  <span className="font-mono">{detailSignal.threshold_pct.toFixed(2)}%</span>
+                </div>
+              </div>
+
+              <div>
+                <div className="text-muted mb-1">MA5 计算依据</div>
+                <div className="whitespace-pre-wrap rounded-btn border border-border bg-elevated/30 p-3 leading-relaxed text-foreground font-mono">
+                  {detailSignal.ma5_formula || `MA5 ${detailSignal.ma5.toFixed(2)}`}
+                  {!!detailSignal.prev_closes?.length && (
+                    <span className="block mt-1 text-muted font-sans">
+                      前 4 个交易日收盘 + 当日实时价，取平均
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <div className="text-muted mb-1">判定依据</div>
+                <div className="whitespace-pre-wrap rounded-btn border border-border bg-elevated/30 p-3 leading-relaxed text-foreground font-mono">
+                  偏离 = ({detailSignal.last_price.toFixed(2)} − {detailSignal.ma5.toFixed(2)}) /{' '}
+                  {detailSignal.ma5.toFixed(2)} = {detailSignal.deviation_pct > 0 ? '+' : ''}
+                  {detailSignal.deviation_pct.toFixed(2)}%
+                  {'\n'}绝对值 {Math.abs(detailSignal.deviation_pct).toFixed(2)}%
+                  {Math.abs(detailSignal.deviation_pct) >= detailSignal.threshold_pct
+                    ? ` ≥ 阈值 ${detailSignal.threshold_pct.toFixed(2)}%，触发${detailSignal.direction === 'overbought' ? '超买' : '超卖'}`
+                    : ` < 阈值 ${detailSignal.threshold_pct.toFixed(2)}%`}
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-4 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setDetailSignal(null)}
+                className="h-8 px-3 rounded-btn border border-border bg-elevated text-xs text-foreground hover:bg-elevated/70"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -603,7 +730,7 @@ function ConfigSection({ status }: { status: FreeRealtimeStatus }) {
               className={BTN_PRIMARY}
               onClick={() => startMut.mutate()}
               disabled={!status.enabled || startMut.isPending}
-              title={!status.enabled ? '请先在 A 股免费实时行情页面打开全局开关' : '启动采集'}
+              title={!status.enabled ? '请先在数据页「分时行情配置」打开全局开关' : '启动采集'}
             >
               <Play className="h-3.5 w-3.5" /> 启动采集
             </button>

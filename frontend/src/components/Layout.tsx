@@ -21,33 +21,14 @@ import {
 } from '@/lib/useSharedMutations'
 import { QK } from '@/lib/queryKeys'
 import {
-  Siren,
-  Star,
-  ScanSearch,
-  History,
-  Pickaxe,
-  FileText,
   Settings,
   DatabaseZap,
-  Database,
   Loader2,
-  LayoutDashboard,
   Tags,
-  TrendingUp,
-  Flame,
-  Zap,
   BarChart3,
   Gauge,
   Sparkles,
-  Layers3,
-  Landmark,
-  RadioTower,
   CheckCircle2,
-  MessageCircle,
-  LayoutGrid,
-  BookOpenCheck,
-  LineChart,
-  Activity,
   ChevronRight,
   ChevronDown,
   Sun,
@@ -69,6 +50,7 @@ import { setCurrentTotal as setAlertTotal, useUnreadAlerts } from '@/lib/monitor
 import { useMarket } from '@/lib/market'
 import { ExtensionSlot } from '@/extensions/ExtensionSlot'
 import { getFrontendExtensionNavigation } from '@/extensions/registry'
+import { CORE_NAV as nav } from '@/lib/navItems'
 
 // 品牌色 — 只用于 logo / brand 区域,不影响功能语义色
 const BRAND = '#8B5CF6'
@@ -81,31 +63,6 @@ const CORE_INDEXES = [
 ] as const
 
 type CoreIndex = (typeof CORE_INDEXES)[number]
-
-const nav = [
-  { to: '/',                label: '看板',     icon: LayoutDashboard },
-  { to: '/watchlist',  label: '自选',   icon: Star },
-  { to: '/screener',   label: '策略',   icon: ScanSearch },
-  { to: '/backtest',   label: '回测', icon: History },
-  { to: '/mining',     label: '挖掘', icon: Pickaxe },
-  { to: '/stock-analysis',    label: '个股分析', icon: TrendingUp },
-  { to: '/tools/etf-watch', label: 'ETF 观察', icon: LineChart },
-  { to: '/limit-ladder', label: '连板梯队', icon: Flame },
-  { to: '/zt-monitor', label: '涨停监控', icon: Zap },
-  { to: '/concept-analysis', label: '概念分析', icon: Layers3 },
-  { to: '/industry-analysis', label: '行业分析', icon: Landmark },
-  { to: '/financials', label: '财务分析', icon: FileText },
-  { to: '/monitor', label: '监控中心', icon: RadioTower },
-  { to: '/regime', label: '市场环境', icon: Gauge },
-  { to: '/tools/fear-greed', label: '恐惧贪婪', icon: Activity },
-  { to: '/abnormal', label: '异动监控', icon: Siren },
-  { to: '/review',      label: '复盘',   icon: BookOpenCheck },
-  { to: '/indices', label: '指数', icon: BarChart3 },
-  { to: '/data',       label: '数据',   icon: Database },
-  { to: '/tools/jiucai', label: '韭菜公社', icon: MessageCircle },
-  { to: '/tools/yuntu', label: '大盘云图', icon: LayoutGrid },
-  { to: '/tools/wencai', label: '问财', icon: Sparkles },
-] as const
 
 /** 亮/暗主题切换 — 状态存 localStorage, 生效见 lib/theme.ts */
 function ThemeToggle() {

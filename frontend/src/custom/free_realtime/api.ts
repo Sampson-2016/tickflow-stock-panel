@@ -12,6 +12,7 @@ export const freeRealtimeApi = {
       retention_days: number
       overbought_pct: number
       oversold_pct: number
+      push_ma_detail: boolean
       modules: Partial<{ position_t: boolean; overbought_oversold: boolean; watchlist: boolean }>
     }>,
   ) => Promise<Awaited<ReturnType<typeof api.freeRealtimeGetConfig>>>,

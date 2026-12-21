@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
-import {Database, Play, Loader2, HardDrive, Clock, Calendar, CheckSquare, Trash2, Plus, Wifi, SlidersHorizontal, AlertTriangle, Info, WandSparkles} from 'lucide-react'
+import {Database, Play, Loader2, HardDrive, Clock, Calendar, CheckSquare, Trash2, Plus, Wifi, SlidersHorizontal, AlertTriangle, Info, WandSparkles, Activity} from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { EndpointTestDialog } from '@/components/EndpointTestDialog'
 import { api, type ExtDataConfig } from '@/lib/api'
@@ -38,6 +38,7 @@ import { Skeleton } from '@/components/data/Skeleton'
 import { ExtDataStatCard } from '@/components/ext-data/ExtDataStatCard'
 import { CreateExtDialog } from '@/components/ext-data/CreateExtDialog'
 import { EditExtDialog } from '@/components/ext-data/EditExtDialog'
+import { FreeRealtimeConfigPage } from '@/custom/free_realtime/FreeRealtimeConfigPage'
 
 export function Data() {
   const qc = useQueryClient()
@@ -949,6 +950,14 @@ export function Data() {
                 暂无同步记录 — 点右上角"立即同步"开始。
               </div>
             )}
+          </div>
+        </div>
+
+        {/* 分时行情配置（原 A股免费实时行情，嵌入数据页） */}
+        <div>
+          <SectionTitle icon={Activity}>分时行情配置</SectionTitle>
+          <div className="mt-3 rounded-card border border-border bg-surface p-4">
+            <FreeRealtimeConfigPage embedded />
           </div>
         </div>
 

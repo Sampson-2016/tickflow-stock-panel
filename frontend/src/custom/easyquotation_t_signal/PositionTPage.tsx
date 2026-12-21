@@ -10,6 +10,7 @@ import {
   Plus,
   Settings2,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react'
 import { EmptyState } from '@/components/EmptyState'
@@ -17,11 +18,13 @@ import { StockPanel } from '@/components/StockPanel'
 import {
   useFreeRealtimeIntradayRefetchMs,
   useFreeRealtimeTestStatus,
+  useMockSwitchHidden,
 } from '@/custom/free_realtime/hooks'
 import { AddPositionDialog } from './AddPositionDialog'
 import {
   tSignalApi,
   type TSignalConfig,
+  type TSignalItem,
   type TSignalStatItem,
 } from './api'
 
@@ -294,6 +297,8 @@ export function PositionTPage() {
     setSearchParams(next, { replace: true })
   }
   const [addOpen, setAddOpen] = useState(false)
+  // 点击「今日信号」时展示该条完整判定依据（列表里 detail 被截断）
+  const [detailSignal, setDetailSignal] = useState<TSignalItem | null>(null)
   // 配置区折叠状态：默认折叠，让列表+详情占主屏
   const [configCollapsed, setConfigCollapsed] = useState(true)
   // 数据源视图：real 真实行情 / mock 测试页虚拟行情
@@ -305,6 +310,9 @@ export function PositionTPage() {
       return 'real'
     }
   })
+  // 「工具测试」在菜单设置中被隐藏时：不展示 真实/Mock 切换，固定使用真实行情
+  const mockSwitchHidden = useMockSwitchHidden()
+  const activeSource: 'real' | 'mock' = mockSwitchHidden ? 'real' : dataSource
   const switchDataSource = (k: 'real' | 'mock') => {
     setDataSource(k)
     try {
@@ -386,10 +394,10 @@ export function PositionTPage() {
   // 注意：必须等测试页状态真正加载（isSuccess）后再判断，否则刷新瞬间
   // mock_running 还是 undefined，会把持久化的 Mock 视图错误地切回真实。
   useEffect(() => {
-    if (frTestStatusQ.isSuccess && dataSource === 'mock' && !frTestStatusQ.data?.mock_running) {
+    if (frTestStatusQ.isSuccess && activeSource === 'mock' && !frTestStatusQ.data?.mock_running) {
       switchDataSource('real')
     }
-  }, [frTestStatusQ.isSuccess, frTestStatusQ.data, dataSource])
+  }, [frTestStatusQ.isSuccess, frTestStatusQ.data, activeSource])
 
   // 选中标的如果不在列表里 (被删了), 自动清空（useEffect 中执行，避免渲染期 setState）
   useEffect(() => {
@@ -407,32 +415,44 @@ export function PositionTPage() {
     }
   }, [selectedSymbol, positions])
 
+  // 信号详情弹窗：Esc 关闭
+  useEffect(() => {
+    if (!detailSignal) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDetailSignal(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [detailSignal])
+
   return (
     <div className="h-full flex flex-col">
       <header className="px-6 py-4 border-b border-border bg-surface/50">
         <div className="flex items-center gap-2">
           <BellRing className="h-5 w-5 text-accent" />
           <h1 className="text-lg font-medium text-foreground">持仓 T</h1>
-          <div className="ml-auto flex rounded-btn border border-border overflow-hidden text-[11px]" title="数据源视图">
-            {(['real', 'mock'] as const).map((k) => (
-              <button
-                key={k}
-                type="button"
-                disabled={k === 'mock' && !frTestStatusQ.data?.mock_running}
-                className={`px-2 h-7 ${
-                  dataSource === k
-                    ? 'bg-accent text-white'
-                    : 'bg-elevated text-secondary hover:text-foreground disabled:opacity-40'
-                }`}
-                onClick={() => switchDataSource(k)}
-              >
-                {k === 'real' ? '真实' : 'Mock'}
-              </button>
-            ))}
-          </div>
+          {!mockSwitchHidden && (
+            <div className="ml-auto flex rounded-btn border border-border overflow-hidden text-[11px]" title="数据源视图">
+              {(['real', 'mock'] as const).map((k) => (
+                <button
+                  key={k}
+                  type="button"
+                  disabled={k === 'mock' && !frTestStatusQ.data?.mock_running}
+                  className={`px-2 h-7 ${
+                    activeSource === k
+                      ? 'bg-accent text-white'
+                      : 'bg-elevated text-secondary hover:text-foreground disabled:opacity-40'
+                  }`}
+                  onClick={() => switchDataSource(k)}
+                >
+                  {k === 'real' ? '真实' : 'Mock'}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
         <p className="mt-1 text-xs text-secondary">
-          主动维护「要做 T 的持仓」列表 — 行情拉取由「A 股免费实时行情」统一调度（间隔/时段/开关），命中规则即推飞书 + 落库。
+          主动维护「要做 T 的持仓」列表 — 行情拉取由「分时行情配置」（数据页）统一调度（间隔/时段/开关），命中规则即推飞书 + 落库。
           单票详情页可看当日分时图与历史信号点位。
         </p>
       </header>
@@ -445,7 +465,7 @@ export function PositionTPage() {
         ) : (
           <>
             {/* 可折叠配置区：折叠后只显示状态条。
-                行情拉取已由「A 股免费实时行情」统一收口（间隔/时段/模块开关），
+                行情拉取已由「分时行情配置」统一收口（间隔/时段/模块开关），
                 此处仅保留阈值与策略配置，不再有全局启停。 */}
             <div className="bg-surface border border-border rounded-card overflow-hidden">
               <button
@@ -569,7 +589,10 @@ export function PositionTPage() {
                           return (
                             <button
                               key={`${s.ts_ms}-${s.symbol}-${s.kind}-${i}`}
-                              onClick={() => setSelectedSymbol(s.symbol)}
+                              onClick={() => {
+                                setSelectedSymbol(s.symbol)
+                                setDetailSignal(s)
+                              }}
                               className="w-full text-left px-3 py-1.5 border-b border-line/30 last:border-b-0 hover:bg-accent/5 flex items-start gap-2 text-xs"
                             >
                               <span
@@ -625,7 +648,7 @@ export function PositionTPage() {
                   key={selectedSymbol}
                   symbol={selectedSymbol}
                   showIntraday
-                  intradayKind={dataSource}
+                  intradayKind={activeSource}
                   height={560}
                   className="min-w-0"
                   refetchIntervalMs={intradayRefetchMs}
@@ -642,6 +665,123 @@ export function PositionTPage() {
           </>
         )}
       </div>
+
+      {/* 今日信号详情：列表里 detail 一行截断，点击后完整展示判定依据 */}
+      {detailSignal && (
+        <div
+          className="fixed inset-0 z-50 grid place-items-center bg-black/60"
+          onClick={() => setDetailSignal(null)}
+        >
+          <div
+            className="bg-surface border border-border rounded-card p-5 w-[520px] max-w-[calc(100vw-32px)] shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-sm font-medium text-foreground flex items-center gap-2">
+                <BellRing className="h-4 w-4 text-accent" /> 信号详情
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDetailSignal(null)}
+                className="h-7 w-7 grid place-items-center rounded-btn text-muted hover:bg-elevated hover:text-foreground"
+                aria-label="关闭"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3 text-xs">
+              <div className="flex items-center gap-2">
+                <span
+                  className={`px-1.5 rounded font-mono font-bold text-[11px] ${
+                    detailSignal.side === 'buy'
+                      ? 'bg-up/10 text-up'
+                      : detailSignal.side === 'sell'
+                        ? 'bg-down/10 text-down'
+                        : 'bg-muted/40 text-muted'
+                  }`}
+                >
+                  {detailSignal.side === 'buy' ? 'B' : detailSignal.side === 'sell' ? 'S' : '·'}
+                </span>
+                <span className="font-medium text-foreground">
+                  {detailSignal.name || detailSignal.symbol}
+                </span>
+                <span className="font-mono text-muted">{detailSignal.symbol}</span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-y-2 rounded-btn bg-elevated/40 p-3">
+                <div>
+                  <span className="text-muted mr-2">时间</span>
+                  <span className="font-mono">
+                    {new Date(detailSignal.ts_ms).toLocaleString('zh-CN', { hour12: false })}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-muted mr-2">共振分</span>
+                  <span className="font-mono">
+                    {typeof detailSignal.score === 'number' ? detailSignal.score.toFixed(0) : '-'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-muted mr-2">触发价</span>
+                  <span className="font-mono">{detailSignal.price.toFixed(3)}</span>
+                </div>
+                <div>
+                  <span className="text-muted mr-2">涨跌幅</span>
+                  <span className="font-mono">
+                    {detailSignal.change_pct > 0 ? '+' : ''}
+                    {detailSignal.change_pct.toFixed(2)}%
+                  </span>
+                </div>
+                <div>
+                  <span className="text-muted mr-2">昨收</span>
+                  <span className="font-mono">{detailSignal.prev_close.toFixed(3)}</span>
+                </div>
+                <div>
+                  <span className="text-muted mr-2">级别 / 来源</span>
+                  <span>
+                    {detailSignal.severity === 'high' ? '高' : '中'} ·{' '}
+                    {detailSignal.source === 'mock' ? '模拟' : '真实'}
+                  </span>
+                </div>
+              </div>
+
+              <div>
+                <div className="text-muted mb-1">命中策略</div>
+                <div className="flex flex-wrap gap-1">
+                  {(detailSignal.kinds?.length ? detailSignal.kinds : [detailSignal.kind]).map(
+                    (kind) => (
+                      <span
+                        key={kind}
+                        className="px-1.5 py-0.5 rounded bg-accent/10 text-accent text-[11px]"
+                      >
+                        {STRATEGY_OPTIONS.find((o) => o.key === kind)?.label ?? kind}
+                      </span>
+                    ),
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <div className="text-muted mb-1">判定依据</div>
+                <div className="whitespace-pre-wrap rounded-btn border border-border bg-elevated/30 p-3 leading-relaxed text-foreground">
+                  {detailSignal.detail || '无'}
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-4 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setDetailSignal(null)}
+                className="h-8 px-3 rounded-btn border border-border bg-elevated text-xs text-foreground hover:bg-elevated/70"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <AddPositionDialog open={addOpen} onClose={() => setAddOpen(false)} />
     </div>

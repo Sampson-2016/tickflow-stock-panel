@@ -46,6 +46,7 @@ class ConfigIn(BaseModel):
     retention_days: int | None = None
     overbought_pct: float | None = None
     oversold_pct: float | None = None
+    push_ma_detail: bool | None = None
     modules: dict[str, bool] | None = None
 
 
@@ -74,6 +75,8 @@ def put_config(payload: ConfigIn) -> dict:
                     detail="overbought_pct 与 oversold_pct 必须成对传递",
                 )
             fr_config.set_overbought_thresholds(payload.overbought_pct, payload.oversold_pct)
+        if payload.push_ma_detail is not None:
+            fr_config.set_push_ma_detail(payload.push_ma_detail)
         if payload.modules is not None:
             for mod, flag in payload.modules.items():
                 fr_config.set_module_enabled(mod, flag)
@@ -1231,11 +1234,23 @@ def _push_overbought_signals(
                 ).strftime("%H:%M:%S") if d.get("ts_ms") else "--:--:--"
             except (ValueError, OSError, OverflowError):
                 quote_time = "--:--:--"
+            # 判定依据：MA5=(前4日收盘+当日实时价)/5；偏离=(现价-MA5)/MA5。
+            # 完整计算详情默认不播报（正文只留结论数字），由「工具测试」页
+            # 的「播报加 MA 计算详情」开关控制，避免群里消息过长。
+            detail_suffix = ""
+            if fr_config.get_push_ma_detail():
+                formula = d.get("ma5_formula") or f"MA5 {d['ma5']:.2f}"
+                detail_suffix = (
+                    f"\n    依据: {formula}；"
+                    f"偏离=({d['last_price']:.2f}-{d['ma5']:.2f})/{d['ma5']:.2f}"
+                    f"={d['deviation_pct']:+.2f}%"
+                    f"{'，绝对值已达阈值' if abs(d['deviation_pct']) >= d['threshold_pct'] else ''}"
+                )
             lines.append(
                 f"- {head} 现 {d['last_price']:.2f} "
                 f"MA5 {d['ma5']:.2f} 偏离 {d['deviation_pct']:+.2f}% "
                 f"阈值 {d['threshold_pct']:.2f}% {arrow} "
-                f"行情 {quote_time}{suffix}"
+                f"行情 {quote_time}{suffix}{detail_suffix}"
             )
         body = "\n".join(lines)
         title = f"{mock_tag}超买超卖提示"

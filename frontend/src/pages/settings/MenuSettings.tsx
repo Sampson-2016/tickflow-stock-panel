@@ -22,32 +22,37 @@ import { Link } from 'react-router-dom'
 import { api } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { usePreferences } from '@/lib/useSharedQueries'
+import { CORE_NAV } from '@/lib/navItems'
+import { getFrontendExtensionNavigation } from '@/extensions/registry'
 
 interface NavEntry {
   id: string
   label: string
-  type: 'builtin' | 'analysis'
+  type: 'builtin' | 'analysis' | 'extension'
   visible: boolean
 }
 
-const BUILTIN_PAGES: NavEntry[] = [
-  { id: '/', label: '看板', type: 'builtin', visible: true },
-  { id: '/watchlist', label: '自选', type: 'builtin', visible: true },
-  { id: '/screener', label: '策略', type: 'builtin', visible: true },
-  { id: '/backtest', label: '回测', type: 'builtin', visible: true },
-  { id: '/mining', label: '挖掘', type: 'builtin', visible: true },
-  { id: '/limit-ladder', label: '连板梯队', type: 'builtin', visible: true },
-  { id: '/concept-analysis', label: '概念分析', type: 'builtin', visible: true },
-  { id: '/industry-analysis', label: '行业分析', type: 'builtin', visible: true },
-  { id: '/stock-analysis', label: '个股分析', type: 'builtin', visible: true },
-  { id: '/regime', label: '市场环境', type: 'builtin', visible: true },
-  { id: '/abnormal', label: '异动监控', type: 'builtin', visible: true },
-  { id: '/review', label: '复盘', type: 'builtin', visible: true },
-  { id: '/financials', label: '财务分析', type: 'builtin', visible: true },
-  { id: '/indices', label: '指数', type: 'builtin', visible: true },
-  { id: '/monitor', label: '监控中心', type: 'builtin', visible: true },
-  { id: '/data', label: '数据', type: 'builtin', visible: true },
-]
+const BUILTIN_PAGES: NavEntry[] = CORE_NAV.map(n => ({
+  id: n.to,
+  label: n.label,
+  type: 'builtin',
+  visible: true,
+}))
+
+/** 扩展页面（持仓T / 超买超卖 / 人气榜 / 公众号监控 / 工具测试等） */
+function getExtensionPages(): NavEntry[] {
+  try {
+    return getFrontendExtensionNavigation().map(item => ({
+      id: item.route.path,
+      label: item.label,
+      type: 'extension' as const,
+      visible: true,
+    }))
+  } catch {
+    // 注册表尚未冻结（极端情况）时不阻塞菜单设置页
+    return []
+  }
+}
 
 // ── Sortable row ──
 
@@ -100,9 +105,9 @@ function SortableItem({ entry, hidden, onToggleHidden, badgeEnabled, onToggleBad
       </div>
       <div>
         <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] ${
-          entry.type === 'analysis' ? 'bg-accent/10 text-accent' : 'bg-elevated text-muted'
+          entry.type !== 'builtin' ? 'bg-accent/10 text-accent' : 'bg-elevated text-muted'
         }`}>
-          {entry.type === 'builtin' ? '内置' : '扩展'}
+          {entry.type === 'builtin' ? '内置' : entry.type === 'analysis' ? '分析' : '扩展'}
         </span>
       </div>
       <div className="flex justify-center">
@@ -119,21 +124,21 @@ function SortableItem({ entry, hidden, onToggleHidden, badgeEnabled, onToggleBad
         </button>
       </div>
       <div className="flex justify-center">
-        {entry.type === 'builtin' ? (
-          <Link
-            to={entry.id}
-            className="rounded p-1 text-muted hover:text-accent hover:bg-accent/10 transition-colors"
-            title="打开页面"
-          >
-            <ExternalLink className="h-3.5 w-3.5" />
-          </Link>
-        ) : (
+        {entry.type === 'analysis' ? (
           <Link
             to={`/settings?tab=ext-pages`}
             className="rounded p-1 text-muted hover:text-accent hover:bg-accent/10 transition-colors"
             title="编辑扩展页面"
           >
             <Settings className="h-3.5 w-3.5" />
+          </Link>
+        ) : (
+          <Link
+            to={entry.id}
+            className="rounded p-1 text-muted hover:text-accent hover:bg-accent/10 transition-colors"
+            title="打开页面"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
           </Link>
         )}
       </div>
@@ -171,13 +176,16 @@ export function SettingsMenuSettingsPanel() {
     visible: m.visible,
   }))
 
+  const extensionEntries = useMemo(() => getExtensionPages(), [])
+
   const allEntries = useMemo(() => {
     const saved = prefs?.nav_order ?? []
     const entryMap = new Map<string, NavEntry>()
     for (const e of BUILTIN_PAGES) entryMap.set(e.id, e)
     for (const e of analysisEntries) entryMap.set(e.id, e)
+    for (const e of extensionEntries) entryMap.set(e.id, e)
 
-    if (saved.length === 0) return [...BUILTIN_PAGES, ...analysisEntries]
+    if (saved.length === 0) return [...BUILTIN_PAGES, ...analysisEntries, ...extensionEntries]
 
     const ordered: NavEntry[] = []
     const seen = new Set<string>()
@@ -188,9 +196,9 @@ export function SettingsMenuSettingsPanel() {
         seen.add(id)
       }
     }
-    for (const e of [...BUILTIN_PAGES, ...analysisEntries]) {
+    for (const e of [...BUILTIN_PAGES, ...analysisEntries, ...extensionEntries]) {
       if (seen.has(e.id)) continue
-      // 未保存过排序的新条目: 内置页插回默认位置, 分析菜单追加到末尾
+      // 未保存过排序的新条目: 内置页插回默认位置, 分析菜单/扩展页面追加到末尾
       const defaultIndex = BUILTIN_PAGES.findIndex(p => p.id === e.id)
       let anchor = -1
       if (defaultIndex > 0) {
@@ -203,7 +211,7 @@ export function SettingsMenuSettingsPanel() {
       else ordered.push(e)
     }
     return ordered
-  }, [prefs?.nav_order, analysisEntries])
+  }, [prefs?.nav_order, analysisEntries, extensionEntries])
 
   const hiddenSet = useMemo(() => new Set(prefs?.nav_hidden ?? []), [prefs?.nav_hidden])
 

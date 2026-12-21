@@ -179,6 +179,50 @@ class TestCandidateFilter:
         assert set(out["symbol"].to_list()) == {"300308.SZ", "300757.SZ"}
 
 
+class TestPushDetail:
+    """群推送正文默认精简；开启「播报加 MA 计算详情」才附完整判定依据。"""
+
+    def _push_and_capture_body(self, sig):
+        with patch(
+            "app.services.preferences.get_review_push_channels", return_value=["feishu"]
+        ), patch(
+            "app.services.preferences.get_feishu_webhook_url", return_value="https://x"
+        ), patch(
+            "app.services.webhook_adapter.send_feishu_card", return_value=True
+        ) as send:
+            ext._push_overbought_signals(
+                [sig], quoted_symbols={"600000.SH"}, day="2026-12-22"
+            )
+        assert send.called
+        return send.call_args.args[3]  # send_feishu_card(url, title, subtitle, body, secret)
+
+    def test_push_body_default_has_no_formula(self):
+        """默认开关关闭：正文不附带 MA5 完整算式（保持简短）。"""
+        sig = _sig("600000.SH")
+        sig.prev_closes = [10.1, 10.2, 10.3, 10.4]
+        with patch("app.services.free_realtime.config.get_push_ma_detail", return_value=False):
+            body = self._push_and_capture_body(sig)
+        assert "依据:" not in body
+        assert "10.10+10.20+10.30+10.40+12.00)/5" not in body
+
+    def test_push_body_includes_ma5_formula_when_enabled(self):
+        """开关开启：正文带 MA5 算式 + 偏离计算式。"""
+        sig = _sig("600000.SH")
+        sig.prev_closes = [10.1, 10.2, 10.3, 10.4]
+        with patch("app.services.free_realtime.config.get_push_ma_detail", return_value=True):
+            body = self._push_and_capture_body(sig)
+        assert "依据:" in body
+        assert "10.10+10.20+10.30+10.40+12.00)/5" in body
+        assert "偏离=(12.00-" in body
+
+    def test_to_dict_exposes_formula_fields(self):
+        sig = _sig("600000.SH")
+        sig.prev_closes = [10.1, 10.2, 10.3, 10.4]
+        d = oo.to_dict(sig)
+        assert d["prev_closes"] == [10.1, 10.2, 10.3, 10.4]
+        assert "10.40+12.00)/5" in d["ma5_formula"]
+
+
 class TestMarketSessionFilter:
     """real 链路按标的所属市场休市过滤，不能一个全局开关放行混合批次。"""
 

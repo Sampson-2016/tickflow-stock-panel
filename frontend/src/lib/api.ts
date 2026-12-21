@@ -3522,6 +3522,7 @@ export const api = {
       modules: { position_t: boolean; overbought_oversold: boolean; watchlist: boolean }
       overbought_pct: number
       oversold_pct: number
+      push_ma_detail: boolean
       available_sources: string[]
     }>('/api/free-realtime/config'),
   freeRealtimePutConfig: (patch: Record<string, unknown>) =>
@@ -3631,6 +3632,8 @@ export const api = {
         deviation_pct: number
         direction: 'overbought' | 'oversold'
         threshold_pct: number
+        prev_closes: number[]
+        ma5_formula: string
       }>
       count: number
       evaluated: number

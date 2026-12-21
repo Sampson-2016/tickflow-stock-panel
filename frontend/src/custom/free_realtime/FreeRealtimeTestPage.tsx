@@ -47,6 +47,20 @@ export function FreeRealtimeTestPage() {
       return s && (s.mock_running || s.real_loop_running) ? 5000 : false
     },
   })
+  // 群推送是否附带 MA 计算详情（与配置页共享 queryKey）
+  const configQ = useQuery({
+    queryKey: ['free-realtime', 'config'] as const,
+    queryFn: freeRealtimeApi.getConfig,
+  })
+  const pushMaDetail = !!configQ.data?.push_ma_detail
+  const pushMaDetailMut = useMutation({
+    mutationFn: (next: boolean) => freeRealtimeApi.putConfig({ push_ma_detail: next }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['free-realtime', 'config'] as const })
+      toast('推送设置已更新', 'success')
+    },
+    onError: (e: Error) => toast(e.message, 'error'),
+  })
   const [acceleration, setAcceleration] = useState<number>(1)
   const [startTime, setStartTime] = useState<string>('09:15')
   const [mode, setMode] = useState<'random' | 'real'>('random')
@@ -166,7 +180,7 @@ export function FreeRealtimeTestPage() {
   return (
     <div className="mx-auto max-w-5xl space-y-6 p-4">
       <header>
-        <h1 className="text-xl font-semibold">免费实时行情测试页</h1>
+        <h1 className="text-xl font-semibold">工具测试</h1>
         <p className="text-sm text-muted-foreground">
           Mock 与真实循环均从「持仓T 已启用 / 自选股已启用 / 超买超卖已启用」三个模块自动拉取标的，无需在此重复配置。
         </p>
@@ -200,6 +214,23 @@ export function FreeRealtimeTestPage() {
             ))}
           </div>
         )}
+      </section>
+
+      {/* ── 群推送播报设置 ── */}
+      <section className="rounded border p-4">
+        <h2 className="mb-3 text-lg font-medium">群推送播报</h2>
+        <label className="inline-flex items-center gap-2 text-sm cursor-pointer">
+          <input
+            type="checkbox"
+            checked={pushMaDetail}
+            disabled={pushMaDetailMut.isPending}
+            onChange={(e) => pushMaDetailMut.mutate(e.target.checked)}
+          />
+          播报加 MA 计算详情
+        </label>
+        <p className="mt-1 text-xs text-muted-foreground">
+          开启后，飞书/企业微信群里的超买超卖信号会附带 MA5 完整算式（前 4 日收盘 + 现价）与偏离计算过程；关闭时正文只报现价、MA5、偏离与阈值。
+        </p>
       </section>
 
       {/* ── Mock 落盘模块 ── */}
@@ -390,7 +421,7 @@ export function FreeRealtimeTestPage() {
           </div>
         </div>
         <p className="mb-3 text-sm text-muted-foreground">
-          绕过全局开关与交易时段，按「A股免费实时行情」配置的间隔轮询勾选源（仅测试用）。
+          绕过全局开关与交易时段，按「分时行情配置」配置的间隔轮询勾选源（仅测试用）。
         </p>
         <div className="flex flex-wrap gap-2">
           {status?.real_loop_running ? (
