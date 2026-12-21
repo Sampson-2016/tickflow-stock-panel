@@ -254,6 +254,11 @@ MEAN_REVERT_KINDS = (
 )
 TREND_FOLLOW_KINDS = (KIND_RANGE_BREAK, KIND_ORB)
 OPENING_GUARD_MINUTES = 30  # 开盘后前 30 分钟均值回归类需短线拐头确认 (到 10:00 止)
+# 反向翻转滞回: 同一标的由买转卖(或反之)需价格顺新方向走出足够幅度或分数明显更高
+REVERSE_FLIP_MIN_PCT = 1.5
+REVERSE_FLIP_SCORE_MARGIN = 15.0
+# 高置信门槛: 达到该分数或由多策略共振的信号才推送/上图标, 其余仅落记录
+HIGH_CONFIDENCE_SCORE = 75.0
 
 
 @dataclass
@@ -487,6 +492,8 @@ class SignalEvaluator:
     VWAP_ADAPT_BARS = 20         # VWAP 自适应阈值所需最少 bar 数
     OPENING_GUARD_MINUTES = 30   # 开盘前 30 分钟均值回归需短线拐头确认
     OPENING_PULLBACK_PCT = 0.3   # 开盘确认拐头的最小自极值回撤/反弹 (%)
+    TURN_CONFIRM_BARS = 5        # 10:00 后拐头确认回看最近 N 根分钟 bar
+    TURN_CONFIRM_PCT = 0.3       # 10:00 后拐头确认的最小自区间极值回撤/反弹 (%)
 
     # 做T策略参数（进程内窗口口径，拉取轮次 ≈ 数秒，窗口仅用于日内相对比较）
     VWAP_REVERT_PCT = 1.5     # 现价偏离当日 VWAP 的基准百分比 (会被波动率自适应放大)
@@ -730,6 +737,54 @@ class SignalEvaluator:
                 kept.append(s)
         signals[:] = kept
 
+    def _apply_turn_guard(
+        self,
+        symbol: str,
+        now_ms: int,
+        signals: list[TSignal],
+    ) -> None:
+        """开盘 30 分钟后: 均值回归买入需止跌确认, 避免下跌途中持续接飞刀。
+
+        买: 现价已自近 N 根分钟 bar 低点反弹 ≥ 阈值才放行;
+        卖侧由网格趋势过滤与开盘拐头确认负责 (上涨途中逆势卖飞);
+        量价背离自带缩量衰竭条件, 不额外要求反弹。
+        仅在 bar 与评估属同一交易日且数量足够时生效, 冷启动不干预。
+        """
+        if not signals or self._is_opening_guard(now_ms):
+            return
+        bars = self._bars(symbol)
+        if len(bars) < 3:
+            return
+        try:
+            bar_day = self._day_of(int(bars[-1].get("ts_ms") or 0))
+        except (TypeError, ValueError, OSError, OverflowError):
+            return
+        if bar_day != self._day_of(now_ms):
+            return
+        recent = bars[-self.TURN_CONFIRM_BARS:]
+        lows = [float(b["l"]) for b in recent if b.get("l")]
+        if not lows:
+            return
+        recent_lo = min(lows)
+        hist = list(self._price_history.get(symbol) or ())
+        cur_price = hist[-1] if hist else None
+        if cur_price is None or cur_price <= 0:
+            return
+        pct = self.TURN_CONFIRM_PCT / 100.0
+        ok_buy = recent_lo > 0 and cur_price >= recent_lo * (1 + pct)
+        if ok_buy:
+            return
+        kept: list[TSignal] = []
+        for s in signals:
+            if (
+                s.side == "buy"
+                and s.kind in MEAN_REVERT_KINDS
+                and s.kind != KIND_VOL_DIVERGENCE
+            ):
+                continue
+            kept.append(s)
+        signals[:] = kept
+
     @staticmethod
     def _session_factor(now_ms: int, symbol: str = "") -> float:
         """按标的所属市场的时段权重: 早盘开市 30 分钟内 ×0.8, 尾盘收盘前 30 分钟 ×1.1。
@@ -946,6 +1001,8 @@ class SignalEvaluator:
 
         # ── 开盘 30 分钟: 均值回归需短线拐头确认, 避免单边途中逆势低卖/高买 ──
         self._apply_opening_momentum_guard(symbol, now_ms, signals)
+        # ── 10:00 后: 均值回归买入需止跌确认 (下跌途中不接飞刀) ──
+        self._apply_turn_guard(symbol, now_ms, signals)
 
         # ── 语境叠加: 主动买卖流 / regime / 时段 (需要 bar 预热) ──
         # context=False (mock 测试链路) 时跳过: regime/时段/买卖流都是为真实
@@ -1151,8 +1208,9 @@ class SignalEvaluator:
             return bars
 
         # ── 7. 日内网格 ──
-        # 以昨收为中枢, 每偏离一档给一次高抛/低吸提示; 档距随近 20 根 bar
-        # 平均振幅自适应放宽 (高波动票不至于每档都触发), 档位爬升由闸门升级重报。
+        # 中轴优先用当日 VWAP (趋势日昨收会长期偏离), 无成交额时回退昨收;
+        # 每偏离一档给一次高抛/低吸提示; 档距随近 20 根 bar 平均振幅自适应放宽。
+        # 趋势日禁止逆势网格: 单边上涨不卖、单边下跌不买, 避免一路卖飞/接飞刀。
         if KIND_GRID in strategies and prev_close > 0:
             step_pct = self.GRID_BASE_PCT
             gbars = _bars_once()
@@ -1170,8 +1228,16 @@ class SignalEvaluator:
                         step_pct,
                         min(round(avg_rng, 2), step_pct * self.GRID_MAX_MULT),
                     )
-            dev_pct = (now_price - prev_close) / prev_close * 100.0
-            if step_pct > 0 and abs(dev_pct) >= step_pct:
+            vwap = self._current_vwap(raw)
+            center = vwap if (vwap is not None and now_price * 0.5 <= vwap <= now_price * 1.5) else prev_close
+            center_label = "当日均价" if center == vwap and vwap is not None else "网格中枢"
+            dev_pct = (now_price - center) / center * 100.0
+            regime = self._regime(symbol)
+            blocked_trend = (
+                (regime == "trend_up" and dev_pct > 0)
+                or (regime == "trend_down" and dev_pct < 0)
+            )
+            if step_pct > 0 and abs(dev_pct) >= step_pct and not blocked_trend:
                 level = max(1, int(abs(dev_pct) / step_pct))
                 tendency = "卖出 (高抛)" if dev_pct > 0 else "买入 (低吸)"
                 signals.append(TSignal(
@@ -1183,7 +1249,7 @@ class SignalEvaluator:
                     prev_close=prev_close,
                     change_pct=change_pct,
                     detail=(
-                        f"现价 {now_price:.2f} 偏离网格中枢 {prev_close:.2f} {dev_pct:+.2f}% "
+                        f"现价 {now_price:.2f} 偏离{center_label} {center:.2f} {dev_pct:+.2f}% "
                         f"(第 {level} 档, 档距 {step_pct:.2f}%) — 倾向: {tendency}"
                     ),
                     severity=KIND_SEVERITY[KIND_GRID],
@@ -1438,6 +1504,7 @@ class SignalEvaluator:
             symbol, norm, name, price, prev_close, change_pct, strategies, now_ms, signals
         )
         self._apply_opening_momentum_guard(symbol, now_ms, signals)
+        self._apply_turn_guard(symbol, now_ms, signals)
         if context:
             self._apply_context(symbol, now_ms, {
                 "regime_filter": bool((cfg or {}).get("regime_filter", True)),
@@ -2306,6 +2373,8 @@ class TSignalPoller:
         # 跨方向防打脸: 每标的最近一次放行时间 + 每日信号预算计数 (key="day|symbol")
         self._last_symbol_fire: dict[str, float] = {}
         self._symbol_day_budget: dict[str, int] = {}
+        # 每标的最近一次放行的方向信号: 反向翻转滞回 (避免几分钟内买卖来回打脸)
+        self._last_side_signal: dict[str, TSignal] = {}
 
     @property
     def running(self) -> bool:
@@ -2342,6 +2411,7 @@ class TSignalPoller:
         self._evaluator.reset_runtime()
         self._last_symbol_fire.clear()
         self._symbol_day_budget.clear()
+        self._last_side_signal.clear()
         memory_bars = self._intraday.clear_memory()
         logger.info(
             "t_signal: 已清理 mock 测试数据 (信号 %d 条, 胜率记录 %d 条, 内存 bar %d 根)",
@@ -2471,9 +2541,10 @@ class TSignalPoller:
         # 今日计数
         self._count_signals(len(accepted))
 
-        # 推送 (异步 fire-and-forget; 受 auto_push_to_feishu 控制)
-        if accepted and cfg["auto_push_to_feishu"]:
-            self._pusher.push(accepted)
+        # 推送 (异步 fire-and-forget; 受 auto_push_to_feishu 控制); 低分单策略只落记录
+        to_push = [s for s in accepted if self._pushworthy(s)]
+        if to_push and cfg["auto_push_to_feishu"]:
+            self._pusher.push(to_push)
 
         # 胜率回看: 用最新分钟 bar 标注历史信号前向收益 (real 时钟)
         self._outcomes.settle(self._intraday, now_ms)
@@ -2564,8 +2635,9 @@ class TSignalPoller:
         # 今日计数
         self._count_signals(len(accepted))
 
-        if accepted and cfg["auto_push_to_feishu"]:
-            self._pusher.push(accepted)
+        to_push = [s for s in accepted if self._pushworthy(s)]
+        if to_push and cfg["auto_push_to_feishu"]:
+            self._pusher.push(to_push)
 
         # 胜率回看: 仅 real 时钟 (mock 虚拟时间会让真实 pending 信号被错误标注)
         if source == "real":
@@ -2618,7 +2690,14 @@ class TSignalPoller:
         for (sym, side), group in groups.items():
             # 同分时按 kind 稳定排序: 避免 top.kind 在多个饱和策略间来回切换,
             # 导致闸门 key 变化被 sweep 后反复重报同一档信号。
-            ranked = sorted(group, key=lambda c: (-c.score, c.kind))
+            # 均值回归类内部高度相关 (RSI/布林/VWAP/网格同时超卖), 只留最高分
+            # 一条参与共振, 避免同向叠加把分数吹满、越跌信号越密。
+            non_mr = [c for c in group if c.kind not in MEAN_REVERT_KINDS]
+            mr = sorted(
+                (c for c in group if c.kind in MEAN_REVERT_KINDS),
+                key=lambda c: (-c.score, c.kind),
+            )[:1]
+            ranked = sorted(non_mr + mr, key=lambda c: (-c.score, c.kind))
             top = ranked[0]
             total = round(_clamp(top.score + 0.35 * sum(c.score for c in ranked[1:])), 1)
             score_th = float(scfg_for(sym).get("signal_score_threshold", 60))
@@ -2662,6 +2741,24 @@ class TSignalPoller:
             min_interval = max(0, int(scfg.get("min_symbol_interval_sec") or 0))
             budget = int(scfg.get("max_daily_signals_per_symbol") or 0)
             key = (s.symbol, s.kind, s.side)
+            # 反向翻转滞回: 由多转空(或反之)需价格顺新方向已走出足够幅度,
+            # 或新信号分数明显更高; 同一轮/跨日不约束。
+            last_sig = self._last_side_signal.get(s.symbol)
+            if (
+                last_sig is not None
+                and last_sig.side in ("buy", "sell")
+                and last_sig.side != s.side
+                and last_sig.ts_ms < s.ts_ms
+                and last_sig.price > 0
+                and self._day_str(last_sig.ts_ms) == day
+            ):
+                move_pct = (s.price - last_sig.price) / last_sig.price * 100.0
+                favorable = (
+                    (s.side == "sell" and move_pct >= REVERSE_FLIP_MIN_PCT)
+                    or (s.side == "buy" and move_pct <= -REVERSE_FLIP_MIN_PCT)
+                )
+                if not favorable and s.score < last_sig.score + REVERSE_FLIP_SCORE_MARGIN:
+                    continue
             if min_interval > 0 and key not in active_keys:
                 last = self._last_symbol_fire.get(s.symbol)
                 if last is not None and now_t - last < min_interval:
@@ -2691,6 +2788,8 @@ class TSignalPoller:
                 level = s.gate_level
             if self._gate.feed(key, True, level=level, now=now_t, min_refire_sec=cooldown, day=day):
                 accepted.append(s)
+                if s.side in ("buy", "sell"):
+                    self._last_side_signal[s.symbol] = s
                 self._last_symbol_fire[s.symbol] = now_t
                 self._symbol_day_budget[f"{day}|{s.symbol}"] = (
                     self._symbol_day_budget.get(f"{day}|{s.symbol}", 0) + 1
@@ -2701,6 +2800,18 @@ class TSignalPoller:
         self._gate.sweep(seen)
         self._pending_rollback = (snapshot, list(accepted)) if accepted else None
         return accepted
+
+    @staticmethod
+    def _day_str(ts_ms: int) -> str:
+        try:
+            return datetime.fromtimestamp(ts_ms / 1000).strftime("%Y-%m-%d")
+        except (OSError, OverflowError, ValueError):
+            return ""
+
+    @staticmethod
+    def _pushworthy(s: TSignal) -> bool:
+        """高置信信号才推送: 分数达标或多策略共振; 其余仅落记录。"""
+        return s.score >= HIGH_CONFIDENCE_SCORE or len(s.kinds) >= 2
 
     def _on_push_fail(self, group: list[TSignal]) -> None:
         """飞书推送失败回调: 恢复闸门快照, 条件保持成立时下一轮会重新放行。

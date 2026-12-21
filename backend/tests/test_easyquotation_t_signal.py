@@ -385,11 +385,11 @@ class TestOnRealtimeDf:
             }
             return pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA)
 
-        # 第一轮: -3.6% (阈值 3% → 档位 1) → fire 推送
-        poller.on_realtime_df(_df(-3.6), source="mock")
+        # 第一轮: -4.0% (阈值 3% → 档位 1, 80 分高置信) → fire 推送
+        poller.on_realtime_df(_df(-4.0), source="mock")
         assert len(pushed) == 1
-        # 第二轮: 仍 -3.6% → 持续静默, 不推
-        poller.on_realtime_df(_df(-3.6), source="mock")
+        # 第二轮: 仍 -4.0% → 持续静默, 不推
+        poller.on_realtime_df(_df(-4.0), source="mock")
         assert len(pushed) == 1
         # 第三轮: 恶化到 -6.5% (档位 2) → escalate 重推
         poller.on_realtime_df(_df(-6.5), source="mock")
@@ -402,7 +402,7 @@ class TestOnRealtimeDf:
         poller.on_realtime_df(_df(-1.0), source="mock")
         assert len(pushed) == 2
         # 第六轮: 再次触发 → 重新 fire 推送
-        poller.on_realtime_df(_df(-3.6), source="mock")
+        poller.on_realtime_df(_df(-4.0), source="mock")
         assert len(pushed) == 3
 
 

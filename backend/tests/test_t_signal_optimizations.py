@@ -216,20 +216,37 @@ class TestScoreAndGate:
         assert out[0].kinds == ["price_change"]
 
     def test_confluence_boosts_total(self, fresh_module, monkeypatch):
-        """两个中弱候选共振 → 总分 = 50 + 0.35×45 = 65.75, 越过阈值。"""
+        """跨组两个中弱候选共振 → 总分 = 50 + 0.35×45 = 65.75, 越过阈值。"""
         mod, poller = self._poller(fresh_module, monkeypatch)
         cands = [
             _sig(mod, kind="rsi_extreme", side="buy", score=50.0),
-            _sig(mod, kind="vwap_revert", side="buy", score=45.0),
+            _sig(mod, kind="price_change", side="buy", score=45.0),
         ]
         out = poller._score_and_gate(cands, mod.load_config())
         assert len(out) == 1
         assert out[0].score == pytest.approx(65.8)   # 50 + 0.35×45 = 65.75, round→65.8
-        assert set(out[0].kinds) == {"rsi_extreme", "vwap_revert"}
+        assert set(out[0].kinds) == {"rsi_extreme", "price_change"}
         assert out[0].kind == "rsi_extreme"   # 最高分候选为主 kind
         # 两条候选的 detail 都保留
         assert "detail-rsi_extreme" in out[0].detail
-        assert "detail-vwap_revert" in out[0].detail
+        assert "detail-price_change" in out[0].detail
+
+    def test_mean_revert_candidates_do_not_stack(self, fresh_module, monkeypatch):
+        """均值回归类内部高度相关: 只留最高分一条, 不叠共振 (避免越跌分越高)。"""
+        mod, poller = self._poller(fresh_module, monkeypatch)
+        cands = [
+            _sig(mod, kind="rsi_extreme", side="buy", score=50.0),
+            _sig(mod, kind="vwap_revert", side="buy", score=45.0),
+            _sig(mod, kind="grid", side="buy", score=40.0),
+        ]
+        assert poller._score_and_gate(cands, mod.load_config()) == []
+        # 单条达标时也只保留最高分策略
+        out = poller._score_and_gate([
+            _sig(mod, kind="rsi_extreme", side="sell", score=88.0, ts_ms=2000),
+            _sig(mod, kind="boll_revert", side="sell", score=70.0, ts_ms=2000),
+        ], mod.load_config())
+        assert len(out) == 1 and out[0].kind == "rsi_extreme"
+        assert out[0].kinds == ["rsi_extreme"]
 
     def test_score_threshold_zero_disables_filter(self, fresh_module, monkeypatch):
         """signal_score_threshold=0 → 不过滤 (旧行为: 候选全推)。"""
@@ -328,7 +345,7 @@ class TestScoreAndGate:
                          change_pct=-3.5, ts_ms=t0 + 60_000)
         assert poller._score_and_gate([sell_soon], cfg, now_ms=t0 + 60_000) == []
         sell_later = _sig(mod, kind="price_change", side="sell", score=70.0,
-                          change_pct=-3.5, ts_ms=t0 + 200_000)
+                          change_pct=-3.5, price=10.3, ts_ms=t0 + 200_000)
         assert len(poller._score_and_gate([sell_later], cfg, now_ms=t0 + 200_000)) == 1
 
         # 日预算按虚拟时间归属交易日; 次日重新计量
@@ -1821,9 +1838,89 @@ class TestExtraStrategies:
         with_ctx = ev.evaluate(dict(quote), cfg, now_ms=now_ms, context=True)
         g_without = [s for s in without_ctx if s.kind == mod.KIND_GRID]
         g_with = [s for s in with_ctx if s.kind == mod.KIND_GRID]
-        assert g_without and g_without[0].score == pytest.approx(60.0)
-        # trend_up 压回归类 ×0.5, 主动买流对 sell 反向 -10 → 60 → 50 → 25
-        assert g_with and g_with[0].score == pytest.approx(25.0)
+        # trend_up 日逆势卖出网格直接过滤 (不再只靠 0.5 降权, 避免一路卖飞)
+        assert not g_without and not g_with
+
+
+class TestStrategyOptimizations:
+    """2026-12-21 信号策略优化: 网格趋势过滤/VWAP中轴、止跌确认、反向滞回、高分推送。"""
+
+    def test_grid_uses_vwap_center_when_available(self, fresh_module):
+        mod = fresh_module
+        ev = mod.SignalEvaluator()
+        cfg = _cfg(mod, mod.KIND_GRID)
+        # 昨收 10.0 偏离仅 +0.5% (<0.8% 档距); 当日均价 9.9 偏离 +1.5% → 触发 sell grid
+        quote = {
+            "name": "X", "now": 10.05, "close": 10.0,
+            "volume": 1000.0, "amount": 990_000.0,  # vwap = 9.9
+        }
+        sigs = ev.evaluate({"600519.SH": quote}, cfg, now_ms=1, context=False)
+        g = [s for s in sigs if s.kind == mod.KIND_GRID]
+        assert len(g) == 1 and g[0].side == "sell"
+        assert "当日均价" in g[0].detail
+
+    def test_post_open_falling_buy_requires_bounce(self, fresh_module):
+        """10:00 后下跌途中 (创新低) 的均值回归买入被止跌确认过滤, 反弹后才放行。"""
+        mod = fresh_module
+        store = mod.IntradayKlineStore()
+        ev = mod.SignalEvaluator(bar_store=store)
+        base = datetime(2026, 12, 18, 10, 30)
+        for i in range(4):
+            ts = int((base + timedelta(minutes=i)).timestamp() * 1000)
+            store.append("600519.SH", ts, 10.0 - 0.05 * i, 1000.0 * (i + 1), persist=False)
+        cfg = _cfg(mod, mod.KIND_VWAP_REVERT)
+        # vwap=10.4, now 9.85 = 近 5 分钟新低 → 接飞刀买入被拦
+        q_low = {
+            "name": "X", "now": 9.85, "close": 10.0,
+            "volume": 10000.0, "amount": 10.4 * 10000.0 * 100.0,
+        }
+        t_low = int(datetime(2026, 12, 18, 10, 34).timestamp() * 1000)
+        sigs = ev.evaluate({"600519.SH": dict(q_low)}, cfg, now_ms=t_low, context=False)
+        assert not [s for s in sigs if s.kind == mod.KIND_VWAP_REVERT and s.side == "buy"]
+        # 自低点反弹 0.5% → 止跌确认通过, 买入放行
+        q_bounce = {**q_low, "now": 9.90}
+        t_bounce = int(datetime(2026, 12, 18, 10, 35).timestamp() * 1000)
+        sigs2 = ev.evaluate({"600519.SH": q_bounce}, cfg, now_ms=t_bounce, context=False)
+        assert [s for s in sigs2 if s.kind == mod.KIND_VWAP_REVERT and s.side == "buy"]
+
+    def test_reverse_side_hysteresis(self, fresh_module):
+        """反向翻转需价格顺新方向走出 1.5% 或分数高出 15 分。"""
+        mod = fresh_module
+        poller = mod.TSignalPoller()
+        cfg = {
+            **mod.DEFAULT_CONFIG,
+            "cooldown_seconds": 0,
+            "min_symbol_interval_sec": 0,
+            "max_daily_signals_per_symbol": 0,
+            "signal_score_threshold": 60,
+            "symbol_overrides": {},
+        }
+        t0 = int(datetime(2026, 12, 21, 10, 0).timestamp() * 1000)
+        buy = _sig(mod, kind="price_change", side="buy", score=70, price=10.0, ts_ms=t0)
+        assert len(poller._score_and_gate([buy], cfg, now_ms=t0)) == 1
+        # 买入后仅涨 1% → 反向 sell 滞回拦截
+        sell_small = _sig(mod, kind="grid", side="sell", score=70, price=10.1, ts_ms=t0 + 300_000)
+        assert poller._score_and_gate([sell_small], cfg, now_ms=t0 + 300_000) == []
+        # 涨 2% → 允许翻空
+        sell_big = _sig(mod, kind="grid", side="sell", score=70, price=10.2, ts_ms=t0 + 360_000)
+        assert len(poller._score_and_gate([sell_big], cfg, now_ms=t0 + 360_000)) == 1
+        # 价格仅回落 0.5%, 但分数 90 ≥ 70+15 → 允许翻多
+        buy_strong = _sig(
+            mod, kind="rsi_extreme", side="buy", score=90, price=10.15, ts_ms=t0 + 420_000,
+        )
+        assert len(poller._score_and_gate([buy_strong], cfg, now_ms=t0 + 420_000)) == 1
+
+    def test_pushworthy_only_high_score_or_resonance(self, fresh_module):
+        mod = fresh_module
+        poller = mod.TSignalPoller()
+        assert not poller._pushworthy(_sig(mod, score=70.0))
+        assert poller._pushworthy(_sig(mod, score=75.0))
+        resonance = mod.TSignal(
+            kind="grid", symbol="600519.SH", name="X", ts_ms=1, price=10.0,
+            prev_close=10.0, change_pct=1.0, detail="d", severity="medium",
+            side="buy", score=65.0, kinds=["grid", "vwap_revert"],
+        )
+        assert poller._pushworthy(resonance)
 
 
 # ── 单标的配置覆盖: 全局 + 每标的覆盖, 单标的优先 ────────────
