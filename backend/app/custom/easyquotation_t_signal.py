@@ -52,6 +52,7 @@ import contextlib
 import copy
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -266,8 +267,14 @@ REVERSE_FLIP_SCORE_MARGIN = 15.0
 HIGH_CONFIDENCE_SCORE = 75.0
 # 日线定调: 用截至前一交易日的 20 根日线 MA5/MA20 判断趋势, 给盘中信号做方向偏置
 DAILY_REGIME_BARS = 20
-DAILY_TREND_SPREAD_PCT = 1.0          # |MA5-MA20|/MA20 ≥ 1% 才算明确单边
-DAILY_STRONG_TREND_SPREAD_PCT = 3.0   # ≥ 3% 视为强单边, 逆势方向直接过滤
+# 阈值按近 20 日收益率波动率自适应: 高波动股避免把正常波动误判单边,
+# 低波动标的仍保留最小阈值; 强单边阈值随趋势阈值放大并设下限。
+DAILY_VOL_BARS = 20
+DAILY_TREND_VOL_MULT = 0.8
+DAILY_TREND_THRESHOLD_MIN_PCT = 0.75
+DAILY_TREND_THRESHOLD_MAX_PCT = 4.0
+DAILY_STRONG_TREND_VOL_MULT = 1.8
+DAILY_STRONG_TREND_MIN_PCT = 2.5
 DAILY_COUNTER_PENALTY = 0.5           # 普通单边趋势下逆势候选降分
 # 辅助节奏/位置: 5 日涨跌看短线动能, 60 日收盘区间位置看高位/低位
 DAILY_MOMENTUM_BARS = 5
@@ -575,18 +582,52 @@ def _unknown_daily_regime(
         "ma20": None,
         "spread_pct": None,
         "close": None,
+        "vol20_pct": None,
+        "trend_threshold_pct": None,
+        "strong_threshold_pct": None,
         "momentum5_pct": None,
         "position60_pct": None,
     }
 
 
+def _daily_volatility_pct(closes: list[float]) -> float | None:
+    """近 DAILY_VOL_BARS 个交易日收益率的标准差 (%), 样本不足返回 None。"""
+    recent = closes[-(DAILY_VOL_BARS + 1):]
+    returns = [
+        (cur - prev) / prev * 100.0
+        for prev, cur in pairwise(recent)
+        if prev > 0
+    ]
+    if len(returns) < 2:
+        return None
+    mean = sum(returns) / len(returns)
+    var = sum((r - mean) ** 2 for r in returns) / len(returns)
+    return math.sqrt(var)
+
+
+def _daily_trend_thresholds(closes: list[float]) -> tuple[float, float, float | None]:
+    """返回 (趋势阈值, 强单边阈值, 20 日波动率), 均以 MA5-MA20 偏离百分比计。"""
+    vol_pct = _daily_volatility_pct(closes)
+    if vol_pct is None:
+        trend = DAILY_TREND_THRESHOLD_MIN_PCT
+    else:
+        trend = _clamp(
+            vol_pct * DAILY_TREND_VOL_MULT,
+            DAILY_TREND_THRESHOLD_MIN_PCT,
+            DAILY_TREND_THRESHOLD_MAX_PCT,
+        )
+    strong = max(DAILY_STRONG_TREND_MIN_PCT, trend * DAILY_STRONG_TREND_VOL_MULT)
+    return trend, strong, vol_pct
+
+
 def _classify_daily_regime(
     symbol: str, as_of: str, closes: list[float], last_date: date | None
 ) -> dict[str, Any]:
-    """MA5 相对 MA20 的偏离定调: ≥+1% 上涨, ≤-1% 下跌, 其余震荡。
+    """MA5 相对 MA20 的偏离定调, 阈值按近 20 日波动率自适应。
 
-    使用完成日线收盘价; 偏离 ≥3% 标为强单边, 用于更严格地过滤逆势方向。
-    另计算 5 日涨跌(短线动能)与 60 日收盘区间位置, 用于细化操作提示文案。
+    偏离超过趋势阈值判上涨/下跌, 否则震荡; 超过强单边阈值标 strong,
+    用于更严格地过滤逆势方向。另计算 5 日涨跌(短线动能)与 60 日收盘
+    区间位置, 用于细化操作提示文案。
     """
     last_iso = last_date.isoformat() if last_date else ""
     if len(closes) < DAILY_REGIME_BARS:
@@ -597,13 +638,14 @@ def _classify_daily_regime(
     if ma20 <= 0:
         return _unknown_daily_regime(symbol, as_of, bars=len(closes), last_date=last_iso)
     spread_pct = (ma5 - ma20) / ma20 * 100.0
-    if spread_pct >= DAILY_TREND_SPREAD_PCT:
+    trend_threshold, strong_threshold, vol20_pct = _daily_trend_thresholds(closes)
+    if spread_pct >= trend_threshold:
         regime = "trend_up"
-    elif spread_pct <= -DAILY_TREND_SPREAD_PCT:
+    elif spread_pct <= -trend_threshold:
         regime = "trend_down"
     else:
         regime = "range"
-    if regime in ("trend_up", "trend_down") and abs(spread_pct) >= DAILY_STRONG_TREND_SPREAD_PCT:
+    if regime in ("trend_up", "trend_down") and abs(spread_pct) >= strong_threshold:
         strength = "strong"
     else:
         strength = "normal" if regime != "range" else ""
@@ -625,12 +667,12 @@ def _classify_daily_regime(
         if momentum5_pct is not None and momentum5_pct <= -DAILY_MOMENTUM_STRONG_PCT:
             suffixes.append("5日动能转弱，等回踩企稳再低吸")
         if position60_pct is not None and position60_pct >= DAILY_HIGH_POSITION_PCT:
-            suffixes.append("60日位置偏高，避免追涨")
+            suffixes.append("60日位置偏高，已累积较大涨幅，避免追涨，等待回踩再低吸")
     elif regime == "trend_down":
         if momentum5_pct is not None and momentum5_pct >= DAILY_MOMENTUM_STRONG_PCT:
             suffixes.append("5日出现反弹动能，优先反弹减仓，不追高")
         if position60_pct is not None and position60_pct <= DAILY_LOW_POSITION_PCT:
-            suffixes.append("60日位置偏低，仍避免急于抄底")
+            suffixes.append("60日位置虽偏低，但下跌趋势未改，避免一次性重仓抄底，等止跌企稳再考虑低吸")
     action = meta["action"]
     if suffixes:
         action = f"{action}；{'；'.join(suffixes)}"
@@ -650,6 +692,9 @@ def _classify_daily_regime(
         "ma20": round(ma20, 3),
         "spread_pct": round(spread_pct, 2),
         "close": round(window[-1], 3),
+        "vol20_pct": round(vol20_pct, 2) if vol20_pct is not None else None,
+        "trend_threshold_pct": round(trend_threshold, 2),
+        "strong_threshold_pct": round(strong_threshold, 2),
         "momentum5_pct": round(momentum5_pct, 2) if momentum5_pct is not None else None,
         "position60_pct": round(position60_pct, 1) if position60_pct is not None else None,
     }

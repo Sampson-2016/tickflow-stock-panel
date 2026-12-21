@@ -3487,6 +3487,9 @@ export const api = {  health: () => request<{ status: string; version: string; m
       ma20: number | null
       spread_pct: number | null
       close: number | null
+      vol20_pct: number | null
+      trend_threshold_pct: number | null
+      strong_threshold_pct: number | null
       momentum5_pct: number | null
       position60_pct: number | null
     }>(`/api/custom/t-signal/positions/${encodeURIComponent(symbol)}/daily-regime`),

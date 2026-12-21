@@ -94,6 +94,11 @@ function DailyRegimeBanner({
   const spread = typeof data.spread_pct === 'number' ? data.spread_pct : null
   const momentum5 = typeof data.momentum5_pct === 'number' ? data.momentum5_pct : null
   const position60 = typeof data.position60_pct === 'number' ? data.position60_pct : null
+  const vol20 = typeof data.vol20_pct === 'number' ? data.vol20_pct : null
+  const trendThreshold =
+    typeof data.trend_threshold_pct === 'number' ? data.trend_threshold_pct : null
+  const strongThreshold =
+    typeof data.strong_threshold_pct === 'number' ? data.strong_threshold_pct : null
   return (
     <div className={`shrink-0 rounded-card border px-3 py-2 text-xs ${tone.box}`}>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -104,6 +109,14 @@ function DailyRegimeBanner({
         {spread !== null && (
           <span className="font-mono text-[10px] text-muted">
             MA5-MA20 {spread > 0 ? '+' : ''}{spread.toFixed(2)}%
+          </span>
+        )}
+        {trendThreshold !== null && (
+          <span
+            className="font-mono text-[10px] text-muted"
+            title={`近20日波动率 ${vol20 !== null ? vol20.toFixed(2) : '-'}%；强单边阈值 ±${strongThreshold !== null ? strongThreshold.toFixed(2) : '-'}%`}
+          >
+            阈值 ±{trendThreshold.toFixed(2)}%
           </span>
         )}
         {momentum5 !== null && (

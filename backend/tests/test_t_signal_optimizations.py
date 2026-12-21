@@ -2352,6 +2352,32 @@ class TestDailyRegime:
         )
         assert short_info["regime"] == "unknown"
 
+    def test_threshold_adapts_to_20d_volatility(self, fresh_module):
+        mod = fresh_module
+        from datetime import date
+
+        end = date(2026, 12, 17)
+        # 低波动小幅抬升: 0.9% 偏离高于自适应阈值 0.75% → 判上涨
+        low_vol = mod._classify_daily_regime(
+            "600519.SH", "2026-12-18", [100.0] * 15 + [101.2] * 5, end
+        )
+        assert low_vol["regime"] == "trend_up"
+        assert low_vol["strength"] == "normal"
+        assert low_vol["trend_threshold_pct"] == pytest.approx(0.75)
+        assert low_vol["vol20_pct"] < 0.5
+
+        # 高波动股 2.1% 偏离: 旧固定 1% 会误判单边, 自适应阈值 >3% → 仍为震荡
+        high_vol_closes = [
+            100.0 if i % 2 == 0 else 104.5 for i in range(15)
+        ] + [103.0, 104.0, 105.0, 106.0, 107.0]
+        high_vol = mod._classify_daily_regime(
+            "300308.SZ", "2026-12-18", high_vol_closes, end
+        )
+        assert high_vol["regime"] == "range"
+        assert high_vol["spread_pct"] == pytest.approx(2.12, abs=0.02)
+        assert high_vol["trend_threshold_pct"] > 2.5
+        assert high_vol["strong_threshold_pct"] > high_vol["trend_threshold_pct"]
+
     def test_momentum5_and_position60_refine_action_hint(self, fresh_module):
         mod = fresh_module
         from datetime import date
@@ -2364,6 +2390,7 @@ class TestDailyRegime:
         assert high["momentum5_pct"] == pytest.approx(17.65, abs=0.02)
         assert high["position60_pct"] == pytest.approx(100.0)
         assert "60日位置偏高" in high["action"]
+        assert "已累积较大涨幅" in high["action"]
         assert "避免追涨" in high["summary"]
 
         # 20 日仍是强上涨, 但 5 日动能明显转弱 → 提示等回踩企稳
@@ -2378,7 +2405,9 @@ class TestDailyRegime:
         low = mod._classify_daily_regime("600519.SH", "2026-12-18", closes_low, end)
         assert low["regime"] == "trend_down"
         assert low["position60_pct"] == pytest.approx(0.0)
-        assert "60日位置偏低" in low["action"]
+        assert "60日位置虽偏低" in low["action"]
+        assert "下跌趋势未改" in low["action"]
+        assert "一次性重仓抄底" in low["action"]
 
         closes_bounce = [100.0] * 54 + [80.0, 82.0, 84.0, 86.0, 88.0, 90.0]
         bounce = mod._classify_daily_regime(
