@@ -23,7 +23,7 @@ from app.data_providers.free_realtime.schemas import (
     empty_realtime_df,
     infer_asset_type,
 )
-from app.markets import CN_TZ
+from app.markets import CN_TZ, market_of, normalize_symbol
 
 
 def _to_float(val, default: float | None = None) -> float | None:
@@ -77,24 +77,44 @@ def _parse_tencent_time(ts: str) -> tuple[int, date] | None:
     return int(dt.timestamp() * 1000), dt.date()
 
 
+def _parse_hk_time(date_str: str, time_str: str) -> tuple[int, date] | None:
+    """港股 "2026/12/21" + "15:24:47" → (毫秒, 交易日)。"""
+    if not date_str or not time_str:
+        return None
+    try:
+        dt = datetime.strptime(f"{date_str} {time_str}", "%Y/%m/%d %H:%M:%S")
+    except ValueError:
+        return None
+    dt = dt.replace(tzinfo=CN_TZ)
+    return int(dt.timestamp() * 1000), dt.date()
+
+
 # ── 符号转换 ───────────────────────────────────────────────────
 def sina_key_to_symbol(key: str) -> str:
-    """sh600000 → 600000.SH；sz000001 → 000001.SZ。"""
+    """sh600000 → 600000.SH；hk02513 / rt_hk02513 → 02513.HK。"""
     k = key.lower()
+    if k.startswith("rt_hk"):
+        return normalize_symbol(f"hk{k[5:]}")
+    if k.startswith("hk"):
+        return normalize_symbol(k)
     if k.startswith(("sh", "sz", "bj")):
         return f"{k[2:]}.{k[:2].upper()}"
     return key
 
 
 def project_symbol_to_sina_key(symbol: str) -> str:
-    """600000.SH → sh600000。"""
+    """600000.SH → sh600000；02513.HK → rt_hk02513（港股实时口径）。"""
     code, _, ex = symbol.partition(".")
+    if market_of(symbol) == "hk":
+        return f"rt_hk{code}"
     return f"{ex.lower()}{code}"
 
 
 def project_symbol_to_tencent_key(symbol: str) -> str:
-    """600000.SH → sh600000（与新浪 key 同形）。"""
+    """600000.SH → sh600000；02513.HK → hk02513。"""
     code, _, ex = symbol.partition(".")
+    if market_of(symbol) == "hk":
+        return f"hk{code}"
     return f"{ex.lower()}{code}"
 
 
@@ -104,11 +124,13 @@ def tencent_key_to_symbol(key: str) -> str:
 
 
 def project_symbol_to_eastmoney_secid(symbol: str) -> str:
-    """600000.SH → 1.600000；000001.SZ → 0.000001；920344.BJ → 0.920344。
+    """600000.SH → 1.600000；000001.SZ → 0.000001；02513.HK → 116.02513。
 
-    东财 secid 前缀：沪市=1，深市=0，北交所=0（实测）。
+    东财 secid 前缀：沪市=1，深市=0，北交所=0，港股=116（实测）。
     """
     code, _, ex = symbol.partition(".")
+    if ex == "HK":
+        return f"116.{code}"
     if ex == "SH":
         return f"1.{code}"
     if ex in ("SZ", "BJ"):
@@ -119,7 +141,7 @@ def project_symbol_to_eastmoney_secid(symbol: str) -> str:
 # ── 新浪 normalizer ─────────────────────────────────────────────
 # var hq_str_sh600000="名称,今开,昨收,最新,最高,最低,买1价,卖1价,成交量(股),成交额,
 #   买1量(股),买1价,买2量,买2价,...,买5量,买5价,卖1量,卖1价,...,卖5量,卖5价,日期,时间,状态";
-_SINA_RE = re.compile(r'hq_str_(\w{2,10})="([^"]*)"')
+_SINA_RE = re.compile(r'hq_str_((?:rt_)?\w{2,10})="([^"]*)"')
 
 # 新浪字段索引
 _SINA_NAME = 0
@@ -138,6 +160,42 @@ _SINA_DATE = 30
 _SINA_TIME = 31
 
 
+def normalize_sina_hk(key: str, payload: str, source: str = "sina") -> pl.DataFrame:
+    """新浪港股实时 hq_str_rt_hk02513 → 标准 DataFrame。
+
+    港股字段与 A 股完全不同（无五档、成交量为股），不能复用 normalize_sina。
+    """
+    f = payload.split(",")
+    if len(f) < 19:
+        return empty_realtime_df()
+    ts_result = _parse_hk_time(f[17], f[18])
+    ts_ms = ts_result[0] if ts_result else None
+    trade_date = ts_result[1] if ts_result else None
+    volume_shares = _to_float(f[12])
+    change_pct = _to_float(f[8])
+    row = {
+        "symbol": sina_key_to_symbol(key),
+        "name": f[1],
+        "asset_type": infer_asset_type(sina_key_to_symbol(key)),
+        "last_price": _to_float(f[6]),
+        "open": _to_float(f[2]),
+        "prev_close": _to_float(f[3]),
+        "high": _to_float(f[4]),
+        "low": _to_float(f[5]),
+        "change_pct": change_pct / 100 if change_pct is not None else None,
+        "volume": volume_shares / 100 if volume_shares is not None else None,
+        "amount": _to_float(f[11]),
+        "bid1_price": _to_float(f[9]),
+        "ask1_price": _to_float(f[10]),
+        "bid1_volume": None,
+        "ask1_volume": None,
+        "source": source,
+        "ts_ms": ts_ms,
+        "trade_date": trade_date,
+    }
+    return pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA)
+
+
 def normalize_sina(raw_text: str, source: str = "sina") -> pl.DataFrame:
     """新浪 hq.sinajs.cn 响应 → 标准化 DataFrame。
 
@@ -150,6 +208,11 @@ def normalize_sina(raw_text: str, source: str = "sina") -> pl.DataFrame:
     for m in _SINA_RE.finditer(raw_text):
         key, payload = m.group(1), m.group(2)
         if not payload:
+            continue
+        if key.lower().startswith(("hk", "rt_hk")):
+            hk_df = normalize_sina_hk(key, payload, source)
+            if not hk_df.is_empty():
+                rows.append(hk_df.row(0, named=True))
             continue
         f = payload.split(",")
         if len(f) < 10:
@@ -223,6 +286,47 @@ _TENCENT_ASK1_VOLUME = 22  # 手（卖1量，在五档买盘之后）
 _TENCENT_TIME = 45         # "20240102150000"（位置不固定，45 为常见值）
 
 
+def normalize_tencent_hk(key: str, payload: str, source: str = "tencent") -> pl.DataFrame:
+    """腾讯港股 v_hk02513 → 标准 DataFrame。
+
+    港股字段与 A 股偏移不同，成交量为股，涨跌幅字段是百分数。
+    """
+    f = payload.split("~")
+    if len(f) < 38:
+        return empty_realtime_df()
+    symbol = tencent_key_to_symbol(key)
+    ts_result = _parse_hk_time(f[30], "")
+    # 腾讯港股时间是 "2026/12/21 15:09:36"，直接解析完整字符串更稳。
+    try:
+        dt = datetime.strptime(f[30], "%Y/%m/%d %H:%M:%S").replace(tzinfo=CN_TZ)
+        ts_result = (int(dt.timestamp() * 1000), dt.date())
+    except (ValueError, TypeError):
+        pass
+    volume_shares = _to_float(f[6])
+    change_pct = _to_float(f[32])
+    row = {
+        "symbol": symbol,
+        "name": f[1],
+        "asset_type": infer_asset_type(symbol),
+        "last_price": _to_float(f[3]),
+        "open": _to_float(f[5]),
+        "prev_close": _to_float(f[4]),
+        "high": _to_float(f[33]),
+        "low": _to_float(f[34]),
+        "change_pct": change_pct / 100 if change_pct is not None else None,
+        "volume": volume_shares / 100 if volume_shares is not None else None,
+        "amount": _to_float(f[37]),
+        "bid1_price": _to_float(f[9]),
+        "ask1_price": _to_float(f[10]),
+        "bid1_volume": None,
+        "ask1_volume": None,
+        "source": source,
+        "ts_ms": ts_result[0] if ts_result else None,
+        "trade_date": ts_result[1] if ts_result else None,
+    }
+    return pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA)
+
+
 def normalize_tencent(raw_text: str, source: str = "tencent") -> pl.DataFrame:
     """腾讯 qt.gtimg.cn 响应 → 标准化 DataFrame。
 
@@ -235,6 +339,11 @@ def normalize_tencent(raw_text: str, source: str = "tencent") -> pl.DataFrame:
     for m in _TENCENT_RE.finditer(raw_text):
         key, payload = m.group(1), m.group(2)
         if not payload:
+            continue
+        if key.lower().startswith("hk"):
+            hk_df = normalize_tencent_hk(key, payload, source)
+            if not hk_df.is_empty():
+                rows.append(hk_df.row(0, named=True))
             continue
         f = payload.split("~")
         if len(f) < 11:
@@ -419,3 +528,57 @@ def normalize_eastmoney(
     if not rows:
         return empty_realtime_df()
     return pl.DataFrame(rows, schema=FREE_REALTIME_SCHEMA)
+
+
+def normalize_eastmoney_hk(
+    raw_json: dict | str,
+    symbol: str,
+    source: str = "eastmoney",
+) -> pl.DataFrame:
+    """东财港股单只 stock/get → 标准 DataFrame。
+
+    ulist.np 对港股 secid=116.* 的字段口径与 A 股不同，实测 stock/get 才返回
+    正确的最新价/昨收/成交量；且 fltt=2 下港股价格已是元（A 股 ulist 返回分）。
+    """
+    if isinstance(raw_json, str):
+        try:
+            raw_json = json.loads(raw_json)
+        except (json.JSONDecodeError, TypeError):
+            return empty_realtime_df()
+    data = raw_json.get("data") if isinstance(raw_json, dict) else None
+    if not isinstance(data, dict) or "f43" not in data:
+        return empty_realtime_df()
+
+    last = _to_float(data.get(_EM_F_LAST))
+    prev_close = _to_float(data.get(_EM_F_PREV_CLOSE))
+    volume_shares = _to_float(data.get(_EM_F_VOLUME))
+    ts_sec = _to_float(data.get("f86"))
+    ts_ms = int(ts_sec * 1000) if ts_sec else None
+    trade_date = None
+    if ts_sec:
+        try:
+            trade_date = datetime.fromtimestamp(ts_sec, CN_TZ).date()
+        except (ValueError, OSError, OverflowError):
+            trade_date = None
+
+    row = {
+        "symbol": symbol,
+        "name": data.get(_EM_F_NAME) or symbol,
+        "asset_type": infer_asset_type(symbol),
+        "last_price": last,
+        "open": _to_float(data.get(_EM_F_OPEN)),
+        "prev_close": prev_close,
+        "high": _to_float(data.get(_EM_F_HIGH)),
+        "low": _to_float(data.get(_EM_F_LOW)),
+        "change_pct": _em_change_pct(data.get(_EM_F_CHANGE_PCT), last, prev_close),
+        "volume": volume_shares / 100 if volume_shares is not None else None,
+        "amount": _to_float(data.get(_EM_F_AMOUNT)),
+        "bid1_price": None,
+        "ask1_price": None,
+        "bid1_volume": None,
+        "ask1_volume": None,
+        "source": source,
+        "ts_ms": ts_ms,
+        "trade_date": trade_date,
+    }
+    return pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA)

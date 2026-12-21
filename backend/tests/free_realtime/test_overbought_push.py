@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import time
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -55,15 +55,14 @@ class TestPushSweepScope:
             # 轮3：A 恢复命中，仍在防抖窗口内 → 应静默（条件从未解除）
             with patch(
                 "app.services.webhook_adapter.send_feishu_card", return_value=True
-            ) as send:
-                with patch(
-                    "app.services.preferences.get_review_push_channels", return_value=["feishu"]
-                ), patch(
-                    "app.services.preferences.get_feishu_webhook_url", return_value="https://x"
-                ):
-                    ext._push_overbought_signals(
-                        [_sig("600000.SH")], quoted_symbols={"600000.SH"}, day="2026-12-21"
-                    )
+            ) as send, patch(
+                "app.services.preferences.get_review_push_channels", return_value=["feishu"]
+            ), patch(
+                "app.services.preferences.get_feishu_webhook_url", return_value="https://x"
+            ):
+                ext._push_overbought_signals(
+                    [_sig("600000.SH")], quoted_symbols={"600000.SH"}, day="2026-12-21"
+                )
         # 条件从未真正解除 → 恢复后不应重复推送（仅轮1 fire 过一次）
         assert not send.called
 
@@ -139,6 +138,7 @@ class TestCandidateFilter:
 
     def test_filters_to_enabled_symbols(self):
         import polars as pl
+
         from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
 
         rows = [
@@ -152,6 +152,7 @@ class TestCandidateFilter:
 
     def test_empty_enabled_returns_empty(self):
         import polars as pl
+
         from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
 
         df = pl.DataFrame(
@@ -163,6 +164,7 @@ class TestCandidateFilter:
 
     def test_multiple_enabled_kept(self):
         import polars as pl
+
         from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
 
         df = pl.DataFrame(
@@ -175,3 +177,25 @@ class TestCandidateFilter:
         )
         out = ext.filter_oo_candidate_quotes(df, {"300308.SZ", "300757.SZ"})
         assert set(out["symbol"].to_list()) == {"300308.SZ", "300757.SZ"}
+
+
+class TestMarketSessionFilter:
+    """real 链路按标的所属市场休市过滤，不能一个全局开关放行混合批次。"""
+
+    def test_closed_cn_dropped_open_hk_kept(self, monkeypatch):
+        import polars as pl
+
+        from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+
+        # 模拟 A 股已收盘、港股仍在交易（15:00-16:00）
+        monkeypatch.setattr(ext, "is_symbol_trading_now", lambda s: s.endswith(".HK"))
+        df = pl.DataFrame(
+            [
+                {"symbol": "300308.SZ", "last_price": 445.58},
+                {"symbol": "02513.HK", "last_price": 557.0},
+            ],
+            schema=FREE_REALTIME_SCHEMA,
+        )
+        out = ext.filter_open_market_quotes(df)
+        assert out["symbol"].to_list() == ["02513.HK"]
+

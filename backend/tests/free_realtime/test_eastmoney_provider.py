@@ -85,3 +85,26 @@ class TestEastmoneyProvider:
         params = mock_client.get.call_args.kwargs.get("params", {})
         assert "1.510300" in params["secids"]
         assert "0.159915" in params["secids"]
+
+    def test_hk_stock_get(self):
+        """港股走 stock/get + secid=116.*，价格已是元、成交量为股。"""
+        hk_resp = {
+            "rc": 0,
+            "data": {
+                "f43": 555.5, "f44": 562.5, "f45": 522.5, "f46": 524.0,
+                "f47": 13477258, "f48": 7370847488.0, "f57": "02513",
+                "f58": "智谱", "f60": 510.0, "f86": 1797837810,
+                "f169": 45.5, "f170": 8.92,
+            },
+        }
+        mock_client = MagicMock()
+        mock_client.get.return_value = _mock_json_resp(hk_resp)
+        provider = EastmoneyProvider(client=mock_client)
+        df = provider.get_realtime(["02513.HK"])
+        assert df.height == 1
+        row = df.row(0, named=True)
+        assert row["symbol"] == "02513.HK"
+        assert row["last_price"] == pytest.approx(555.5)
+        assert row["volume"] == pytest.approx(134772.58)
+        params = mock_client.get.call_args.kwargs.get("params", {})
+        assert params["secid"] == "116.02513"

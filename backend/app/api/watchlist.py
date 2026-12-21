@@ -174,7 +174,7 @@ def ocr_status():
 
 
 @router.post("/import-image")
-async def import_from_image(request: Request, file: UploadFile = File(...)):
+async def import_from_image(request: Request, file: UploadFile = File(...)):  # noqa: B008
     """从自选截图识别股票代码，返回候选列表（不自动写入自选）。"""
     content_type = (file.content_type or "").split(";")[0].strip().lower()
     filename = (file.filename or "").lower()
@@ -287,6 +287,81 @@ def import_all(req: ImportRequest, request: Request):
 
 
 # 自选页需要的列
+def _attach_free_realtime_quotes(rows: list[dict]) -> list[dict]:
+    """用 free_realtime 最新 tick 补齐自选页实时列。
+
+    enriched 缓存只跟全局 TickFlow 行情更新，港股不在 CN_Equity_A universe
+    中，日K有价但 enriched 的 close 可能为空。这里按标的取 RealtimeStore
+    最新快照，补充 rt_price/rt_pct/rt_name，前端价格列会优先展示这些字段。
+    """
+    if not rows:
+        return rows
+    try:
+        from app.services.free_realtime import scheduler as fr_scheduler
+
+        store = fr_scheduler.FreeRealtimeScheduler.get_instance().store()
+    except Exception as e:
+        logger.debug("free realtime overlay unavailable: %s", e)
+        return rows
+
+    def _num(val):
+        if val is None:
+            return None
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return None
+        return None if num != num else num  # 过滤 NaN
+
+    from datetime import datetime
+
+    from app.markets import CN_TZ
+
+    today = datetime.now(CN_TZ).date()
+    latest: dict[str, dict] = {}
+    for row in rows:
+        sym = row.get("symbol")
+        if not sym or sym in latest:
+            continue
+        tick_row: dict | None = None
+        for kind in ("real", "mock"):
+            try:
+                df = store.list_day(sym, today, kind=kind)
+            except Exception:
+                df = None
+            if df is not None and not df.is_empty():
+                tick_row = df.tail(1).row(0, named=True)
+                break
+        if tick_row:
+            latest[sym] = tick_row
+
+    if not latest:
+        return rows
+
+    out: list[dict] = []
+    for row in rows:
+        tick_row = latest.get(row.get("symbol"))
+        if not tick_row:
+            out.append(row)
+            continue
+        enriched = dict(row)
+        for src, dst in (
+            ("last_price", "rt_price"),
+            ("change_pct", "rt_pct"),
+            ("name", "rt_name"),
+            ("prev_close", "rt_prev_close"),
+            ("open", "rt_open"),
+            ("high", "rt_high"),
+            ("low", "rt_low"),
+            ("volume", "rt_volume"),
+            ("amount", "rt_amount"),
+        ):
+            val = tick_row.get(src)
+            enriched[dst] = val if dst == "rt_name" else _num(val)
+        out.append(enriched)
+    return out
+
+
 _WATCHLIST_COLS = [
     "symbol", "close", "open", "high", "low", "change_pct", "change_amount", "amount",
     "turnover_rate",
@@ -344,10 +419,7 @@ def watchlist_enriched(
     # 会把不在缓存 universe 里的自选股静默丢弃.
     if stock_symbols:
         watchlist_df = pl.DataFrame({"symbol": stock_symbols})
-        if df_e.is_empty():
-            df = watchlist_df
-        else:
-            df = watchlist_df.join(df_e, on="symbol", how="left")
+        df = watchlist_df if df_e.is_empty() else watchlist_df.join(df_e, on="symbol", how="left")
     else:
         df = pl.DataFrame()
 
@@ -396,7 +468,7 @@ def watchlist_enriched(
     )
 
     # 选择内置需要的列
-    keep = [c for c in _WATCHLIST_COLS + ["name", "float_shares", "asset_type"] if c in df.columns]
+    keep = [c for c in [*_WATCHLIST_COLS, "name", "float_shares", "asset_type"] if c in df.columns]
     df = df.select(keep)
 
     # 动态 JOIN 扩展数据表
@@ -463,7 +535,7 @@ def watchlist_enriched(
     df = df.with_columns(pl.col("symbol").map_elements(lambda s: order_map.get(s, len(symbols)), return_dtype=pl.Int32).alias("_sort_order"))
     df = df.sort("_sort_order").drop("_sort_order")
 
-    rows = df.to_dicts()
+    rows = _attach_free_realtime_quotes(df.to_dicts())
     elapsed = (time.perf_counter() - t0) * 1000
     return {"rows": rows, "as_of": str(as_of) if as_of else None, "elapsed_ms": elapsed}
 

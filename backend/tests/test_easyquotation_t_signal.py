@@ -274,6 +274,51 @@ class TestOnRealtimeDf:
         assert q.get("name") == "贵州茅台"
         assert q.get("now") == 1500.0
 
+    def test_real_skips_closed_market_but_keeps_open_market(self, fresh_module, monkeypatch):
+        """real 链路混合批次按标的所属市场休市：A股收盘后不再评估 A股快照。
+
+        港股仍交易时调度器会继续抓整批报价；若模块不按票过滤，已收盘
+        A股的最后价格会被当成实时行触发持仓T信号。
+        """
+        import polars as pl
+
+        from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+
+        def _row(symbol: str, price: float) -> dict:
+            return {
+                "symbol": symbol, "name": symbol, "asset_type": "stock",
+                "last_price": price, "open": price, "prev_close": price * 0.98,
+                "high": price * 1.01, "low": price * 0.97, "change_pct": 0.02,
+                "volume": 100000.0, "amount": 1e8,
+                "bid1_price": price, "ask1_price": price,
+                "bid1_volume": 100.0, "ask1_volume": 100.0,
+                "source": "tencent", "ts_ms": 1, "trade_date": datetime.now().date(),
+            }
+
+        df = pl.DataFrame(
+            [_row("300308.SZ", 445.58), _row("02513.HK", 557.0)],
+            schema=FREE_REALTIME_SCHEMA,
+        )
+        mod = fresh_module
+        monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
+        poller = mod.POLLER
+        monkeypatch.setattr(
+            poller._positions, "list_enabled_symbols",
+            lambda: ["300308.SZ", "02513.HK"],
+        )
+        # 模拟 15:30：A股已收盘，港股仍在交易
+        monkeypatch.setattr(mod, "is_symbol_trading_now", lambda s: s.endswith(".HK"))
+
+        captured: dict = {}
+
+        def _spy(quotes, cfg, now_ms, context=True):
+            captured.update(quotes)
+            return []
+
+        monkeypatch.setattr(poller._evaluator, "evaluate", _spy)
+        poller.on_realtime_df(df, source="real")
+        assert set(captured) == {"02513.HK"}
+
     def test_gate_suppresses_persist_and_escalates_on_deepen(self, fresh_module, monkeypatch):
         """闸门回归: 同条件持续不再重复推, 恶化跨档重推, 解除复位。
 
@@ -1015,8 +1060,8 @@ class TestPollerUsesPositionList:
         monkeypatch.setitem(
             sys.modules, "app.data_providers.free_realtime.registry", fake_registry
         )
-        # 关闭交易时段限制 (测试机器可能不在 A 股 / 港股交易时间)
-        monkeypatch.setattr(fresh_module, "is_trading_now", lambda m, dt=None: True)
+        # 关闭交易时段限制 (测试机器可能不在任何市场交易时间)
+        monkeypatch.setattr(fresh_module, "is_symbol_trading_now", lambda s, dt=None: True)
         poller = fresh_module.POLLER
         poller.positions().add("600519.SH", name="贵州茅台")
         poller.positions().add("688498.SH", name="源杰")

@@ -15,10 +15,12 @@ import pytest
 
 from app.data_providers.free_realtime.normalizer import (
     normalize_eastmoney,
+    normalize_eastmoney_hk,
     normalize_sina,
     normalize_tencent,
     project_symbol_to_eastmoney_secid,
     project_symbol_to_sina_key,
+    project_symbol_to_tencent_key,
     sina_key_to_symbol,
 )
 from app.data_providers.free_realtime.schemas import FREE_REALTIME_COLUMNS
@@ -281,3 +283,77 @@ class TestSymbolConversion:
         # ETF: 510300.SH → 1.510300, 159915.SZ → 0.159915
         assert project_symbol_to_eastmoney_secid("510300.SH") == "1.510300"
         assert project_symbol_to_eastmoney_secid("159915.SZ") == "0.159915"
+
+    def test_hk_symbol_keys(self):
+        assert sina_key_to_symbol("rt_hk02513") == "02513.HK"
+        assert sina_key_to_symbol("hk02513") == "02513.HK"
+        assert project_symbol_to_sina_key("02513.HK") == "rt_hk02513"
+        assert project_symbol_to_tencent_key("02513.HK") == "hk02513"
+        assert project_symbol_to_eastmoney_secid("02513.HK") == "116.02513"
+
+
+_SINA_HK_SAMPLE = (
+    'var hq_str_rt_hk02513="Z.AI,智谱,524.000,510.000,562.500,522.500,'
+    '555.500,45.500,8.922,555.000,555.500,7373623371.210,13482258,'
+    '0.000,0.000,2980.000,116.100,2026/12/21,15:24:47,30|3,N|Y|Y,'
+    '0.000|0.000|0.000,0|||0.000|0.000|0.000, |0,Y";'
+)
+
+
+def _tencent_hk_sample() -> str:
+    fields = ["0"] * 38
+    fields[0] = "100"
+    fields[1] = "智谱"
+    fields[2] = "02513"
+    fields[3] = "556.000"
+    fields[4] = "510.000"
+    fields[5] = "524.000"
+    fields[6] = "13351395.0"
+    fields[9] = "556.000"
+    fields[10] = "0"
+    fields[29] = "13351395.0"
+    fields[30] = "2026/12/21 15:09:36"
+    fields[31] = "46.000"
+    fields[32] = "9.02"
+    fields[33] = "562.500"
+    fields[34] = "522.500"
+    fields[35] = "556.000"
+    fields[36] = "13351395.0"
+    fields[37] = "7300943137.900"
+    return f'v_hk02513="{"~".join(fields)}";'
+
+
+class TestNormalizeHK:
+    def test_sina_hk_fields_and_units(self):
+        row = normalize_sina(_SINA_HK_SAMPLE).row(0, named=True)
+        assert row["symbol"] == "02513.HK"
+        assert row["name"] == "智谱"
+        assert row["last_price"] == pytest.approx(555.5)
+        assert row["prev_close"] == pytest.approx(510.0)
+        assert row["volume"] == pytest.approx(134822.58)  # 股→手
+        assert row["change_pct"] == pytest.approx(0.08922)
+
+    def test_tencent_hk_fields_and_units(self):
+        row = normalize_tencent(_tencent_hk_sample()).row(0, named=True)
+        assert row["symbol"] == "02513.HK"
+        assert row["name"] == "智谱"
+        assert row["last_price"] == pytest.approx(556.0)
+        assert row["high"] == pytest.approx(562.5)
+        assert row["volume"] == pytest.approx(133513.95)  # 股→手
+        assert row["change_pct"] == pytest.approx(0.0902)
+
+    def test_eastmoney_hk_stock_get_fields(self):
+        raw = {
+            "rc": 0,
+            "data": {
+                "f43": 555.5, "f44": 562.5, "f45": 522.5, "f46": 524.0,
+                "f47": 13477258, "f48": 7370847488.0, "f57": "02513",
+                "f58": "智谱", "f60": 510.0, "f86": 1797837810,
+                "f169": 45.5, "f170": 8.92,
+            },
+        }
+        row = normalize_eastmoney_hk(raw, "02513.HK").row(0, named=True)
+        assert row["symbol"] == "02513.HK"
+        assert row["last_price"] == pytest.approx(555.5)
+        assert row["volume"] == pytest.approx(134772.58)
+        assert row["change_pct"] == pytest.approx(0.0892)

@@ -24,7 +24,7 @@ from app.extensions import (
     BackendExtensionRegistrar,
     ExtensionContext,
 )
-from app.markets import CN_TZ
+from app.markets import CN_TZ, is_symbol_trading_now
 from app.services.free_realtime import config as fr_config
 from app.services.free_realtime import scheduler as fr_scheduler
 
@@ -1026,6 +1026,10 @@ def startup(context: ExtensionContext) -> None:
                     # 只评估本模块 enabled 候选（见 filter_oo_candidate_quotes 说明）
                     enabled = set(fr_config.list_overbought_enabled_symbols())
                     eval_df = filter_oo_candidate_quotes(df, enabled)
+                    # 按标的所属市场再做一次休市过滤：A 股收盘后不能因为
+                    # 港股仍在交易就用 A 股最后快照触发超买超卖。
+                    if source == "real":
+                        eval_df = filter_open_market_quotes(eval_df)
                     if eval_df.is_empty():
                         return
                     try:
@@ -1081,6 +1085,25 @@ def filter_oo_candidate_quotes(df, enabled: set[str]):
         return df.filter(df["symbol"].is_in(list(enabled)))
     except Exception:
         # df 结构异常时保守返回空，避免污染推送闸门
+        return df.clear()
+
+
+def filter_open_market_quotes(df):
+    """只保留所属市场当前开市的报价（real 链路用）。
+
+    调度器只要任一市场在交易就会抓整批混合标的（例如 A 股 15:00 收盘后
+    港股仍在交易），不能把已收盘 A 股的最后快照当成实时行情重新评估。
+    mock 链路走虚拟时钟，由调用方跳过本过滤。
+    """
+    if df is None or df.is_empty():
+        return df
+    try:
+        symbols = [str(s) for s in df["symbol"].to_list() if s]
+        keep = [s for s in symbols if is_symbol_trading_now(s)]
+        if len(keep) == df.height:
+            return df
+        return df.filter(df["symbol"].is_in(keep))
+    except Exception:
         return df.clear()
 
 

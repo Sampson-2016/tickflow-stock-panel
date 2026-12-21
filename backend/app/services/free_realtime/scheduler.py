@@ -21,7 +21,7 @@ from typing import ClassVar
 from app.config import settings
 from app.data_providers.free_realtime.registry import get_provider
 from app.data_providers.free_realtime.schemas import empty_realtime_df
-from app.markets import CN_TZ
+from app.markets import CN_TZ, MARKET_CN, MARKET_HK, market_of
 from app.services.free_realtime import config as fr_config
 from app.services.free_realtime.store import RealtimeStore
 
@@ -38,6 +38,12 @@ _MAX_BATCH_SYMBOLS = 50
 _CAPTURE_SESSIONS = (
     (dt_time(9, 15), dt_time(11, 30)),
     (dt_time(13, 0), dt_time(15, 0)),
+)
+# 港股：开市前时段 9:15-9:30 + 连续交易 9:30-12:00 / 13:00-16:00。
+# A 股 15:00 收盘后港股仍在交易，不能再用 A 股时段一刀切跳过。
+_HK_CAPTURE_SESSIONS = (
+    (dt_time(9, 15), dt_time(12, 0)),
+    (dt_time(13, 0), dt_time(16, 0)),
 )
 
 # 集合竞价时段：虚拟参考价/撮合价会跳变，不适合边沿触发信号评估。
@@ -62,18 +68,29 @@ def is_auction_now(dt: datetime | None = None) -> bool:
     return any(start <= t < end for start, end in _AUCTION_SESSIONS)
 
 
-def is_capture_now(dt: datetime | None = None) -> bool:
-    """当前是否处于 A 股免费行情抓取时段（9:15-11:30 + 13:00-15:00，含集合竞价）。
+def _in_sessions(t: dt_time, sessions: tuple[tuple[dt_time, dt_time], ...]) -> bool:
+    return any(start <= t < end for start, end in sessions)
 
-    仅限 A 股交易日：周六/周日（北京时间）直接返回 False。
-    法定节假日无权威日历可复用，此处不判断；节假日误抓的代价仅为
-    返回前收盘价快照，不影响正确性。
+
+def is_capture_now(dt: datetime | None = None, symbols: list[str] | None = None) -> bool:
+    """当前是否处于免费行情抓取时段。
+
+    - 不传 symbols：保持旧口径 A 股 9:15-11:30 + 13:00-15:00（兼容既有调用/测试）
+    - 传 symbols：按标的所属市场判断，任一 A 股或港股在交易即抓取。
+      港股覆盖 9:15-12:00 / 13:00-16:00，解决 A 股 15:00 收盘后
+      智谱等港股停更的问题。
     """
     now = dt or datetime.now(CN_TZ)
     if now.weekday() >= 5:  # 5=Sat, 6=Sun
         return False
     t = now.time()
-    return any(start <= t < end for start, end in _CAPTURE_SESSIONS)
+    if not symbols:
+        return _in_sessions(t, _CAPTURE_SESSIONS)
+
+    markets = {market_of(str(s)) for s in symbols if s}
+    if MARKET_HK in markets and _in_sessions(t, _HK_CAPTURE_SESSIONS):
+        return True
+    return MARKET_CN in markets and _in_sessions(t, _CAPTURE_SESSIONS)
 
 
 class CircuitBreaker:
@@ -292,8 +309,14 @@ class FreeRealtimeScheduler:
         # 全局开关；用户随时关掉就立即生效
         if not fr_config.get_global_enabled():
             return
-        # 抓取时段过滤（默认 True）：A 股 9:15-11:30 + 13:00-15:00（含集合竞价）
-        if fr_config.get_trading_hours_only() and not is_capture_now():
+        # 收集标的（时段判断需要知道当前有哪些市场在跑）
+        symbols = self._collector.collect()
+        self._last_symbol_count = len(symbols)
+        if not symbols:
+            return
+        # 抓取时段过滤（默认 True）：A 股 9:15-11:30 + 13:00-15:00，
+        # 港股 9:15-12:00 + 13:00-16:00（按标的所属市场判断）
+        if fr_config.get_trading_hours_only() and not is_capture_now(symbols=symbols):
             return
         # 选源：交替使用未熔断的源
         sources = fr_config.get_sources()
@@ -307,12 +330,6 @@ class FreeRealtimeScheduler:
         self._source_idx %= len(active)
         source = active[self._source_idx]
         self._source_idx += 1
-
-        # 收集标的
-        symbols = self._collector.collect()
-        self._last_symbol_count = len(symbols)
-        if not symbols:
-            return
 
         provider = get_provider(source)
         try:

@@ -54,6 +54,15 @@ class TestCaptureSession:
         assert is_capture_now(self._dt(15, 30)) is False
         assert is_capture_now(self._dt(23, 0)) is False
 
+    def test_hk_session_by_symbol(self):
+        """港股交易时段按标的判断，A 股收盘后仍抓港股。"""
+        assert is_capture_now(self._dt(11, 45), ["02513.HK"]) is True
+        assert is_capture_now(self._dt(12, 30), ["02513.HK"]) is False
+        assert is_capture_now(self._dt(15, 30), ["02513.HK"]) is True
+        assert is_capture_now(self._dt(16, 0), ["02513.HK"]) is False
+        # 同一时刻只有 A 股标的则仍按 A 股时段跳过
+        assert is_capture_now(self._dt(15, 30), ["600000.SH"]) is False
+
 
 class TestCircuitBreaker:
     def test_success_resets_fails(self):
@@ -127,14 +136,13 @@ class TestSchedulerSingleton:
         assert isinstance(st, dict)
         assert "running" in st and "enabled" in st and "breaker_stats" in st
 
-    def test_start_when_disabled_returns_error(self):
+    def test_start_when_disabled_returns_error(self, monkeypatch):
         s = FreeRealtimeScheduler.get_instance()
-        # 全局开关默认 False
-        try:
-            from app.services.free_realtime import config as fr_config
-            fr_config.set_global_enabled(False)
-        except Exception:
-            pass
+        # 只 mock 读取值，不写真实 preferences.json（历史 bug：跑测试把
+        # 用户已开启的 free_realtime_enabled 关掉，导致调度器重启后不启动）。
+        from app.services.free_realtime import config as fr_config
+
+        monkeypatch.setattr(fr_config, "get_global_enabled", lambda: False)
         result = s.start()
         assert result["ok"] is False
 

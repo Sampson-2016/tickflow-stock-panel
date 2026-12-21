@@ -40,8 +40,7 @@ L2 扩展: 文件落在 backend/app/custom/, 由 app.extensions.loader 自动发
      统一行情 position_t 开关开启时 /start 直接 409。
 
 已知限制:
-  - 统一行情 provider 暂无港股源；.HK 标的的评估逻辑保留（单测覆盖），
-    但运行期不会有数据喂入，add() 时会打告警。
+  - 无。港股已由统一行情 provider 支持，评估与信号按标的所属市场时段运行。
   - POST /start 保留为「统一行情不可用时的手动兜底自轮询」路径，
     正常情况应由调度器回调 (on_realtime_df) 驱动；两者互斥见上第 10 条。
   - 分钟 bar 分时图粒度为 1 分钟（同一分钟内多次拉取合并为 OHLC），
@@ -74,7 +73,7 @@ from app.extensions import (  # noqa: E402
     BackendExtensionRegistrar,
     ExtensionContext,
 )
-from app.markets import is_trading_now, market_of  # noqa: E402
+from app.markets import is_symbol_trading_now, market_of  # noqa: E402
 from app.services.free_realtime import config as fr_config  # noqa: E402
 from app.services.free_realtime.signal_gate import SignalGate  # noqa: E402
 
@@ -1878,11 +1877,13 @@ class TSignalPoller:
 
     def _tick(self) -> None:
         cfg = load_config()
-        if cfg["trading_hours_only"] and not (is_trading_now("cn") or is_trading_now("hk")):
-            return
 
         # 持仓 T 列表 (仅 enabled=True)
         symbols = self._positions.list_enabled_symbols()
+        # 按每只标的所属市场判断休市，不能用「任一市场开市」统一放行：
+        # A 股 15:00 收盘后港股仍交易时，A 股持仓不该继续轮询/发信号。
+        if cfg["trading_hours_only"]:
+            symbols = [s for s in symbols if is_symbol_trading_now(s)]
         if not symbols:
             return
 
@@ -1957,6 +1958,10 @@ class TSignalPoller:
         for row in df.iter_rows(named=True):
             sym = str(row.get("symbol") or "")
             if sym not in enabled_symbols:
+                continue
+            # real 链路按标的所属市场休市：混合批次里已收盘市场的最后快照
+            # 不能再触发信号。mock 虚拟时钟不受此限制。
+            if source == "real" and not is_symbol_trading_now(sym):
                 continue
             if not first_ts_ms:
                 first_ts_ms = int(row.get("ts_ms") or 0)

@@ -16,6 +16,7 @@ from app.markets import (
     exchanges_for,
     get_market,
     has_limit,
+    is_symbol_trading_now,
     is_trading_now,
     lot_size_for,
     market_limit_pct,
@@ -378,6 +379,13 @@ def test_is_trading_now_without_dt_returns_bool():
     # Smoke test for the default "now" path: it always yields a bool.
     for market in ALL_MARKETS:
         assert isinstance(is_trading_now(market), bool)
+
+
+def test_is_symbol_trading_now_per_market():
+    """15:30 A股已收盘但港股仍交易，按 symbol 判断不能一刀切。"""
+    t = _bj(15, 30)
+    assert is_symbol_trading_now("300308.SZ", t) is False
+    assert is_symbol_trading_now("02513.HK", t) is True
 
 
 @pytest.mark.parametrize(

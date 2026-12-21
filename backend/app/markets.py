@@ -141,6 +141,16 @@ def is_trading_now(market: str, dt: datetime | None = None) -> bool:
     return any(_dt_in_session(dt.time(), s) for s in meta.sessions)
 
 
+def is_symbol_trading_now(symbol: str, dt: datetime | None = None) -> bool:
+    """当前（北京时间）该标的所属市场是否开市。
+
+    多市场混合报价时不能用一个全局时段开关判断：A 股 15:00 收盘后港股
+    仍在交易，若按「任一市场开市」放行整批报价，已收盘 A 股标的也会被
+    模块重新评估并推送。这里按 symbol 后缀逐票判断，供各模块回调过滤。
+    """
+    return is_trading_now(market_of(symbol), dt)
+
+
 def trading_session_label(market: str) -> str:
     meta = get_market(market)
     parts = []

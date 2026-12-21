@@ -9,11 +9,13 @@ universe 里的自选股静默丢弃.
 """
 from __future__ import annotations
 
+from datetime import date
 from types import SimpleNamespace
 
 import polars as pl
 
 from app.api import watchlist as wl_api
+from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
 
 
 class _FakeRepo:
@@ -264,3 +266,39 @@ def test_watchlist_enriched_index_branch(monkeypatch):
     assert rows["510300.SH"]["asset_type"] == "etf"
     # as_of == min(三类缓存日期)
     assert res["as_of"] == "2026-07-23"
+
+
+def test_free_realtime_overlay_for_hk(monkeypatch):
+    """港股 enriched 无价格时，用 free_realtime 最新 tick 补 rt_price/rt_pct。"""
+    from app.services.free_realtime.scheduler import FreeRealtimeScheduler
+
+    tick = pl.DataFrame([{
+        "symbol": "02513.HK", "name": "智谱", "asset_type": "stock",
+        "last_price": 555.5, "open": 524.0, "prev_close": 510.0,
+        "high": 562.5, "low": 522.5, "change_pct": 0.0892,
+        "volume": 134772.58, "amount": 7370847488.0,
+        "bid1_price": None, "ask1_price": None,
+        "bid1_volume": None, "ask1_volume": None,
+        "source": "tencent", "ts_ms": 1797837810000,
+        "trade_date": date(2026, 12, 21),
+    }], schema=FREE_REALTIME_SCHEMA)
+
+    class _FakeStore:
+        def list_day(self, symbol, trade_date, kind="real"):
+            return tick if symbol == "02513.HK" and kind == "real" else pl.DataFrame()
+
+    fake = SimpleNamespace(store=lambda: _FakeStore())
+    monkeypatch.setattr(
+        FreeRealtimeScheduler, "get_instance", classmethod(lambda cls: fake)
+    )
+
+    out = wl_api._attach_free_realtime_quotes([
+        {"symbol": "02513.HK", "close": None},
+        {"symbol": "600000.SH", "close": 10.0},
+    ])
+
+    assert out[0]["rt_price"] == 555.5
+    assert out[0]["rt_pct"] == 0.0892
+    assert out[0]["rt_name"] == "智谱"
+    assert out[0]["close"] is None  # 不覆盖原始 enriched 字段
+    assert "rt_price" not in out[1]
