@@ -121,6 +121,14 @@ def post_prune() -> dict:
 
 
 # ── 分时查询 ───────────────────────────────────────────────
+def _mock_replay_day() -> date | None:
+    """mock 真实回放模式当前配置的回放交易日; 非回放返回 None。"""
+    cfg = _test_state.get("config") or {}
+    if str(cfg.get("mode") or "random") != "real":
+        return None
+    return _parse_date_param(cfg.get("replay_date"))
+
+
 @router.get("/intraday/{symbol}")
 def get_intraday(symbol: str, kind: str = "real", days: int = 1, date: str | None = None) -> dict:
     """单标的当日内分时数据（默认 kind=real，测试页可传 kind=mock）。
@@ -138,7 +146,11 @@ def get_intraday(symbol: str, kind: str = "real", days: int = 1, date: str | Non
         df = scheduler.store().list_recent_days(sym, days=min(int(days), 30), kind=kind)
         effective_date: str | None = None
     else:
-        want = _parse_date_param(date) or datetime.now(CN_TZ).date()
+        want = _parse_date_param(date)
+        if want is None:
+            # mock 回放历史日时要直接按回放日查: 按今日查会命中内存回退窗口,
+            # 丢掉早盘(内存只保留最近 N 个分钟点)且把响应日期标成今日
+            want = (_mock_replay_day() if kind == "mock" else None) or datetime.now(CN_TZ).date()
         df = scheduler.store().list_day(sym, want, kind=kind)
         if df.is_empty():
             latest = scheduler.store().latest_day_with_data(sym, kind=kind, before=want)
@@ -193,10 +205,10 @@ def get_intraday_batch(symbols: str, kind: str = "real") -> dict:
         raise HTTPException(status_code=400, detail="kind must be real/mock")
     syms = [s.strip().upper() for s in symbols.split(",") if s.strip()][:50]
     scheduler = fr_scheduler.FreeRealtimeScheduler.get_instance()
-    today = datetime.now(CN_TZ).date()
+    day = (_mock_replay_day() if kind == "mock" else None) or datetime.now(CN_TZ).date()
     data: dict[str, list[dict]] = {}
     for sym in syms:
-        df = scheduler.store().list_day(sym, today, kind=kind)
+        df = scheduler.store().list_day(sym, day, kind=kind)
         data[sym] = df.to_dicts() if not df.is_empty() else []
     return {"kind": kind, "data": data}
 

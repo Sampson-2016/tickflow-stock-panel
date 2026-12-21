@@ -106,6 +106,39 @@ class TestRealtimeStore:
         assert removed >= 1
         assert not d.exists()
 
+    def test_list_day_ignores_memory_rows_of_other_date(self, tmp_path: Path):
+        """内存行只并入所属交易日: 回放 18 号时查今日(21 号)不能拿到 18 号内存 tick。"""
+        store = RealtimeStore(tmp_path)
+        replay_day = date.today() - timedelta(days=3)
+        row = _make_row(ts_ms=1_700_000_000_000)
+        row["trade_date"] = replay_day
+        store.append(_df([row]), kind="mock", defer=True)
+        # 查询今日: 内存里的回放日行不得混入(且尚未落盘, 无磁盘可回退)
+        today_df = store.list_day("600000.SH", date.today(), kind="mock")
+        assert today_df.is_empty()
+        assert store.latest_day_with_data("600000.SH", kind="mock", before=date.today()) is None
+        # 查询回放日本身: 内存行正常并入
+        replay_df = store.list_day("600000.SH", replay_day, kind="mock")
+        assert replay_df.height == 1
+        assert str(replay_df.row(0, named=True)["trade_date"]) == str(replay_day)
+
+    def test_list_day_merges_memory_with_matching_date_only(self, tmp_path: Path):
+        store = RealtimeStore(tmp_path)
+        replay_day = date.today() - timedelta(days=2)
+        today = date.today()
+        r_old = _make_row(ts_ms=1_700_000_000_000, last_price=10.0)
+        r_old["trade_date"] = replay_day
+        r_today = _make_row(ts_ms=1_700_000_090_000, last_price=20.0)
+        r_today["trade_date"] = today
+        store.append(_df([r_old]), kind="mock")
+        store.append(_df([r_today]), kind="mock")
+        today_df = store.list_day("600000.SH", today, kind="mock")
+        assert today_df.height == 1
+        assert today_df.row(0, named=True)["last_price"] == 20.0
+        replay_df = store.list_day("600000.SH", replay_day, kind="mock")
+        assert replay_df.height == 1
+        assert replay_df.row(0, named=True)["last_price"] == 10.0
+
     def test_clear_kind(self, tmp_path: Path):
         store = RealtimeStore(tmp_path)
         store.append(_df([_make_row()]), kind="mock")

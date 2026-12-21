@@ -236,6 +236,52 @@ class TestIntradayApi:
         assert data["count"] == 0
         assert data["rows"] == []
 
+    def test_mock_replay_day_used_for_intraday_query(self, client, tmp_path):
+        """mock 回放 18 号时 /intraday 按回放日查询: 返回完整回放数据且日期=回放日。"""
+        from datetime import date, datetime
+
+        import polars as pl
+
+        from app.data_providers.free_realtime.schemas import (
+            FREE_REALTIME_COLUMNS,
+            FREE_REALTIME_SCHEMA,
+        )
+        from app.services.free_realtime.scheduler import FreeRealtimeScheduler
+        from app.services.free_realtime.store import RealtimeStore
+
+        scheduler = FreeRealtimeScheduler.get_instance()
+        saved_store = scheduler._store
+        scheduler._store = RealtimeStore(tmp_path)
+        try:
+            store = scheduler.store()
+            client.put(
+                "/api/free-realtime/test/mock/config",
+                json={"mode": "real", "replay_date": "2026-12-18"},
+            )
+            ts_ms = int(datetime(2026, 12, 18, 9, 31).timestamp() * 1000)
+            row = {
+                "symbol": "02513.HK", "name": "智谱", "asset_type": "stock",
+                "last_price": 487.0, "open": 487.0, "prev_close": 475.8,
+                "high": 487.0, "low": 487.0, "change_pct": 0.0235,
+                "volume": 100.0, "amount": 48700.0,
+                "bid1_price": 486.99, "ask1_price": 487.01,
+                "bid1_volume": 10.0, "ask1_volume": 10.0,
+                "source": "mock", "ts_ms": ts_ms, "trade_date": date(2026, 12, 18),
+            }
+            df = pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA).select(FREE_REALTIME_COLUMNS)
+            store.append(df, kind="mock", defer=True)
+            resp = client.get("/api/free-realtime/intraday/02513.HK?kind=mock")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["date"] == "2026-12-18"
+            assert data["count"] == 1
+            assert data["rows"][0]["last_price"] == 487.0
+            # 显式查今日不混入回放日内存行
+            today_resp = client.get("/api/free-realtime/intraday/02513.HK?kind=mock&date=2026-12-21")
+            assert today_resp.json()["count"] == 0
+        finally:
+            scheduler._store = saved_store
+
 
 class TestStatus:
     def test_status_shape(self, client):

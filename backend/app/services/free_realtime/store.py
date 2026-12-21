@@ -162,9 +162,15 @@ class RealtimeStore:
                 disk_df = empty_realtime_df()
         else:
             disk_df = empty_realtime_df()
+        target = str(trade_date)
         with self._lock:
             dq = self._buffers.get(kind, {}).get(symbol)
-            mem_rows = list(dq) if dq else []
+            # 只并入属于查询日的内存行: 否则 mock 回放历史日时按「今日」查询,
+            # 会把回放日内存窗口(cap 240 分钟)误并入今日, 既标错日期又丢磁盘全日数据
+            mem_rows = (
+                [r for r in dq if str(r.get("trade_date")) == target]
+                if dq else []
+            )
         if not mem_rows:
             return disk_df.select(FREE_REALTIME_COLUMNS) if not disk_df.is_empty() else empty_realtime_df()
         mem_df = pl.DataFrame(mem_rows, schema=FREE_REALTIME_SCHEMA).select(FREE_REALTIME_COLUMNS)
