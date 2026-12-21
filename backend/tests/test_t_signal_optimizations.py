@@ -341,7 +341,8 @@ class TestEvaluatorScoring:
         mod = fresh_module
         ev = mod.SignalEvaluator()
         quotes = {"600519.SH": {"name": "X", "now": 10.35, "close": 10.0}}
-        sigs = ev.evaluate(quotes, mod.DEFAULT_CONFIG, now_ms=1)
+        cfg = {**mod.DEFAULT_CONFIG, "strategies": [mod.KIND_PRICE]}
+        sigs = ev.evaluate(quotes, cfg, now_ms=1)
         s = next(s for s in sigs if s.kind == mod.KIND_PRICE)
         assert s.score == pytest.approx(3.5 / 3.0 * 60.0)
 
@@ -352,7 +353,8 @@ class TestEvaluatorScoring:
         ev = mod.SignalEvaluator(bar_store=store)
         # 冷启动: 无 bar → 时段加权不生效 (score 保持 60 级别, 不被 9:31-10:00 ×0.8)
         quotes = {"600519.SH": {"name": "X", "now": 10.35, "close": 10.0}}
-        sigs = ev.evaluate(quotes, mod.DEFAULT_CONFIG, now_ms=1)
+        cfg = {**mod.DEFAULT_CONFIG, "strategies": [mod.KIND_PRICE]}
+        sigs = ev.evaluate(quotes, cfg, now_ms=1)
         assert sigs[0].score == pytest.approx(70.0)
 
     def test_true_volume_ratio_used_when_history_available(self, tmp_data_dir, fresh_module):
@@ -379,7 +381,7 @@ class TestEvaluatorScoring:
         quotes = {"600519.SH": {
             "name": "X", "now": 10.0, "close": 10.0, "volume": 700.0, "amount": 700.0 * 100 * 10.0,
         }}
-        cfg = dict(mod.DEFAULT_CONFIG)
+        cfg = {**mod.DEFAULT_CONFIG, "strategies": [mod.KIND_VOLUME]}
         sigs = ev.evaluate(quotes, cfg, now_ms=ts)
         vol_sigs = [s for s in sigs if s.kind == mod.KIND_VOLUME]
         assert len(vol_sigs) == 1
@@ -483,7 +485,7 @@ class TestPushRollback:
     def test_push_fail_restores_gate(self, fresh_module, monkeypatch):
         """推送失败 → 闸门快照回滚, 条件仍成立时下一轮重新放行。"""
         mod = fresh_module
-        mod.save_config({"cooldown_seconds": 0})
+        mod.save_config({"cooldown_seconds": 0, "strategies": ["price_change"]})
         monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
         poller = mod.POLLER
         monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: ["600519.SH"])
@@ -601,7 +603,7 @@ class TestMockCleanup:
     def test_clear_mock_resets_gate_same_day_refire(self, fresh_module, monkeypatch):
         """清理后同日重跑 mock: 残留闸门不再吞首报。"""
         mod = fresh_module
-        mod.save_config({"cooldown_seconds": 0})
+        mod.save_config({"cooldown_seconds": 0, "strategies": ["price_change"]})
         monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
         poller = mod.POLLER
         monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: ["600519.SH"])
@@ -637,7 +639,7 @@ class TestMockCleanup:
     def test_clear_mock_purges_signals_file(self, fresh_module, monkeypatch):
         """t_signals.jsonl 中的 mock 记录被物理删除, real 记录保留。"""
         mod = fresh_module
-        mod.save_config({"cooldown_seconds": 0})
+        mod.save_config({"cooldown_seconds": 0, "strategies": ["price_change"]})
         monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
         poller = mod.POLLER
         monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: ["600519.SH"])
@@ -1007,7 +1009,8 @@ class TestSymbolSessionTime:
 
         ev = mod.SignalEvaluator()
         quotes = {"02513.HK": {"name": "智谱", "now": 417.96, "close": 400.0}}
-        sigs = ev.evaluate(quotes, mod.DEFAULT_CONFIG, now_ms=1)
+        cfg = {**mod.DEFAULT_CONFIG, "strategies": [mod.KIND_PRICE]}
+        sigs = ev.evaluate(quotes, cfg, now_ms=1)
         assert len(sigs) == 1
         assert sigs[0].kind == mod.KIND_PRICE
         assert sigs[0].symbol == "02513.HK"
@@ -1258,7 +1261,7 @@ def _seed_closes(store, symbol, start: datetime, closes, vol_steps=None):
 
 
 class TestExtraStrategies:
-    def test_new_kinds_have_labels_severity_and_are_opt_in(self, fresh_module):
+    def test_new_kinds_have_labels_severity_and_default_selection(self, fresh_module):
         mod = fresh_module
         new_kinds = (
             mod.KIND_GRID, mod.KIND_BOLL_REVERT, mod.KIND_ORB,
@@ -1268,7 +1271,10 @@ class TestExtraStrategies:
             assert kind in mod.STRATEGY_KINDS
             assert kind in mod.KIND_LABELS
             assert kind in mod.KIND_SEVERITY
-            # 新策略默认不开启 (兼容历史配置与现有信号量, 配置页勾选后生效)
+        # 默认启用回归/网格/量价背离类; 开盘区间/日内高低点仍需手动勾选
+        for kind in (mod.KIND_GRID, mod.KIND_BOLL_REVERT, mod.KIND_VOL_DIVERGENCE):
+            assert kind in mod.DEFAULT_CONFIG["strategies"]
+        for kind in (mod.KIND_ORB, mod.KIND_DAY_EXTREME):
             assert kind not in mod.DEFAULT_CONFIG["strategies"]
         cfg = mod.save_config({"strategies": list(mod.STRATEGY_KINDS)})
         assert len(cfg["strategies"]) == len(mod.STRATEGY_KINDS)
@@ -1669,3 +1675,32 @@ class TestSymbolOverrides:
         r = client.put(url, json={})
         assert r.status_code == 200
         assert "588330.SH" not in r.json()["symbol_overrides"]
+
+    def test_reset_config_endpoint_restores_defaults(self, fresh_module):
+        mod = fresh_module
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        app = FastAPI()
+        app.include_router(mod.router)
+        client = TestClient(app)
+
+        mod.save_config({
+            "cooldown_seconds": 15,
+            "min_symbol_interval_sec": 0,
+            "max_daily_signals_per_symbol": 99,
+            "strategies": ["price_change"],
+            "symbol_overrides": {"588330.SH": {"price_change_pct_threshold": 1.5}},
+        })
+        r = client.post("/api/custom/t-signal/config/reset")
+        assert r.status_code == 200
+        cfg = r.json()
+        assert cfg == mod.DEFAULT_CONFIG
+        assert cfg["symbol_overrides"] == {}
+        assert mod.load_config() == mod.DEFAULT_CONFIG
+        # 内存中的默认值未被污染
+        assert mod.DEFAULT_CONFIG["symbol_overrides"] == {}
+        assert mod.DEFAULT_CONFIG["strategies"] == [
+            "vwap_revert", "boll_revert", "grid",
+            "rsi_extreme", "volume_divergence", "big_order_imbalance",
+        ]

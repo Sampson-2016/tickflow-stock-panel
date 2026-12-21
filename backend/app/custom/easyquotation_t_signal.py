@@ -49,6 +49,7 @@ L2 扩展: 文件落在 backend/app/custom/, 由 app.extensions.loader 自动发
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import logging
 import os
@@ -85,21 +86,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "interval_sec": 3,
     "price_change_pct_threshold": 3.0,
     "volume_ratio_threshold": 5.0,
-    "big_order_imbalance_threshold": 0.4,
-    "cooldown_seconds": 60,
+    "big_order_imbalance_threshold": 0.5,
+    "cooldown_seconds": 90,
     "trading_hours_only": True,
     "auto_push_to_feishu": True,
     # 策略选项: 盘中实时计算哪些信号算法 (空列表 = 全部禁用, 只攒分时不推信号)
-    # 注意: STRATEGY_KINDS 在下方信号模型处定义, 这里用字面量保持定义顺序;
-    # 新增策略 (网格/布林/开盘区间/日内高低点/量价背离) 不在默认列表, 需在
-    # 配置页勾选后启用 (历史配置文件里的 strategies 列表原样生效)
+    # 默认启用回归/网格类核心策略; 涨跌幅/量比/突破类可在配置页按需勾选。
     "strategies": [
-        "price_change",
-        "volume_surge",
-        "big_order_imbalance",
         "vwap_revert",
+        "boll_revert",
+        "grid",
         "rsi_extreme",
-        "range_break",
+        "volume_divergence",
+        "big_order_imbalance",
     ],
     # 共振打分阈值: 聚合总分 (最高分 + 0.35×其余) 达到才推送; 0 = 不过滤 (全推候选)
     "signal_score_threshold": 60,
@@ -109,11 +108,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "session_weight": True,
     # 同标的跨方向最小间隔 (秒): 买入/卖出信号互不共用闸门 key,
     # 没有全局间隔时震荡行情会几分钟内买卖来回打脸; 0 = 关闭。
-    # 默认 90s: 分批小仓位 T 需要响应速度, 60s 防抖之上略加保护
-    "min_symbol_interval_sec": 90,
+    # 默认 180s: 控制信号频率, 避免同一标的反复刷单
+    "min_symbol_interval_sec": 180,
     # 每标的每日信号预算: 做T成本 (佣金+印花税+滑点) ~0.25% round trip,
-    # 用户分批小仓位多次 T 场景下放宽到 30; 0 = 不限
-    "max_daily_signals_per_symbol": 30,
+    # 默认 10 条/天, 避免噪音信号过多; 0 = 不限
+    "max_daily_signals_per_symbol": 10,
     # 单标的覆盖: {"588330.SH": {"price_change_pct_threshold": 1.5, ...}}
     # 仅覆盖 PER_SYMBOL_CONFIG_KEYS 中的键, 生效优先级 单标的 > 全局
     "symbol_overrides": {},
@@ -194,6 +193,11 @@ def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
     with contextlib.suppress(OSError):
         _CONFIG_CACHE[str(p)] = (p.stat().st_mtime_ns, dict(cleaned))
     return cleaned
+
+
+def reset_config() -> dict[str, Any]:
+    """恢复默认配置 (含清空单票覆盖) 并落盘, 返回恢复后的完整配置。"""
+    return save_config(copy.deepcopy(DEFAULT_CONFIG))
 
 
 # ================================================================
@@ -2647,6 +2651,12 @@ def put_config(payload: dict[str, Any]) -> dict[str, Any]:
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     return cleaned
+
+
+@router.post("/config/reset")
+def post_reset_config() -> dict[str, Any]:
+    """一键恢复默认配置 (含清空单票覆盖)。"""
+    return reset_config()
 
 
 def _day_of_ts(ts_ms: int) -> str:

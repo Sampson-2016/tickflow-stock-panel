@@ -52,6 +52,21 @@ def _quote(symbol: str, **fields) -> dict:
     return base
 
 
+def _legacy_cfg(mod) -> dict:
+    """默认策略已切换为回归/网格类; 旧三件套单测显式启用各自策略。"""
+    return {
+        **mod.DEFAULT_CONFIG,
+        "strategies": [
+            "price_change",
+            "volume_surge",
+            "big_order_imbalance",
+            "vwap_revert",
+            "rsi_extreme",
+            "range_break",
+        ],
+    }
+
+
 # ── 配置 ──────────────────────────────────────────────────
 
 
@@ -63,7 +78,18 @@ class TestConfig:
         assert cfg["trading_hours_only"] is True
         assert cfg["price_change_pct_threshold"] == 3.0
         assert cfg["volume_ratio_threshold"] == 5.0
-        assert cfg["big_order_imbalance_threshold"] == 0.4
+        assert cfg["big_order_imbalance_threshold"] == 0.5
+        assert cfg["cooldown_seconds"] == 90
+        assert cfg["min_symbol_interval_sec"] == 180
+        assert cfg["max_daily_signals_per_symbol"] == 10
+        assert cfg["strategies"] == [
+            "vwap_revert",
+            "boll_revert",
+            "grid",
+            "rsi_extreme",
+            "volume_divergence",
+            "big_order_imbalance",
+        ]
 
     def test_save_config_persists_to_disk(self, fresh_module, tmp_data_dir):
         fresh_module.save_config({"auto_push_to_feishu": False, "interval_sec": 5})
@@ -333,7 +359,11 @@ class TestOnRealtimeDf:
         # 防抖间隔设 0: 测试轮次在同一秒内完成, 否则再触发会被 60s 防抖吞掉;
         # 跨方向最小间隔也设 0: 本测试只验证闸门机制, 同秒内的解除→再触发
         # 会被 300s 默认间隔拦住 (那是独立特性, 有专门测试)
-        mod.save_config({"cooldown_seconds": 0, "min_symbol_interval_sec": 0})
+        mod.save_config({
+            "cooldown_seconds": 0,
+            "min_symbol_interval_sec": 0,
+            "strategies": ["price_change"],
+        })
         monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
         poller = mod.POLLER
         monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: ["600519.SH"])
@@ -384,7 +414,7 @@ class TestSignalEvaluator:
         ev = fresh_module.SignalEvaluator()
         # 涨 3.5%, 阈值 3.0% → 应触发
         quotes = {"600519.SH": _quote("600519", now=10.35, close=10.0)}
-        sigs = ev.evaluate(quotes, fresh_module.DEFAULT_CONFIG, now_ms=1)
+        sigs = ev.evaluate(quotes, _legacy_cfg(fresh_module), now_ms=1)
         kinds = [s.kind for s in sigs]
         assert fresh_module.KIND_PRICE in kinds
         s = next(s for s in sigs if s.kind == fresh_module.KIND_PRICE)
@@ -394,7 +424,7 @@ class TestSignalEvaluator:
     def test_price_change_threshold_sell(self, fresh_module):
         ev = fresh_module.SignalEvaluator()
         quotes = {"600519.SH": _quote("600519", now=9.5, close=10.0)}
-        sigs = ev.evaluate(quotes, fresh_module.DEFAULT_CONFIG, now_ms=1)
+        sigs = ev.evaluate(quotes, _legacy_cfg(fresh_module), now_ms=1)
         s = next((s for s in sigs if s.kind == fresh_module.KIND_PRICE), None)
         assert s is not None
         assert s.change_pct < 0
@@ -404,7 +434,7 @@ class TestSignalEvaluator:
         ev = fresh_module.SignalEvaluator()
         # 涨 2%, 阈值 3% → 不触发
         quotes = {"600519.SH": _quote("600519", now=10.2, close=10.0)}
-        sigs = ev.evaluate(quotes, fresh_module.DEFAULT_CONFIG, now_ms=1)
+        sigs = ev.evaluate(quotes, _legacy_cfg(fresh_module), now_ms=1)
         assert all(s.kind != fresh_module.KIND_PRICE for s in sigs)
 
     def test_prev_close_schema_key_triggers(self, fresh_module):
@@ -421,7 +451,7 @@ class TestSignalEvaluator:
                 "volume": 100000.0, "amount": 1.0e6,
             },
         }
-        sigs = ev.evaluate(quotes, fresh_module.DEFAULT_CONFIG, now_ms=1)
+        sigs = ev.evaluate(quotes, _legacy_cfg(fresh_module), now_ms=1)
         s = next((s for s in sigs if s.kind == fresh_module.KIND_PRICE), None)
         assert s is not None
         assert s.change_pct == pytest.approx(3.5)
@@ -432,10 +462,10 @@ class TestSignalEvaluator:
         # 准备: 用 20 次「正常」成交量把窗口填满, 然后一次巨量
         normal = _quote("600519", now=10.0, close=10.0, volume=1000.0)
         for _ in range(ev.WINDOW):
-            ev.evaluate({"600519.SH": normal}, fresh_module.DEFAULT_CONFIG, now_ms=1)
+            ev.evaluate({"600519.SH": normal}, _legacy_cfg(fresh_module), now_ms=1)
         # 窗口满后, 一次 10x 巨量
         surge = _quote("600519", now=10.0, close=10.0, volume=10000.0)
-        sigs = ev.evaluate({"600519.SH": surge}, fresh_module.DEFAULT_CONFIG, now_ms=2)
+        sigs = ev.evaluate({"600519.SH": surge}, _legacy_cfg(fresh_module), now_ms=2)
         volume_sigs = [s for s in sigs if s.kind == fresh_module.KIND_VOLUME]
         assert len(volume_sigs) == 1
         assert "量比" in volume_sigs[0].detail
@@ -444,14 +474,14 @@ class TestSignalEvaluator:
         ev = fresh_module.SignalEvaluator()
         # 第 1 次就巨量 → 窗口未满 → 不应触发
         surge = _quote("600519", now=10.0, close=10.0, volume=99999.0)
-        sigs = ev.evaluate({"600519.SH": surge}, fresh_module.DEFAULT_CONFIG, now_ms=1)
+        sigs = ev.evaluate({"600519.SH": surge}, _legacy_cfg(fresh_module), now_ms=1)
         assert all(s.kind != fresh_module.KIND_VOLUME for s in sigs)
 
     def test_big_order_imbalance_buy_pressure(self, fresh_module):
         ev = fresh_module.SignalEvaluator()
         # 买一是卖一的 5 倍 → 失衡度 0.8 > 0.4 → 触发
         quotes = {"600519.SH": _quote("600519", bid1_volume=500, ask1_volume=100)}
-        sigs = ev.evaluate(quotes, fresh_module.DEFAULT_CONFIG, now_ms=1)
+        sigs = ev.evaluate(quotes, _legacy_cfg(fresh_module), now_ms=1)
         s = next((s for s in sigs if s.kind == fresh_module.KIND_BIG_ORDER), None)
         assert s is not None
         assert "买盘强势" in s.detail
@@ -461,7 +491,7 @@ class TestSignalEvaluator:
         ev = fresh_module.SignalEvaluator()
         # 卖一是买一的 5 倍
         quotes = {"600519.SH": _quote("600519", bid1_volume=100, ask1_volume=500)}
-        sigs = ev.evaluate(quotes, fresh_module.DEFAULT_CONFIG, now_ms=1)
+        sigs = ev.evaluate(quotes, _legacy_cfg(fresh_module), now_ms=1)
         s = next((s for s in sigs if s.kind == fresh_module.KIND_BIG_ORDER), None)
         assert s is not None
         assert "卖盘强势" in s.detail
@@ -470,20 +500,20 @@ class TestSignalEvaluator:
         ev = fresh_module.SignalEvaluator()
         # 买一卖一相等 → 失衡度 0 → 不触发
         quotes = {"600519.SH": _quote("600519", bid1_volume=100, ask1_volume=100)}
-        sigs = ev.evaluate(quotes, fresh_module.DEFAULT_CONFIG, now_ms=1)
+        sigs = ev.evaluate(quotes, _legacy_cfg(fresh_module), now_ms=1)
         assert all(s.kind != fresh_module.KIND_BIG_ORDER for s in sigs)
 
     def test_no_price_change_no_signal(self, fresh_module):
         ev = fresh_module.SignalEvaluator()
         # 涨跌 0
         quotes = {"600519.SH": _quote("600519", now=10.0, close=10.0)}
-        sigs = ev.evaluate(quotes, fresh_module.DEFAULT_CONFIG, now_ms=1)
+        sigs = ev.evaluate(quotes, _legacy_cfg(fresh_module), now_ms=1)
         assert all(s.kind != fresh_module.KIND_PRICE for s in sigs)
 
     def test_missing_now_price_skips_evaluation(self, fresh_module):
         ev = fresh_module.SignalEvaluator()
         quotes = {"600519.SH": _quote("600519", now=None, close=10.0)}
-        sigs = ev.evaluate(quotes, fresh_module.DEFAULT_CONFIG, now_ms=1)
+        sigs = ev.evaluate(quotes, _legacy_cfg(fresh_module), now_ms=1)
         assert sigs == []
 
     def test_three_signals_can_coexist_for_same_symbol(self, fresh_module):
@@ -492,11 +522,11 @@ class TestSignalEvaluator:
         normal = _quote("600519", now=10.35, close=10.0, volume=1000.0,
                         bid1_volume=500, ask1_volume=100)
         for _ in range(ev.WINDOW):
-            ev.evaluate({"600519.SH": normal}, fresh_module.DEFAULT_CONFIG, now_ms=1)
+            ev.evaluate({"600519.SH": normal}, _legacy_cfg(fresh_module), now_ms=1)
         # 一次同时满足三个规则
         quotes = {"600519.SH": _quote("600519", now=10.35, close=10.0, volume=10000.0,
                                        bid1_volume=500, ask1_volume=100)}
-        sigs = ev.evaluate(quotes, fresh_module.DEFAULT_CONFIG, now_ms=2)
+        sigs = ev.evaluate(quotes, _legacy_cfg(fresh_module), now_ms=2)
         kinds = {s.kind for s in sigs}
         assert fresh_module.KIND_PRICE in kinds
         assert fresh_module.KIND_VOLUME in kinds
@@ -511,7 +541,7 @@ class TestSignalEvaluator:
             "openPrice": "402.00", "high": "420.00", "low": "398.00",
             "amount": "12345.0", "lotSize": "100", "time": "2026/09/29 10:30:00",
         }}
-        sigs = ev.evaluate(quotes, fresh_module.DEFAULT_CONFIG, now_ms=1)
+        sigs = ev.evaluate(quotes, _legacy_cfg(fresh_module), now_ms=1)
         kinds = [s.kind for s in sigs]
         assert fresh_module.KIND_PRICE in kinds
         # 其他规则港股跳过
@@ -526,7 +556,7 @@ class TestSignalEvaluator:
         """港股: 涨 1% 不触发 (阈值 3%)。"""
         ev = fresh_module.SignalEvaluator()
         quotes = {"00700.HK": {"name": "腾讯控股", "price": "404.00", "lastPrice": "400.00"}}
-        sigs = ev.evaluate(quotes, fresh_module.DEFAULT_CONFIG, now_ms=1)
+        sigs = ev.evaluate(quotes, _legacy_cfg(fresh_module), now_ms=1)
         assert sigs == []
 
     def test_hk_missing_last_price_no_signal(self, fresh_module):
@@ -534,7 +564,7 @@ class TestSignalEvaluator:
         ev = fresh_module.SignalEvaluator()
         for missing in [None, "", 0, "0", "abc"]:
             quotes = {"00700.HK": {"name": "腾讯控股", "price": "417.96", "lastPrice": missing}}
-            sigs = ev.evaluate(quotes, fresh_module.DEFAULT_CONFIG, now_ms=1)
+            sigs = ev.evaluate(quotes, _legacy_cfg(fresh_module), now_ms=1)
             assert sigs == [], f"lastPrice={missing!r} 应无信号, 实际 {sigs}"
 
     def test_hk_handles_string_numeric_fields(self, fresh_module):
@@ -542,7 +572,7 @@ class TestSignalEvaluator:
         ev = fresh_module.SignalEvaluator()
         # 价格 500 港币 → 涨 25%, 远高于阈值
         quotes = {"00700.HK": {"name": "测试", "price": "500.00", "lastPrice": "400.00"}}
-        sigs = ev.evaluate(quotes, fresh_module.DEFAULT_CONFIG, now_ms=1)
+        sigs = ev.evaluate(quotes, _legacy_cfg(fresh_module), now_ms=1)
         s = next((x for x in sigs if x.kind == fresh_module.KIND_PRICE), None)
         assert s is not None
         assert s.change_pct == pytest.approx(25.0)
@@ -553,7 +583,7 @@ class TestSignalEvaluator:
         ev = fresh_module.SignalEvaluator()
         cn_q = {"600519.SH": _quote("600519", now=10.5, close=10.0)}  # 涨 5%
         hk_q = {"00700.HK": {"name": "腾讯", "price": "415.0", "lastPrice": "400.0"}}  # 涨 3.75%
-        sigs = ev.evaluate({**cn_q, **hk_q}, fresh_module.DEFAULT_CONFIG, now_ms=1)
+        sigs = ev.evaluate({**cn_q, **hk_q}, _legacy_cfg(fresh_module), now_ms=1)
         by_symbol = {s.symbol: s for s in sigs if s.kind == fresh_module.KIND_PRICE}
         assert "600519.SH" in by_symbol
         assert "00700.HK" in by_symbol

@@ -17,6 +17,7 @@ export const tSignalApi = {
   stop: api.tSignalStop,
   getConfig: api.tSignalGetConfig,
   putConfig: api.tSignalPutConfig as (patch: Partial<TSignalConfig>) => Promise<TSignalConfig>,
+  resetConfig: api.tSignalResetConfig as () => Promise<TSignalConfig>,
   putPositionConfig: api.tSignalPutPositionConfig as (
     symbol: string,
     override: SymbolOverride,

@@ -3418,6 +3418,10 @@ export const api = {  health: () => request<{ status: string; version: string; m
       max_daily_signals_per_symbol: number
       symbol_overrides: Record<string, TSignalSymbolOverride>
     }>('/api/custom/t-signal/config'),
+  tSignalResetConfig: () =>
+    request<Record<string, unknown>>('/api/custom/t-signal/config/reset', {
+      method: 'POST',
+    }),
   tSignalPutConfig: (patch: Record<string, unknown>) =>
     request<Record<string, unknown>>('/api/custom/t-signal/config', {
       method: 'PUT',

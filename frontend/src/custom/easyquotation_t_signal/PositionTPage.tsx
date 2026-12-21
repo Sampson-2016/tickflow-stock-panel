@@ -52,8 +52,8 @@ const toDraft = (c: TSignalConfig): ConfigDraft => ({
   big_order_imbalance_threshold: String(Math.round(c.big_order_imbalance_threshold * 100)),
   cooldown_seconds: String(c.cooldown_seconds),
   signal_score_threshold: String(c.signal_score_threshold ?? 60),
-  min_symbol_interval_sec: String(c.min_symbol_interval_sec ?? 90),
-  max_daily_signals_per_symbol: String(c.max_daily_signals_per_symbol ?? 30),
+  min_symbol_interval_sec: String(c.min_symbol_interval_sec ?? 180),
+  max_daily_signals_per_symbol: String(c.max_daily_signals_per_symbol ?? 10),
   strategies: [...(c.strategies ?? [])],
 })
 
@@ -85,6 +85,20 @@ function ConfigCard({ config }: { config: TSignalConfig }) {
     },
     onError: (e) => setError(e instanceof Error ? e.message : '保存失败'),
   })
+  const resetMutation = useMutation({
+    mutationFn: () => tSignalApi.resetConfig(),
+    onSuccess: (next) => {
+      setError(null)
+      setDraft(toDraft(next))
+      qc.setQueryData(configKey(), next)
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : '恢复默认失败'),
+  })
+  const pending = mutation.isPending || resetMutation.isPending
+  const resetDefaults = () => {
+    if (!confirm('恢复默认配置将重置全局参数并清除所有单票覆盖，确认继续？')) return
+    resetMutation.mutate()
+  }
   const save = () => {
     mutation.mutate({
       price_change_pct_threshold: Number(draft.price_change_pct_threshold),
@@ -204,15 +218,22 @@ function ConfigCard({ config }: { config: TSignalConfig }) {
       {error && <p className="mt-2 text-xs text-warn flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> {error}</p>}
       <div className="mt-3 flex items-center justify-end gap-2">
         <button
+          type="button" onClick={resetDefaults}
+          disabled={pending}
+          className="inline-flex items-center h-8 px-3 rounded-btn text-xs text-warn hover:bg-warn/10 disabled:opacity-50"
+        >
+          {resetMutation.isPending ? '恢复中...' : '恢复默认'}
+        </button>
+        <button
           type="button" onClick={() => setDraft(toDraft(config))}
-          disabled={!dirty || mutation.isPending}
+          disabled={!dirty || pending}
           className="inline-flex items-center h-8 px-3 rounded-btn text-xs text-secondary hover:bg-elevated disabled:opacity-50"
         >
           还原
         </button>
         <button
           type="button" onClick={save}
-          disabled={!dirty || mutation.isPending}
+          disabled={!dirty || pending}
           className="inline-flex items-center h-8 px-3 rounded-btn bg-accent text-xs text-white hover:bg-accent/90 disabled:opacity-50"
         >
           {mutation.isPending ? '保存中...' : '保存配置'}
