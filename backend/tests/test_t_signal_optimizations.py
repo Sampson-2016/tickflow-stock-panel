@@ -1097,3 +1097,436 @@ class TestRealReplay:
         p.get_realtime(["600000.SH"])  # 15:00:20 → 越界 → 收盘
         assert p._session_ended is True
         assert p.get_realtime(["600000.SH"]).is_empty()
+
+
+# ── 新增策略: 网格/布林/开盘区间/日内高低点/量价背离 + 分钟 bar 迁移 ──
+
+
+def _cfg(mod, *kinds: str) -> dict:
+    return {**mod.DEFAULT_CONFIG, "strategies": list(kinds)}
+
+
+def _seed_closes(store, symbol, start: datetime, closes, vol_steps=None):
+    """每分钟一根单 tick bar (o=h=l=c=close); vol_steps 为每分钟累计量增量。"""
+    cum = 0.0
+    for i, c in enumerate(closes):
+        ts = int((start + timedelta(minutes=i)).timestamp() * 1000)
+        if vol_steps is not None:
+            cum += float(vol_steps[i])
+            store.append(symbol, ts, float(c), cum)
+        else:
+            store.append(symbol, ts, float(c))
+
+
+class TestExtraStrategies:
+    def test_new_kinds_have_labels_severity_and_are_opt_in(self, fresh_module):
+        mod = fresh_module
+        new_kinds = (
+            mod.KIND_GRID, mod.KIND_BOLL_REVERT, mod.KIND_ORB,
+            mod.KIND_DAY_EXTREME, mod.KIND_VOL_DIVERGENCE,
+        )
+        for kind in new_kinds:
+            assert kind in mod.STRATEGY_KINDS
+            assert kind in mod.KIND_LABELS
+            assert kind in mod.KIND_SEVERITY
+            # 新策略默认不开启 (兼容历史配置与现有信号量, 配置页勾选后生效)
+            assert kind not in mod.DEFAULT_CONFIG["strategies"]
+        cfg = mod.save_config({"strategies": list(mod.STRATEGY_KINDS)})
+        assert len(cfg["strategies"]) == len(mod.STRATEGY_KINDS)
+
+    def test_grid_levels_and_direction(self, fresh_module):
+        mod = fresh_module
+        ev = mod.SignalEvaluator()
+        cfg = _cfg(mod, mod.KIND_GRID)
+        buy = ev.evaluate({"600519.SH": {"name": "X", "now": 9.92, "close": 10.0}}, cfg, now_ms=1)
+        g = [s for s in buy if s.kind == mod.KIND_GRID]
+        assert len(g) == 1 and g[0].side == "buy"
+        assert g[0].score == pytest.approx(60.0)
+        assert g[0].gate_level == 1
+        sell = ev.evaluate({"600519.SH": {"name": "X", "now": 10.24, "close": 10.0}}, cfg, now_ms=2)
+        g = [s for s in sell if s.kind == mod.KIND_GRID]
+        assert len(g) == 1 and g[0].side == "sell"
+        assert g[0].gate_level == 3
+        assert g[0].score == pytest.approx(100.0)  # 3 档 → 封顶
+        calm = ev.evaluate({"600519.SH": {"name": "X", "now": 10.05, "close": 10.0}}, cfg, now_ms=3)
+        assert not [s for s in calm if s.kind == mod.KIND_GRID]
+
+    def test_grid_step_widens_with_volatility(self, fresh_module):
+        mod = fresh_module
+        store = mod.IntradayKlineStore()
+        ev = mod.SignalEvaluator(bar_store=store)
+        base = datetime(2026, 12, 21, 10, 0, 0)
+        for i in range(10):
+            ts = int((base + timedelta(minutes=i)).timestamp() * 1000)
+            store.append("600519.SH", ts, 11.0)
+            store.append("600519.SH", ts + 20_000, 9.0)   # 振幅 ~22% → 档距封顶 2.0%
+        cfg = _cfg(mod, mod.KIND_GRID)
+        sigs = ev.evaluate(
+            {"600519.SH": {"name": "X", "now": 9.85, "close": 10.0}}, cfg, now_ms=1, context=False,
+        )
+        # 偏离 -1.5% 超过基准 0.8% 但未达自适应档距 2.0% → 不触发
+        assert not [s for s in sigs if s.kind == mod.KIND_GRID]
+
+    def test_boll_revert_upper_lower_and_neutral(self, fresh_module):
+        mod = fresh_module
+        store = mod.IntradayKlineStore()
+        ev = mod.SignalEvaluator(bar_store=store)
+        base = datetime(2026, 12, 21, 10, 0, 0)
+        _seed_closes(store, "600519.SH", base, [9.9 if i % 2 == 0 else 10.1 for i in range(20)])
+        cfg = _cfg(mod, mod.KIND_BOLL_REVERT)
+        up = ev.evaluate({"600519.SH": {"name": "X", "now": 10.25, "close": 10.0}}, cfg, now_ms=1, context=False)
+        b = [s for s in up if s.kind == mod.KIND_BOLL_REVERT]
+        assert len(b) == 1 and b[0].side == "sell"
+        assert b[0].score == pytest.approx(75.0)   # z = 2.5 → 2.5 / 2 * 60
+        assert b[0].gate_level == 1
+        dn = ev.evaluate({"600519.SH": {"name": "X", "now": 9.75, "close": 10.0}}, cfg, now_ms=2, context=False)
+        b = [s for s in dn if s.kind == mod.KIND_BOLL_REVERT]
+        assert len(b) == 1 and b[0].side == "buy"
+        mid = ev.evaluate({"600519.SH": {"name": "X", "now": 10.15, "close": 10.0}}, cfg, now_ms=3, context=False)
+        assert not [s for s in mid if s.kind == mod.KIND_BOLL_REVERT]
+
+    def test_opening_range_breakout_and_breakdown(self, fresh_module):
+        mod = fresh_module
+        store = mod.IntradayKlineStore()
+        ev = mod.SignalEvaluator(bar_store=store)
+        base = datetime(2026, 12, 21, 9, 31, 0)
+        for i in range(15):
+            ts = int((base + timedelta(minutes=i)).timestamp() * 1000)
+            store.append("600519.SH", ts, 10.2)
+            store.append("600519.SH", ts + 20_000, 9.8)   # 开盘区间 9.8-10.2
+        cfg = _cfg(mod, mod.KIND_ORB)
+        early = ev.evaluate(
+            {"600519.SH": {"name": "X", "now": 10.3, "close": 10.0}}, cfg,
+            now_ms=int(datetime(2026, 12, 21, 9, 50).timestamp() * 1000), context=False,
+        )
+        assert not [s for s in early if s.kind == mod.KIND_ORB]   # 10:00 前不评估
+
+        ts1005 = int(datetime(2026, 12, 21, 10, 5).timestamp() * 1000)
+        up = ev.evaluate({"600519.SH": {"name": "X", "now": 10.3, "close": 10.0}}, cfg, now_ms=ts1005, context=False)
+        o = [s for s in up if s.kind == mod.KIND_ORB]
+        assert len(o) == 1 and o[0].side == "buy"
+        assert "开盘 30 分钟" in o[0].detail
+        assert o[0].score == pytest.approx(100.0)
+        # 仅超出 +0.05% 未达缓冲区 0.1% → 不触发
+        touch = ev.evaluate({"600519.SH": {"name": "X", "now": 10.205, "close": 10.0}}, cfg, now_ms=ts1005, context=False)
+        assert not [s for s in touch if s.kind == mod.KIND_ORB]
+        down = ev.evaluate(
+            {"600519.SH": {"name": "X", "now": 9.69, "close": 10.0}}, cfg, now_ms=ts1005, context=False,
+        )
+        o = [s for s in down if s.kind == mod.KIND_ORB]
+        assert len(o) == 1 and o[0].side == "sell"
+        assert "跌破" in o[0].detail
+
+    def test_day_extreme_zones(self, fresh_module):
+        mod = fresh_module
+        ev = mod.SignalEvaluator()
+        cfg = _cfg(mod, mod.KIND_DAY_EXTREME)
+        low = ev.evaluate(
+            {"600519.SH": {"name": "X", "now": 9.55, "close": 10.0, "high": 10.5, "low": 9.5}},
+            cfg, now_ms=1, context=False,
+        )
+        d = [s for s in low if s.kind == mod.KIND_DAY_EXTREME]
+        assert len(d) == 1 and d[0].side == "buy"
+        assert d[0].score == pytest.approx(70.0)
+        high = ev.evaluate(
+            {"600519.SH": {"name": "X", "now": 10.45, "close": 10.0, "high": 10.5, "low": 9.5}},
+            cfg, now_ms=2, context=False,
+        )
+        d = [s for s in high if s.kind == mod.KIND_DAY_EXTREME]
+        assert len(d) == 1 and d[0].side == "sell"
+        mid = ev.evaluate(
+            {"600519.SH": {"name": "X", "now": 10.0, "close": 10.0, "high": 10.5, "low": 9.5}},
+            cfg, now_ms=3, context=False,
+        )
+        assert not [s for s in mid if s.kind == mod.KIND_DAY_EXTREME]
+        flat = ev.evaluate(
+            {"600519.SH": {"name": "X", "now": 10.01, "close": 10.0, "high": 10.02, "low": 10.0}},
+            cfg, now_ms=4, context=False,
+        )
+        assert not [s for s in flat if s.kind == mod.KIND_DAY_EXTREME]   # 窄幅横盘不提示
+
+    def test_volume_divergence_top_bottom_and_no_shrink(self, fresh_module):
+        mod = fresh_module
+        cfg = _cfg(mod, mod.KIND_VOL_DIVERGENCE)
+        base = datetime(2026, 12, 21, 10, 0, 0)
+        eval_ts = int(datetime(2026, 12, 21, 10, 13).timestamp() * 1000)
+        closes = [10.0 + 0.01 * i for i in range(13)]   # 10.00 .. 10.12
+        vols = [1000.0] * 11 + [300.0, 300.0]           # bar v: 前 10 根 1000, 末 3 根 300
+
+        store = mod.IntradayKlineStore()
+        ev = mod.SignalEvaluator(bar_store=store)
+        _seed_closes(store, "600519.SH", base, closes, vol_steps=vols)
+        bars = store.list_today("600519.SH")
+        assert len(bars) == 13
+        assert [b["v"] for b in bars[-3:]] == [300.0, 300.0, 300.0]
+        assert all(b["v"] == 1000.0 for b in bars[:10])
+        sigs = ev.evaluate({"600519.SH": {"name": "X", "now": 10.2, "close": 10.0}}, cfg, now_ms=eval_ts, context=False)
+        d = [s for s in sigs if s.kind == mod.KIND_VOL_DIVERGENCE]
+        assert len(d) == 1 and d[0].side == "sell"
+        assert "顶背离" in d[0].detail
+        assert d[0].score == pytest.approx(60.0 + (0.7 - 0.3) / 0.7 * 40.0)
+
+        store2 = mod.IntradayKlineStore()
+        ev2 = mod.SignalEvaluator(bar_store=store2)
+        _seed_closes(store2, "600519.SH", base, [10.12 - 0.01 * i for i in range(13)], vol_steps=vols)
+        sigs2 = ev2.evaluate({"600519.SH": {"name": "X", "now": 9.8, "close": 10.0}}, cfg, now_ms=eval_ts, context=False)
+        d2 = [s for s in sigs2 if s.kind == mod.KIND_VOL_DIVERGENCE]
+        assert len(d2) == 1 and d2[0].side == "buy"
+        assert "底背离" in d2[0].detail
+
+        store3 = mod.IntradayKlineStore()
+        ev3 = mod.SignalEvaluator(bar_store=store3)
+        _seed_closes(store3, "600519.SH", base, closes, vol_steps=[1000.0] * 13)
+        sigs3 = ev3.evaluate({"600519.SH": {"name": "X", "now": 10.2, "close": 10.0}}, cfg, now_ms=eval_ts, context=False)
+        assert not [s for s in sigs3 if s.kind == mod.KIND_VOL_DIVERGENCE]
+
+    def test_rsi_prefers_minute_bars(self, fresh_module):
+        mod = fresh_module
+        store = mod.IntradayKlineStore()
+        ev = mod.SignalEvaluator(bar_store=store)
+        base = datetime(2026, 12, 21, 10, 0, 0)
+        _seed_closes(store, "600519.SH", base, [10.0 - 0.01 * i for i in range(15)])
+        cfg = _cfg(mod, mod.KIND_RSI_EXTREME)
+        sigs = ev.evaluate({"600519.SH": {"name": "X", "now": 9.86, "close": 10.0}}, cfg, now_ms=1, context=False)
+        r = [s for s in sigs if s.kind == mod.KIND_RSI_EXTREME]
+        assert len(r) == 1 and r[0].side == "buy"
+        assert "1分钟bar" in r[0].detail
+
+    def test_rsi_falls_back_to_poll_rounds_without_bars(self, fresh_module):
+        mod = fresh_module
+        ev = mod.SignalEvaluator()
+        cfg = _cfg(mod, mod.KIND_RSI_EXTREME)
+        last = []
+        for i in range(ev.RSI_PERIOD + 1):
+            last = ev.evaluate(
+                {"600519.SH": {"name": "X", "now": 10.0 - 0.01 * i, "close": 10.0}},
+                cfg, now_ms=1, context=False,
+            )
+        r = [s for s in last if s.kind == mod.KIND_RSI_EXTREME]
+        assert len(r) == 1 and r[0].side == "buy"
+        assert "轮次报价" in r[0].detail
+
+    def test_range_break_prefers_minute_bars(self, fresh_module):
+        mod = fresh_module
+        store = mod.IntradayKlineStore()
+        ev = mod.SignalEvaluator(bar_store=store)
+        base = datetime(2026, 12, 21, 10, 0, 0)
+        _seed_closes(store, "600519.SH", base, [10.0 if i % 2 == 0 else 10.02 for i in range(31)])
+        cfg = _cfg(mod, mod.KIND_RANGE_BREAK)
+        sigs = ev.evaluate({"600519.SH": {"name": "X", "now": 10.12, "close": 10.0}}, cfg, now_ms=1, context=False)
+        rb = [s for s in sigs if s.kind == mod.KIND_RANGE_BREAK]
+        assert len(rb) == 1 and rb[0].side == "buy"
+        assert "近 30 分钟" in rb[0].detail
+
+    def test_regime_and_flow_context_apply_to_grid(self, fresh_module):
+        mod = fresh_module
+        store = mod.IntradayKlineStore()
+        ev = mod.SignalEvaluator(bar_store=store)
+        base = datetime(2026, 12, 21, 10, 0, 0)
+        cum = 0.0
+        for i in range(20):
+            ts = int((base + timedelta(minutes=i)).timestamp() * 1000)
+            p = 10.0 + 0.01 * i
+            cum += 1000.0
+            store.append("600519.SH", ts, p, cum)
+            cum += 1000.0
+            store.append("600519.SH", ts + 30_000, p + 0.005, cum)
+        cfg = _cfg(mod, mod.KIND_GRID)
+        now_ms = int((base + timedelta(minutes=21)).timestamp() * 1000)
+        quote = {"600519.SH": {"name": "X", "now": 10.08, "close": 10.0}}
+        without_ctx = ev.evaluate(dict(quote), cfg, now_ms=now_ms, context=False)
+        with_ctx = ev.evaluate(dict(quote), cfg, now_ms=now_ms, context=True)
+        g_without = [s for s in without_ctx if s.kind == mod.KIND_GRID]
+        g_with = [s for s in with_ctx if s.kind == mod.KIND_GRID]
+        assert g_without and g_without[0].score == pytest.approx(60.0)
+        # trend_up 压回归类 ×0.5, 主动买流对 sell 反向 -10 → 60 → 50 → 25
+        assert g_with and g_with[0].score == pytest.approx(25.0)
+
+
+# ── 单标的配置覆盖: 全局 + 每标的覆盖, 单标的优先 ────────────
+
+
+class TestSymbolOverrides:
+    def test_save_load_normalize_and_merge(self, fresh_module):
+        mod = fresh_module
+        cfg = mod.save_config({
+            "symbol_overrides": {
+                " 588330.sh ": {
+                    "price_change_pct_threshold": 1.5,
+                    "strategies": ["grid"],
+                    "interval_sec": 99,   # 全局运行级字段, 不允许覆盖 → 丢弃
+                },
+            },
+        })
+        assert cfg["symbol_overrides"] == {
+            "588330.SH": {"price_change_pct_threshold": 1.5, "strategies": ["grid"]},
+        }
+        assert mod.load_config()["symbol_overrides"]["588330.SH"]["price_change_pct_threshold"] == 1.5
+
+        # 局部更新全局字段不抹掉已有单票覆盖
+        mod.save_config({"cooldown_seconds": 30})
+        cfg = mod.load_config()
+        assert cfg["cooldown_seconds"] == 30
+        assert cfg["symbol_overrides"]["588330.SH"]["strategies"] == ["grid"]
+
+    def test_override_validation(self, fresh_module):
+        mod = fresh_module
+        with pytest.raises(ValueError, match="symbol_overrides"):
+            mod.save_config({"symbol_overrides": {"588330.SH": "bad"}})
+        with pytest.raises(ValueError, match="symbol_overrides"):
+            mod.save_config({"symbol_overrides": {"not-a-symbol": {"cooldown_seconds": 1}}})
+        with pytest.raises(ValueError, match=r"symbol_overrides\[588330\.SH\]\.price_change_pct_threshold"):
+            mod.save_config({"symbol_overrides": {"588330.SH": {"price_change_pct_threshold": 0}}})
+        with pytest.raises(ValueError, match=r"symbol_overrides\[588330\.SH\]\.strategies"):
+            mod.save_config({"symbol_overrides": {"588330.SH": {"strategies": ["nope"]}}})
+        with pytest.raises(ValueError, match=r"symbol_overrides\[588330\.SH\]\.cooldown_seconds"):
+            mod.save_config({"symbol_overrides": {"588330.SH": {"cooldown_seconds": 9999}}})
+
+    def test_evaluator_threshold_override_priority(self, fresh_module):
+        mod = fresh_module
+        ev = mod.SignalEvaluator()
+        cfg = {
+            **mod.DEFAULT_CONFIG,
+            "strategies": [mod.KIND_PRICE],
+            "price_change_pct_threshold": 3.0,
+            "symbol_overrides": {"588330.SH": {"price_change_pct_threshold": 1.0}},
+        }
+        quotes = {
+            "588330.SH": {"name": "ETF", "now": 10.15, "close": 10.0},   # +1.5%
+            "600519.SH": {"name": "STK", "now": 10.15, "close": 10.0},   # +1.5%
+        }
+        sigs = ev.evaluate(quotes, cfg, now_ms=1, context=False)
+        price_syms = [s.symbol for s in sigs if s.kind == mod.KIND_PRICE]
+        assert price_syms == ["588330.SH"]
+
+    def test_evaluator_strategies_override_priority_and_empty_disables(self, fresh_module):
+        mod = fresh_module
+        ev = mod.SignalEvaluator()
+        cfg = {
+            **mod.DEFAULT_CONFIG,
+            "strategies": [mod.KIND_PRICE],
+            "price_change_pct_threshold": 3.0,
+            "symbol_overrides": {"588330.SH": {"strategies": [mod.KIND_GRID]}},
+        }
+        quotes = {
+            "588330.SH": {"name": "ETF", "now": 10.4, "close": 10.0},    # +4%
+            "600519.SH": {"name": "STK", "now": 10.4, "close": 10.0},    # +4%
+        }
+        sigs = ev.evaluate(quotes, cfg, now_ms=1, context=False)
+        etf_kinds = {s.kind for s in sigs if s.symbol == "588330.SH"}
+        assert mod.KIND_GRID in etf_kinds
+        assert mod.KIND_PRICE not in etf_kinds           # 单票策略覆盖掉全局策略
+        assert [s.symbol for s in sigs if s.kind == mod.KIND_PRICE] == ["600519.SH"]
+
+        # 单票 strategies=[] 表示该标的全部策略关闭 (不回退全量)
+        cfg2 = {
+            **mod.DEFAULT_CONFIG,
+            "strategies": [mod.KIND_PRICE],
+            "price_change_pct_threshold": 3.0,
+            "symbol_overrides": {"588330.SH": {"strategies": []}},
+        }
+        sigs2 = ev.evaluate({"588330.SH": quotes["588330.SH"]}, cfg2, now_ms=2, context=False)
+        assert not [s for s in sigs2 if s.symbol == "588330.SH"]
+
+    def test_gate_threshold_and_interval_override_priority(self, fresh_module):
+        mod = fresh_module
+        poller = mod.TSignalPoller()
+        cfg = {
+            **mod.DEFAULT_CONFIG,
+            "strategies": [mod.KIND_PRICE],
+            "cooldown_seconds": 0,
+            "signal_score_threshold": 60,
+            "min_symbol_interval_sec": 300,
+            "max_daily_signals_per_symbol": 0,
+            "symbol_overrides": {
+                "588330.SH": {"signal_score_threshold": 50, "min_symbol_interval_sec": 0},
+            },
+        }
+        # 全局: 600519 首报通过, 跨方向翻转被 300s 间隔挡住
+        out = poller._score_and_gate(
+            [_sig(mod, kind=mod.KIND_PRICE, side="buy", score=70, symbol="600519.SH", change_pct=3.5)], cfg,
+        )
+        assert [s.symbol for s in out] == ["600519.SH"]
+        blocked = poller._score_and_gate(
+            [_sig(mod, kind=mod.KIND_PRICE, side="sell", score=70, symbol="600519.SH", change_pct=-3.5)], cfg,
+        )
+        assert blocked == []
+
+        # 单票: 55 分低于全局 60 但高于单票 50 → 放行; 间隔覆盖为 0 → 翻转不被挡
+        out = poller._score_and_gate(
+            [_sig(mod, kind=mod.KIND_PRICE, side="buy", score=55, symbol="588330.SH", change_pct=3.5)], cfg,
+        )
+        assert [s.symbol for s in out] == ["588330.SH"]
+        out = poller._score_and_gate(
+            [_sig(mod, kind=mod.KIND_PRICE, side="sell", score=55, symbol="588330.SH", change_pct=-3.5)], cfg,
+        )
+        assert [s.symbol for s in out] == ["588330.SH"]
+        # 45 分低于单票阈值 50 → 拦下 (此时新 key 未在 active 中)
+        low = poller._score_and_gate(
+            [_sig(mod, kind=mod.KIND_RSI_EXTREME, side="buy", score=45, symbol="588330.SH", change_pct=0)], cfg,
+        )
+        assert low == []
+
+        # 单票预算覆盖为 1: 当日仅放行 1 条; 全局不限的 600519 不受影响
+        cfg_budget = {
+            **cfg,
+            "min_symbol_interval_sec": 0,
+            "symbol_overrides": {
+                "588330.SH": {
+                    "signal_score_threshold": 0,
+                    "min_symbol_interval_sec": 0,
+                    "max_daily_signals_per_symbol": 1,
+                },
+            },
+        }
+        p2 = mod.TSignalPoller()
+        assert len(p2._score_and_gate(
+            [_sig(mod, kind=mod.KIND_PRICE, side="buy", score=60, symbol="588330.SH", change_pct=3.5)], cfg_budget,
+        )) == 1
+        assert p2._score_and_gate(
+            [_sig(mod, kind=mod.KIND_PRICE, side="sell", score=60, symbol="588330.SH", change_pct=-3.5)], cfg_budget,
+        ) == []
+        assert len(p2._score_and_gate(
+            [_sig(mod, kind=mod.KIND_PRICE, side="buy", score=60, symbol="600519.SH", change_pct=3.5)], cfg_budget,
+        )) == 1
+        assert len(p2._score_and_gate(
+            [_sig(mod, kind=mod.KIND_PRICE, side="sell", score=60, symbol="600519.SH", change_pct=-3.5)], cfg_budget,
+        )) == 1
+
+    def test_position_config_endpoint(self, fresh_module):
+        mod = fresh_module
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        app = FastAPI()
+        app.include_router(mod.router)
+        client = TestClient(app)
+
+        url = "/api/custom/t-signal/positions/588330.SH/config"
+        # 标的不在持仓列表 → 404
+        assert client.put(url, json={"price_change_pct_threshold": 1.5}).status_code == 404
+
+        mod.POLLER.positions().add("588330.SH")
+        r = client.put(url, json={"price_change_pct_threshold": 1.5, "strategies": ["grid"]})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["symbol_overrides"]["588330.SH"] == {
+            "price_change_pct_threshold": 1.5, "strategies": ["grid"],
+        }
+
+        # 非法值 → 400, 原覆盖保持不变
+        r = client.put(url, json={"price_change_pct_threshold": -1})
+        assert r.status_code == 400
+        assert mod.load_config()["symbol_overrides"]["588330.SH"]["price_change_pct_threshold"] == 1.5
+
+        # 全局 PUT 局部更新不抹掉单票覆盖
+        r = client.put("/api/custom/t-signal/config", json={"cooldown_seconds": 30})
+        assert r.status_code == 200
+        cfg = r.json()
+        assert cfg["cooldown_seconds"] == 30
+        assert cfg["symbol_overrides"]["588330.SH"]["strategies"] == ["grid"]
+
+        # 传 {} 清除覆盖 → 跟随全局
+        r = client.put(url, json={})
+        assert r.status_code == 200
+        assert "588330.SH" not in r.json()["symbol_overrides"]

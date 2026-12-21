@@ -2,6 +2,7 @@
 import { api } from '@/lib/api'
 
 export type TSignalConfig = Awaited<ReturnType<typeof api.tSignalGetConfig>>
+export type SymbolOverride = TSignalConfig['symbol_overrides'][string]
 export type TSignalStatus = Awaited<ReturnType<typeof api.tSignalStatus>>
 export type TSignalItem = Awaited<ReturnType<typeof api.tSignalRecent>>['items'][number]
 export type TSignalKind = TSignalItem['kind']
@@ -16,6 +17,10 @@ export const tSignalApi = {
   stop: api.tSignalStop,
   getConfig: api.tSignalGetConfig,
   putConfig: api.tSignalPutConfig as (patch: Partial<TSignalConfig>) => Promise<TSignalConfig>,
+  putPositionConfig: api.tSignalPutPositionConfig as (
+    symbol: string,
+    override: SymbolOverride,
+  ) => Promise<TSignalConfig>,
   recent: api.tSignalRecent,
   stats: api.tSignalStats,
   listPositions: api.tSignalListPositions,
@@ -33,6 +38,11 @@ export const T_SIGNAL_KIND_LABELS: Record<TSignalKind, string> = {
   vwap_revert: 'VWAP均价回归',
   rsi_extreme: 'RSI极值反转',
   range_break: '分时区间突破',
+  grid: '日内网格',
+  boll_revert: '布林带回归',
+  opening_range_break: '开盘区间突破',
+  day_extreme: '日内高低点',
+  volume_divergence: '量价背离',
 }
 
 // 视觉规则 (颜色 / 图标 / side): 单一事实源
@@ -72,5 +82,30 @@ export const T_SIGNAL_VISUAL: Record<TSignalKind, SignalVisual> = {
     color: 'text-up',         // 突破顺势红
     bgColor: 'bg-up/10',
     hint: 'info',             // 实际方向 (买/卖) 由 side 决定
+  },
+  grid: {
+    color: 'text-emerald-500',
+    bgColor: 'bg-emerald-500/10',
+    hint: 'info',
+  },
+  boll_revert: {
+    color: 'text-violet-500',
+    bgColor: 'bg-violet-500/10',
+    hint: 'info',
+  },
+  opening_range_break: {
+    color: 'text-orange-500',
+    bgColor: 'bg-orange-500/10',
+    hint: 'info',
+  },
+  day_extreme: {
+    color: 'text-sky-500',
+    bgColor: 'bg-sky-500/10',
+    hint: 'info',
+  },
+  volume_divergence: {
+    color: 'text-pink-500',
+    bgColor: 'bg-pink-500/10',
+    hint: 'info',
   },
 }

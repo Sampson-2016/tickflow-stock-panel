@@ -90,7 +90,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "trading_hours_only": True,
     "auto_push_to_feishu": True,
     # 策略选项: 盘中实时计算哪些信号算法 (空列表 = 全部禁用, 只攒分时不推信号)
-    # 注意: STRATEGY_KINDS 在下方信号模型处定义, 这里用字面量保持定义顺序
+    # 注意: STRATEGY_KINDS 在下方信号模型处定义, 这里用字面量保持定义顺序;
+    # 新增策略 (网格/布林/开盘区间/日内高低点/量价背离) 不在默认列表, 需在
+    # 配置页勾选后启用 (历史配置文件里的 strategies 列表原样生效)
     "strategies": [
         "price_change",
         "volume_surge",
@@ -112,7 +114,24 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # 每标的每日信号预算: 做T成本 (佣金+印花税+滑点) ~0.25% round trip,
     # 用户分批小仓位多次 T 场景下放宽到 30; 0 = 不限
     "max_daily_signals_per_symbol": 30,
+    # 单标的覆盖: {"588330.SH": {"price_change_pct_threshold": 1.5, ...}}
+    # 仅覆盖 PER_SYMBOL_CONFIG_KEYS 中的键, 生效优先级 单标的 > 全局
+    "symbol_overrides": {},
 }
+
+# 可单标的覆盖的字段 (轮询间隔/交易时段/飞书推送是全局运行级配置, 不在此列)
+PER_SYMBOL_CONFIG_KEYS = frozenset({
+    "price_change_pct_threshold",
+    "volume_ratio_threshold",
+    "big_order_imbalance_threshold",
+    "strategies",
+    "signal_score_threshold",
+    "cooldown_seconds",
+    "min_symbol_interval_sec",
+    "max_daily_signals_per_symbol",
+    "regime_filter",
+    "session_weight",
+})
 
 # 字段白名单, PUT /config 时过滤未知字段 (fail-closed, 避免外部误传)
 CONFIG_KEYS = frozenset(DEFAULT_CONFIG.keys())
@@ -161,35 +180,15 @@ def load_config() -> dict[str, Any]:
 
 
 def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
-    """过滤未知字段后落盘, 返回过滤后的配置; 同步刷新内存缓存。"""
-    cleaned = {k: cfg[k] for k in CONFIG_KEYS if k in cfg}
-    for k in CONFIG_KEYS:
-        cleaned.setdefault(k, DEFAULT_CONFIG[k])
-    if not isinstance(cleaned["interval_sec"], int) or cleaned["interval_sec"] < 1:
-        raise ValueError("interval_sec 必须是 >= 1 的整数")
-    for k in (
-        "price_change_pct_threshold",
-        "volume_ratio_threshold",
-        "big_order_imbalance_threshold",
-    ):
-        v = cleaned[k]
-        if not isinstance(v, (int, float)) or v <= 0 or v > 1000:
-            raise ValueError(f"{k} 必须是 > 0 的数字")
-    if not isinstance(cleaned["cooldown_seconds"], int) or not 0 <= cleaned["cooldown_seconds"] <= 3600:
-        raise ValueError("cooldown_seconds 必须是 0..3600 的整数")
-    if not isinstance(cleaned["trading_hours_only"], bool):
-        raise ValueError("trading_hours_only 必须是 bool")
-    if not isinstance(cleaned["auto_push_to_feishu"], bool):
-        raise ValueError("auto_push_to_feishu 必须是 bool")
-    if not isinstance(cleaned["signal_score_threshold"], (int, float)) or not 0 <= cleaned["signal_score_threshold"] <= 100:
-        raise ValueError("signal_score_threshold 必须是 0..100 的数字")
-    if not isinstance(cleaned["regime_filter"], bool):
-        raise ValueError("regime_filter 必须是 bool")
-    if not isinstance(cleaned["session_weight"], bool):
-        raise ValueError("session_weight 必须是 bool")
-    strategies = cleaned["strategies"]
-    if not isinstance(strategies, list) or any(s not in STRATEGY_KINDS for s in strategies):
-        raise ValueError(f"strategies 必须是 {list(STRATEGY_KINDS)} 的子集")
+    """合并未指定字段后校验落盘, 返回过滤后的完整配置; 同步刷新内存缓存。
+
+    未提供的键沿用当前磁盘配置, 避免局部更新 (如只改全局阈值) 抹掉
+    symbol_overrides 等字段; 未知字段丢弃。
+    """
+    cleaned = load_config()
+    cleaned.update({k: cfg[k] for k in CONFIG_KEYS if k in cfg})
+    _validate_config_fields(cleaned)
+    cleaned["symbol_overrides"] = _validate_symbol_overrides(cleaned["symbol_overrides"])
     p = _config_path()
     p.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
     with contextlib.suppress(OSError):
@@ -201,14 +200,23 @@ def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
 # 信号模型
 # ================================================================
 
-# kind: 涨跌幅阈值 / 量比异动 / 买卖盘失衡 / VWAP均价回归 / RSI极值 / 分时区间突破
+# kind: 涨跌幅阈值 / 量比异动 / 买卖盘失衡 / VWAP均价回归 / RSI极值 / 分时区间突破 /
+#       日内网格 / 布林带回归 / 开盘区间突破 / 日内高低点 / 量价背离
 KIND_PRICE = "price_change"
 KIND_VOLUME = "volume_surge"
 KIND_BIG_ORDER = "big_order_imbalance"
 KIND_VWAP_REVERT = "vwap_revert"
 KIND_RSI_EXTREME = "rsi_extreme"
 KIND_RANGE_BREAK = "range_break"
-STRATEGY_KINDS = (KIND_PRICE, KIND_VOLUME, KIND_BIG_ORDER, KIND_VWAP_REVERT, KIND_RSI_EXTREME, KIND_RANGE_BREAK)
+KIND_GRID = "grid"
+KIND_BOLL_REVERT = "boll_revert"
+KIND_ORB = "opening_range_break"
+KIND_DAY_EXTREME = "day_extreme"
+KIND_VOL_DIVERGENCE = "volume_divergence"
+STRATEGY_KINDS = (
+    KIND_PRICE, KIND_VOLUME, KIND_BIG_ORDER, KIND_VWAP_REVERT, KIND_RSI_EXTREME, KIND_RANGE_BREAK,
+    KIND_GRID, KIND_BOLL_REVERT, KIND_ORB, KIND_DAY_EXTREME, KIND_VOL_DIVERGENCE,
+)
 KIND_LABELS = {
     KIND_PRICE: "涨跌幅阈值",
     KIND_VOLUME: "量比异动",
@@ -216,6 +224,11 @@ KIND_LABELS = {
     KIND_VWAP_REVERT: "VWAP均价回归",
     KIND_RSI_EXTREME: "RSI极值反转",
     KIND_RANGE_BREAK: "分时区间突破",
+    KIND_GRID: "日内网格",
+    KIND_BOLL_REVERT: "布林带回归",
+    KIND_ORB: "开盘区间突破",
+    KIND_DAY_EXTREME: "日内高低点",
+    KIND_VOL_DIVERGENCE: "量价背离",
 }
 KIND_SEVERITY = {
     KIND_PRICE: "high",
@@ -224,7 +237,18 @@ KIND_SEVERITY = {
     KIND_VWAP_REVERT: "medium",
     KIND_RSI_EXTREME: "medium",
     KIND_RANGE_BREAK: "high",
+    KIND_GRID: "medium",
+    KIND_BOLL_REVERT: "medium",
+    KIND_ORB: "high",
+    KIND_DAY_EXTREME: "medium",
+    KIND_VOL_DIVERGENCE: "medium",
 }
+# regime 过滤分组: 趋势日压回归类, 震荡日压顺势类 (见 SignalEvaluator._apply_context)
+MEAN_REVERT_KINDS = (
+    KIND_VWAP_REVERT, KIND_RSI_EXTREME, KIND_BOLL_REVERT,
+    KIND_GRID, KIND_DAY_EXTREME, KIND_VOL_DIVERGENCE,
+)
+TREND_FOLLOW_KINDS = (KIND_RANGE_BREAK, KIND_ORB)
 
 
 @dataclass
@@ -294,6 +318,79 @@ def is_supported_symbol(symbol: str) -> bool:
     return is_a_stock(symbol) or is_hk_stock(symbol)
 
 
+def _is_number(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _validate_config_fields(values: dict[str, Any], prefix: str = "") -> None:
+    """校验配置字段类型/范围; prefix 用于单标的覆盖的错误定位。"""
+    def name(k: str) -> str:
+        return f"{prefix}{k}"
+
+    if "interval_sec" in values:
+        v = values["interval_sec"]
+        if not isinstance(v, int) or isinstance(v, bool) or v < 1:
+            raise ValueError(f"{name('interval_sec')} 必须是 >= 1 的整数")
+    for k in ("price_change_pct_threshold", "volume_ratio_threshold", "big_order_imbalance_threshold"):
+        if k in values:
+            v = values[k]
+            if not _is_number(v) or v <= 0 or v > 1000:
+                raise ValueError(f"{name(k)} 必须是 > 0 的数字")
+    if "cooldown_seconds" in values:
+        v = values["cooldown_seconds"]
+        if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= 3600:
+            raise ValueError(f"{name('cooldown_seconds')} 必须是 0..3600 的整数")
+    for k in ("trading_hours_only", "auto_push_to_feishu", "regime_filter", "session_weight"):
+        if k in values and not isinstance(values[k], bool):
+            raise ValueError(f"{name(k)} 必须是 bool")
+    if "signal_score_threshold" in values:
+        v = values["signal_score_threshold"]
+        if not _is_number(v) or not 0 <= v <= 100:
+            raise ValueError(f"{name('signal_score_threshold')} 必须是 0..100 的数字")
+    for k, hi in (("min_symbol_interval_sec", 3600), ("max_daily_signals_per_symbol", 1000)):
+        if k in values:
+            v = values[k]
+            if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= hi:
+                raise ValueError(f"{name(k)} 必须是 0..{hi} 的整数")
+    if "strategies" in values:
+        strategies = values["strategies"]
+        if not isinstance(strategies, list) or any(s not in STRATEGY_KINDS for s in strategies):
+            raise ValueError(f"{name('strategies')} 必须是 {list(STRATEGY_KINDS)} 的子集")
+
+
+def _validate_symbol_overrides(raw: Any) -> dict[str, dict[str, Any]]:
+    """规范化并校验单标的覆盖: 标的 key 转大写, 非可覆盖字段静默忽略, 空覆盖不保留。"""
+    if not isinstance(raw, dict):
+        raise ValueError("symbol_overrides 必须是对象")
+    out: dict[str, dict[str, Any]] = {}
+    for sym, ov in raw.items():
+        key = str(sym).strip().upper()
+        if not key or not is_supported_symbol(key):
+            raise ValueError(f"symbol_overrides 含不支持的标的: {sym}")
+        if not isinstance(ov, dict):
+            raise ValueError(f"symbol_overrides[{key}] 必须是对象")
+        clean = {k: v for k, v in ov.items() if k in PER_SYMBOL_CONFIG_KEYS}
+        _validate_config_fields(clean, prefix=f"symbol_overrides[{key}].")
+        if clean:
+            out[key] = clean
+    return out
+
+
+def resolve_symbol_config(cfg: dict[str, Any], symbol: str) -> dict[str, Any]:
+    """生效配置 = 全局配置叠加该标的覆盖 (单标的优先, 未覆盖字段回落全局)。"""
+    overrides = cfg.get("symbol_overrides")
+    if not isinstance(overrides, dict) or not overrides:
+        return cfg
+    ov = overrides.get(str(symbol).strip().upper())
+    if not isinstance(ov, dict) or not ov:
+        return cfg
+    merged = dict(cfg)
+    for k in PER_SYMBOL_CONFIG_KEYS:
+        if k in ov:
+            merged[k] = ov[k]
+    return merged
+
+
 # ================================================================
 # ================================================================
 # 行情拉取 — 统一走 free_realtime provider 层 (sina/tencent/eastmoney)
@@ -354,6 +451,15 @@ def _clamp(v: float, lo: float = 0.0, hi: float = 100.0) -> float:
     return max(lo, min(hi, v))
 
 
+def _minute_of_day(ts_ms: int) -> int | None:
+    """时间戳 → 当日分钟序号 (0-1439, 本地时区, 与 bar 持久化/会话口径一致)。"""
+    try:
+        dt = datetime.fromtimestamp(ts_ms / 1000)
+    except (OSError, OverflowError, ValueError):
+        return None
+    return dt.hour * 60 + dt.minute
+
+
 class SignalEvaluator:
     """从原始 quote 评估各策略候选信号并打分 (0-100, 阈值处=60)。
 
@@ -380,6 +486,27 @@ class SignalEvaluator:
     RSI_OVERSOLD = 25.0       # RSI 低于该值视为超卖
     RSI_OVERBOUGHT = 75.0     # RSI 高于该值视为超买
     RANGE_BREAK_PCT = 0.8     # 突破区间高/低点超过该百分比视为有效突破
+
+    # 日内网格: 以昨收为中枢, 每偏离一档给一次高抛/低吸提示 (档距随波动率放宽)
+    GRID_BASE_PCT = 0.8       # 基准档距 (%)
+    GRID_ADAPT_BARS = 10      # 波动率自适应所需最少分钟 bar 数
+    GRID_MAX_MULT = 2.5       # 自适应档距上限 = 基准 × 该倍数
+    # 布林带回归: 近 20 根 1 分钟 bar 收盘价 MA ± kσ (z-score)
+    BOLL_PERIOD = 20
+    BOLL_K = 2.0
+    # 开盘区间突破 (ORB): A股 9:30-10:00 高低点, 10:00 后放量突破区间沿提示
+    ORB_START_MINUTE = 9 * 60 + 30
+    ORB_END_MINUTE = 10 * 60
+    ORB_MIN_BARS = 10         # 开盘区间最少有效分钟 bar 数 (防重启后残缺区间)
+    ORB_BUFFER_PCT = 0.1      # 突破幅度阈值 (%)
+    # 日内高低点: 现价处于当日振幅两端 10% 区域
+    DAY_EXTREME_ZONE = 0.1
+    DAY_RANGE_MIN_PCT = 0.8   # 当日振幅低于该百分比视为窄幅横盘, 不提示 (%)
+    # 量价背离: 创新高/新低但近 3 分钟均量萎缩至前段的 70% 以下
+    DIV_LOOKBACK = 15
+    DIV_MIN_BARS = 10
+    DIV_RECENT_BARS = 3
+    DIV_SHRINK_RATIO = 0.7
 
     def __init__(self, bar_store: IntradayKlineStore | None = None) -> None:
         self._vol_history: dict[str, deque[float]] = {}
@@ -556,7 +683,9 @@ class SignalEvaluator:
                 elif flow * want < -0.2:
                     s.score = _clamp(s.score - 10.0 * min(abs(flow), 1.0), lo=5.0)
             # 2) regime 抑制: 趋势日压回归类, 震荡日压顺势类
-            if (regime in ("trend_up", "trend_down") and s.kind in (KIND_VWAP_REVERT, KIND_RSI_EXTREME)) or (regime == "range" and s.kind == KIND_RANGE_BREAK):
+            if (regime in ("trend_up", "trend_down") and s.kind in MEAN_REVERT_KINDS) or (
+                regime == "range" and s.kind in TREND_FOLLOW_KINDS
+            ):
                 s.score = _clamp(s.score * 0.5)
             # 3) 时段加权
             s.score = _clamp(s.score * sess)
@@ -579,19 +708,23 @@ class SignalEvaluator:
         传 False——合成行情下这些层只有噪声抑制效果, 会让测试页看不到信号。
         """
         signals: list[TSignal] = []
-        price_th = float(cfg["price_change_pct_threshold"])
-        vol_th = float(cfg["volume_ratio_threshold"])
-        imb_th = float(cfg["big_order_imbalance_threshold"])
-        strategies = set(cfg.get("strategies") or STRATEGY_KINDS)
 
         for symbol, raw in quotes.items():
+            # 单标的覆盖优先于全局: 阈值/策略/语境开关均按标的各自解析
+            scfg = resolve_symbol_config(cfg, symbol)
+            price_th = float(scfg["price_change_pct_threshold"])
+            vol_th = float(scfg["volume_ratio_threshold"])
+            imb_th = float(scfg["big_order_imbalance_threshold"])
+            raw_strategies = scfg.get("strategies")
+            # 显式空列表 = 该标的全部策略关闭 (不回退到全量); 缺失才用全量兜底
+            strategies = set(STRATEGY_KINDS) if raw_strategies is None else set(raw_strategies)
             name = str(raw.get("name") or symbol)
 
             # 按市场分流: A 股走全部策略, 港股仅涨跌幅 (无盘口/无 turnover)
             if is_a_stock(symbol):
                 self._evaluate_a_stock(
                     symbol, raw, name, price_th, vol_th, imb_th, strategies, now_ms, signals,
-                    cfg=cfg, context=context,
+                    cfg=scfg, context=context,
                 )
             elif is_hk_stock(symbol) and KIND_PRICE in strategies:
                 self._evaluate_hk(symbol, raw, name, price_th, now_ms, signals)
@@ -704,6 +837,11 @@ class SignalEvaluator:
             symbol, raw, name, now_price, prev_close, change_pct, strategies, now_ms, signals
         )
 
+        # ── 7-11. 日内网格 / 布林带回归 / 开盘区间突破 / 日内高低点 / 量价背离 ──
+        self._evaluate_extra_strategies(
+            symbol, raw, name, now_price, prev_close, change_pct, strategies, now_ms, signals
+        )
+
         # ── 语境叠加: 主动买卖流 / regime / 时段 (需要 bar 预热) ──
         # context=False (mock 测试链路) 时跳过: regime/时段/买卖流都是为真实
         # 微观结构设计的修正层, 对合成随机游走只有噪声抑制效果, 会让测试页
@@ -788,11 +926,22 @@ class SignalEvaluator:
                         gate_level=max(1, int(abs(dev_pct) / vwap_th)),
                     ))
 
+        bars = self._bars(symbol)
+
         # ── 5. RSI 极值反转 ──
-        # 以拉取轮次为序列近似短周期 RSI (窗口≈最近 14 轮报价),
+        # 优先用 1 分钟 bar 收盘序列 (真实分钟级); bar 不足时回退轮次报价近似。
         # 极值反转在震荡市做T胜率较高: 超卖 → 买入倾向, 超买 → 卖出倾向。
-        if KIND_RSI_EXTREME in strategies and len(hist) >= self.RSI_PERIOD + 1:
-            rsi = self._rsi(list(hist))
+        if KIND_RSI_EXTREME in strategies:
+            rsi: float | None = None
+            rsi_basis = ""
+            if len(bars) >= self.RSI_PERIOD + 1:
+                closes = [float(b["c"]) for b in bars[-(self.RSI_PERIOD + 1):] if b.get("c")]
+                if len(closes) == self.RSI_PERIOD + 1:
+                    rsi = self._rsi(closes)
+                    rsi_basis = "1分钟bar"
+            if rsi is None and len(hist) >= self.RSI_PERIOD + 1:
+                rsi = self._rsi(list(hist))
+                rsi_basis = "轮次报价"
             if rsi is not None and (rsi <= self.RSI_OVERSOLD or rsi >= self.RSI_OVERBOUGHT):
                 tendency = "买入" if rsi <= self.RSI_OVERSOLD else "卖出"
                 state = "超卖" if rsi <= self.RSI_OVERSOLD else "超买"
@@ -807,7 +956,7 @@ class SignalEvaluator:
                     prev_close=prev_close,
                     change_pct=change_pct,
                     detail=(
-                        f"短周期 RSI({self.RSI_PERIOD}) = {rsi:.1f} ({state}, "
+                        f"短周期 RSI({self.RSI_PERIOD}, {rsi_basis}) = {rsi:.1f} ({state}, "
                         f"阈值 {self.RSI_OVERSOLD:.0f}/{self.RSI_OVERBOUGHT:.0f}) — 倾向: {tendency}"
                     ),
                     severity=KIND_SEVERITY[KIND_RSI_EXTREME],
@@ -818,12 +967,23 @@ class SignalEvaluator:
                 ))
 
         # ── 6. 分时区间突破 ──
-        # 回看最近 N 轮价格形成日内小区间, 现价放量突破区间沿:
-        #   突破上沿 → 顺势买入倾向; 跌破下沿 → 顺势卖出倾向。
-        if KIND_RANGE_BREAK in strategies and len(hist) >= self.RANGE_LOOKBACK:
-            window = list(hist)[:-1]  # 排除当前价, 用前 N 轮构成区间
-            hi, lo = max(window), min(window)
-            if hi > lo:
+        # 优先用近 N 根 1 分钟 bar 的高低点构成区间, bar 不足回退轮次报价窗口。
+        # 现价放量突破区间沿: 突破上沿 → 顺势买入倾向; 跌破下沿 → 顺势卖出倾向。
+        if KIND_RANGE_BREAK in strategies:
+            hi: float | None = None
+            lo: float | None = None
+            basis = f"近 {self.RANGE_LOOKBACK} 轮"
+            if len(bars) >= self.RANGE_LOOKBACK + 1:
+                wb = bars[-(self.RANGE_LOOKBACK + 1):-1]
+                hs = [float(b["h"]) for b in wb if b.get("h")]
+                ls = [float(b["l"]) for b in wb if b.get("l")]
+                if len(hs) == self.RANGE_LOOKBACK and len(ls) == self.RANGE_LOOKBACK:
+                    hi, lo = max(hs), min(ls)
+                    basis = f"近 {self.RANGE_LOOKBACK} 分钟"
+            elif len(hist) >= self.RANGE_LOOKBACK:
+                window = list(hist)[:-1]  # 排除当前价, 用前 N 轮构成区间
+                hi, lo = max(window), min(window)
+            if hi is not None and lo is not None and hi > lo:
                 if now_price >= hi * (1 + self.RANGE_BREAK_PCT / 100.0):
                     signals.append(TSignal(
                         kind=KIND_RANGE_BREAK,
@@ -834,7 +994,7 @@ class SignalEvaluator:
                         prev_close=prev_close,
                         change_pct=change_pct,
                         detail=(
-                            f"突破近 {self.RANGE_LOOKBACK} 轮区间上沿 {hi:.2f} "
+                            f"突破{basis}区间上沿 {hi:.2f} "
                             f"(现价 {now_price:.2f}, 阈值 +{self.RANGE_BREAK_PCT:.1f}%) — 倾向: 买入"
                         ),
                         severity=KIND_SEVERITY[KIND_RANGE_BREAK],
@@ -853,7 +1013,7 @@ class SignalEvaluator:
                         prev_close=prev_close,
                         change_pct=change_pct,
                         detail=(
-                            f"跌破近 {self.RANGE_LOOKBACK} 轮区间下沿 {lo:.2f} "
+                            f"跌破{basis}区间下沿 {lo:.2f} "
                             f"(现价 {now_price:.2f}, 阈值 -{self.RANGE_BREAK_PCT:.1f}%) — 倾向: 卖出"
                         ),
                         severity=KIND_SEVERITY[KIND_RANGE_BREAK],
@@ -862,6 +1022,247 @@ class SignalEvaluator:
                             (lo - now_price) / lo * 100.0 / self.RANGE_BREAK_PCT * 60.0
                         ),
                     ))
+
+    def _evaluate_extra_strategies(
+        self,
+        symbol: str,
+        raw: dict[str, Any],
+        name: str,
+        now_price: float,
+        prev_close: float,
+        change_pct: float,
+        strategies: set[str],
+        now_ms: int,
+        signals: list[TSignal],
+    ) -> None:
+        """日内网格 / 布林带回归 / 开盘区间突破 / 日内高低点 / 量价背离。"""
+        bars: list[dict[str, Any]] | None = None
+        cur_min = _minute_of_day(now_ms)
+
+        def _bars_once() -> list[dict[str, Any]]:
+            nonlocal bars
+            if bars is None:
+                bars = self._bars(symbol)
+            return bars
+
+        # ── 7. 日内网格 ──
+        # 以昨收为中枢, 每偏离一档给一次高抛/低吸提示; 档距随近 20 根 bar
+        # 平均振幅自适应放宽 (高波动票不至于每档都触发), 档位爬升由闸门升级重报。
+        if KIND_GRID in strategies and prev_close > 0:
+            step_pct = self.GRID_BASE_PCT
+            gbars = _bars_once()
+            if len(gbars) >= self.GRID_ADAPT_BARS:
+                rng = []
+                for b in gbars[-20:]:
+                    h = _safe_float(b.get("h"))
+                    lo = _safe_float(b.get("l"))
+                    c = _safe_float(b.get("c"))
+                    if h is not None and lo is not None and c is not None and c > 0:
+                        rng.append((h - lo) / c * 100.0)
+                if len(rng) >= self.GRID_ADAPT_BARS:
+                    avg_rng = sum(rng) / len(rng)
+                    step_pct = max(
+                        step_pct,
+                        min(round(avg_rng, 2), step_pct * self.GRID_MAX_MULT),
+                    )
+            dev_pct = (now_price - prev_close) / prev_close * 100.0
+            if step_pct > 0 and abs(dev_pct) >= step_pct:
+                level = max(1, int(abs(dev_pct) / step_pct))
+                tendency = "卖出 (高抛)" if dev_pct > 0 else "买入 (低吸)"
+                signals.append(TSignal(
+                    kind=KIND_GRID,
+                    symbol=symbol,
+                    name=name,
+                    ts_ms=now_ms,
+                    price=now_price,
+                    prev_close=prev_close,
+                    change_pct=change_pct,
+                    detail=(
+                        f"现价 {now_price:.2f} 偏离网格中枢 {prev_close:.2f} {dev_pct:+.2f}% "
+                        f"(第 {level} 档, 档距 {step_pct:.2f}%) — 倾向: {tendency}"
+                    ),
+                    severity=KIND_SEVERITY[KIND_GRID],
+                    side="sell" if dev_pct > 0 else "buy",
+                    score=_clamp(abs(dev_pct) / step_pct * 60.0),
+                    gate_level=level,
+                ))
+
+        # ── 8. 布林带回归 ──
+        # 近 20 根 1 分钟 bar 收盘价 MA ± 2σ; 现价触及外轨视为短期过度延伸,
+        # 与 VWAP (当日累计均价) 视角互补, 共振时分数叠加。
+        if KIND_BOLL_REVERT in strategies:
+            bbars = _bars_once()
+            if len(bbars) >= self.BOLL_PERIOD:
+                closes = [float(b["c"]) for b in bbars[-self.BOLL_PERIOD:] if b.get("c")]
+                if len(closes) == self.BOLL_PERIOD:
+                    mean = sum(closes) / self.BOLL_PERIOD
+                    var = sum((c - mean) ** 2 for c in closes) / self.BOLL_PERIOD
+                    std = var ** 0.5
+                    if std > 0:
+                        z = (now_price - mean) / std
+                        if abs(z) >= self.BOLL_K:
+                            tendency = "卖出" if z > 0 else "买入"
+                            signals.append(TSignal(
+                                kind=KIND_BOLL_REVERT,
+                                symbol=symbol,
+                                name=name,
+                                ts_ms=now_ms,
+                                price=now_price,
+                                prev_close=prev_close,
+                                change_pct=change_pct,
+                                detail=(
+                                    f"现价 {now_price:.2f} 偏离布林中轨 {mean:.2f} {z:+.1f}σ "
+                                    f"(MA{self.BOLL_PERIOD} ± {self.BOLL_K:.0f}σ, z 阈值 ±{self.BOLL_K:.1f}) "
+                                    f"— 倾向: {tendency}"
+                                ),
+                                severity=KIND_SEVERITY[KIND_BOLL_REVERT],
+                                side="sell" if z > 0 else "buy",
+                                score=_clamp(abs(z) / self.BOLL_K * 60.0),
+                                gate_level=max(1, int(abs(z) / self.BOLL_K)),
+                            ))
+
+        # ── 9. 开盘区间突破 (ORB) ──
+        # 9:30-10:00 的高低点为当日多空分界, 10:00 后突破区间沿顺势提示。
+        if KIND_ORB in strategies and cur_min is not None and cur_min >= self.ORB_END_MINUTE:
+            orb_bars = []
+            for b in _bars_once():
+                m = _minute_of_day(int(b.get("ts_ms") or 0))
+                if m is not None and self.ORB_START_MINUTE <= m < self.ORB_END_MINUTE:
+                    orb_bars.append(b)
+            if len(orb_bars) >= self.ORB_MIN_BARS:
+                hs = [float(b["h"]) for b in orb_bars if b.get("h")]
+                ls = [float(b["l"]) for b in orb_bars if b.get("l")]
+                if hs and ls:
+                    or_hi, or_lo = max(hs), min(ls)
+                    buf = self.ORB_BUFFER_PCT
+                    if or_hi > 0 and now_price >= or_hi * (1 + buf / 100.0):
+                        excess = (now_price / or_hi - 1.0) * 100.0
+                        signals.append(TSignal(
+                            kind=KIND_ORB,
+                            symbol=symbol,
+                            name=name,
+                            ts_ms=now_ms,
+                            price=now_price,
+                            prev_close=prev_close,
+                            change_pct=change_pct,
+                            detail=(
+                                f"突破开盘 30 分钟区间上沿 {or_hi:.2f} "
+                                f"(现价 {now_price:.2f}, 超出 {excess:.2f}%, 阈值 +{buf:.2f}%) — 倾向: 买入"
+                            ),
+                            severity=KIND_SEVERITY[KIND_ORB],
+                            side="buy",
+                            score=_clamp(excess / buf * 60.0),
+                            gate_level=max(1, int(excess / buf)),
+                        ))
+                    elif or_lo > 0 and now_price <= or_lo * (1 - buf / 100.0):
+                        excess = (1.0 - now_price / or_lo) * 100.0
+                        signals.append(TSignal(
+                            kind=KIND_ORB,
+                            symbol=symbol,
+                            name=name,
+                            ts_ms=now_ms,
+                            price=now_price,
+                            prev_close=prev_close,
+                            change_pct=change_pct,
+                            detail=(
+                                f"跌破开盘 30 分钟区间下沿 {or_lo:.2f} "
+                                f"(现价 {now_price:.2f}, 超出 {excess:.2f}%, 阈值 -{buf:.2f}%) — 倾向: 卖出"
+                            ),
+                            severity=KIND_SEVERITY[KIND_ORB],
+                            side="sell",
+                            score=_clamp(excess / buf * 60.0),
+                            gate_level=max(1, int(excess / buf)),
+                        ))
+
+        # ── 10. 日内高低点 (区间位置) ──
+        # 现价落入当日振幅上下 10% 区域: 下沿低吸 / 上沿高抛。振幅过窄的横盘不提示。
+        if KIND_DAY_EXTREME in strategies and prev_close > 0:
+            day_high = _safe_float(raw.get("high"))
+            day_low = _safe_float(raw.get("low"))
+            if day_high is not None and day_low is not None and day_high > day_low:
+                range_pct = (day_high - day_low) / prev_close * 100.0
+                if range_pct >= self.DAY_RANGE_MIN_PCT:
+                    pos = (now_price - day_low) / (day_high - day_low)
+                    pos = max(0.0, min(1.0, pos))
+                    side = ""
+                    closeness = 0.0
+                    if pos <= self.DAY_EXTREME_ZONE:
+                        side = "buy"
+                        closeness = 1.0 - pos / self.DAY_EXTREME_ZONE
+                        edge, tendency = "下沿", "买入 (低吸)"
+                    elif pos >= 1.0 - self.DAY_EXTREME_ZONE:
+                        side = "sell"
+                        closeness = (pos - (1.0 - self.DAY_EXTREME_ZONE)) / self.DAY_EXTREME_ZONE
+                        edge, tendency = "上沿", "卖出 (高抛)"
+                    if side:
+                        signals.append(TSignal(
+                            kind=KIND_DAY_EXTREME,
+                            symbol=symbol,
+                            name=name,
+                            ts_ms=now_ms,
+                            price=now_price,
+                            prev_close=prev_close,
+                            change_pct=change_pct,
+                            detail=(
+                                f"现价 {now_price:.2f} 处于日内区间 {day_low:.2f}-{day_high:.2f} "
+                                f"{edge} (位置 {pos:.0%}, 振幅 {range_pct:.2f}%) — 倾向: {tendency}"
+                            ),
+                            severity=KIND_SEVERITY[KIND_DAY_EXTREME],
+                            side=side,
+                            score=_clamp(60.0 + closeness * 20.0),
+                        ))
+
+        # ── 11. 量价背离 ──
+        # 创新高/新低但近 3 分钟均量萎缩至前段 70% 以下: 上攻乏力 → 卖, 抛压衰竭 → 买。
+        # 只用已完成分钟 bar (排除当前未走完的分钟, 其分钟量是渐进值会虚低)。
+        if KIND_VOL_DIVERGENCE in strategies:
+            completed = []
+            for b in _bars_once():
+                v = _safe_float(b.get("v"))
+                if v is None or v <= 0:
+                    continue
+                m = _minute_of_day(int(b.get("ts_ms") or 0))
+                if cur_min is not None and m == cur_min:
+                    continue
+                completed.append(b)
+            window = completed[-self.DIV_LOOKBACK:]
+            if len(window) >= self.DIV_MIN_BARS:
+                closes = [float(b["c"]) for b in window if b.get("c")]
+                if len(closes) >= self.DIV_MIN_BARS:
+                    recent = window[-self.DIV_RECENT_BARS:]
+                    earlier = window[:-self.DIV_RECENT_BARS]
+                    recent_avg = sum(float(b["v"]) for b in recent) / len(recent)
+                    earlier_avg = sum(float(b["v"]) for b in earlier) / len(earlier)
+                    if earlier_avg > 0:
+                        ratio = recent_avg / earlier_avg
+                        if ratio <= self.DIV_SHRINK_RATIO:
+                            w_hi, w_lo = max(closes), min(closes)
+                            side = ""
+                            if now_price > w_hi and w_hi > w_lo:
+                                side, tendency, edge = "sell", "卖出", "顶背离"
+                            elif now_price < w_lo and w_hi > w_lo:
+                                side, tendency, edge = "buy", "买入", "底背离"
+                            if side:
+                                signals.append(TSignal(
+                                    kind=KIND_VOL_DIVERGENCE,
+                                    symbol=symbol,
+                                    name=name,
+                                    ts_ms=now_ms,
+                                    price=now_price,
+                                    prev_close=prev_close,
+                                    change_pct=change_pct,
+                                    detail=(
+                                        f"量价{edge}: 现价 {now_price:.2f} 创近 {len(window)} 分钟"
+                                        f"{'新高' if side == 'sell' else '新低'}, "
+                                        f"近 {len(recent)} 分钟均量仅为前段 {ratio:.0%} "
+                                        f"(缩量阈值 {self.DIV_SHRINK_RATIO:.0%}) — 倾向: {tendency}"
+                                    ),
+                                    severity=KIND_SEVERITY[KIND_VOL_DIVERGENCE],
+                                    side=side,
+                                    score=_clamp(
+                                        60.0 + (self.DIV_SHRINK_RATIO - ratio) / self.DIV_SHRINK_RATIO * 40.0
+                                    ),
+                                ))
 
     @classmethod
     def _rsi(cls, prices: list[float]) -> float | None:
@@ -2034,10 +2435,15 @@ class TSignalPoller:
 
         自适应降权: 候选打分先乘 OutcomeTracker.weight (胜率过低的标的×策略组合静默化)。
         """
-        cooldown = int(cfg["cooldown_seconds"])
-        threshold = float(cfg.get("price_change_pct_threshold") or 0.0)
-        score_th = float(cfg.get("signal_score_threshold", 60))
         day = datetime.now().strftime("%Y-%m-%d")
+        scfg_cache: dict[str, dict[str, Any]] = {}
+
+        def scfg_for(sym: str) -> dict[str, Any]:
+            sc = scfg_cache.get(sym)
+            if sc is None:
+                sc = resolve_symbol_config(cfg, sym)
+                scfg_cache[sym] = sc
+            return sc
 
         # 胜率反馈: 低胜率 (标的,策略) 组合自动降权
         for s in signals:
@@ -2052,6 +2458,7 @@ class TSignalPoller:
             ranked = sorted(group, key=lambda c: -c.score)
             top = ranked[0]
             total = round(_clamp(top.score + 0.35 * sum(c.score for c in ranked[1:])), 1)
+            score_th = float(scfg_for(sym).get("signal_score_threshold", 60))
             if score_th > 0 and total < score_th:
                 continue
             detail = "；".join(c.detail for c in ranked[:2])
@@ -2078,8 +2485,6 @@ class TSignalPoller:
         # 同标的跨方向最小间隔 + 日预算: 闸门 key 是 (symbol,kind,side),
         # 买卖两向互不设防 — 震荡行情会几分钟内买卖来回打脸, 高频信号
         # 也覆盖不了做 T 成本, 在闸门前按标的维度再过滤一层
-        min_interval = max(0, int(cfg.get("min_symbol_interval_sec") or 0))
-        budget = int(cfg.get("max_daily_signals_per_symbol") or 0)
         now_t = time.time()
         # 已在闸门 active 里的 key 是「条件持续/恶化升级」的重报, 不算打脸,
         # 跳过间隔检查 (升级本身有档位门槛, 自限频); 只挡新条件的翻转
@@ -2090,6 +2495,9 @@ class TSignalPoller:
                 self._symbol_day_budget.pop(bkey, None)
         gated: list[TSignal] = []
         for s in aggregated:
+            scfg = scfg_for(s.symbol)
+            min_interval = max(0, int(scfg.get("min_symbol_interval_sec") or 0))
+            budget = int(scfg.get("max_daily_signals_per_symbol") or 0)
             key = (s.symbol, s.kind, s.side)
             if min_interval > 0 and key not in active_keys:
                 last = self._last_symbol_fire.get(s.symbol)
@@ -2104,6 +2512,9 @@ class TSignalPoller:
         snapshot = self._gate.snapshot()
         self._pending_rollback = (snapshot, 0)
         for s in gated:
+            scfg = scfg_for(s.symbol)
+            cooldown = int(scfg.get("cooldown_seconds", 60))
+            threshold = float(scfg.get("price_change_pct_threshold") or 0.0)
             key = (s.symbol, s.kind, s.side)
             seen.add(key)
             # 档位: 涨跌幅用自身阈值换算; vwap/rsi 等由候选自带 gate_level
@@ -2298,6 +2709,33 @@ def update_position(symbol: str, payload: dict[str, Any]) -> dict[str, Any]:
     if entry is None:
         raise HTTPException(status_code=404, detail=f"持仓 T 中不存在: {symbol}")
     return entry
+
+
+@router.put("/positions/{symbol}/config")
+def put_position_config(symbol: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """设置/清除单标的配置覆盖 (字段优先于全局, 传 {} 清除覆盖恢复跟随全局)。
+
+    可覆盖字段见 PER_SYMBOL_CONFIG_KEYS (阈值/策略/评分阈值/冷却/间隔/预算/
+    regime_filter/session_weight); 返回保存后的完整配置。
+    """
+    sym = symbol.strip().upper()
+    if POLLER.positions().get(sym) is None:
+        raise HTTPException(status_code=404, detail=f"持仓 T 中不存在: {sym}")
+    cfg = load_config()
+    overrides = dict(cfg.get("symbol_overrides") or {})
+    try:
+        cleaned = _validate_symbol_overrides({sym: payload})
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if cleaned:
+        overrides[sym] = cleaned[sym]
+    else:
+        overrides.pop(sym, None)
+    cfg["symbol_overrides"] = overrides
+    try:
+        return save_config(cfg)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @router.get("/positions/{symbol}/intraday")

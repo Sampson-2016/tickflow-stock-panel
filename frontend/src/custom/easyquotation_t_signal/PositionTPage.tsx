@@ -23,6 +23,7 @@ import {
 import { AddPositionDialog } from './AddPositionDialog'
 import {
   tSignalApi,
+  type SymbolOverride,
   type TSignalConfig,
   type TSignalItem,
   type TSignalStatItem,
@@ -64,6 +65,11 @@ const STRATEGY_OPTIONS: Array<{ key: string; label: string; desc: string }> = [
   { key: 'vwap_revert', label: 'VWAP均价回归', desc: '现价偏离当日均价过大，回归倾向做T' },
   { key: 'rsi_extreme', label: 'RSI极值反转', desc: '短周期RSI超买/超卖反转倾向' },
   { key: 'range_break', label: '分时区间突破', desc: '突破/跌破近期分时区间沿，顺势做T' },
+  { key: 'grid', label: '日内网格', desc: '以昨收为中枢，每偏离一档高抛/低吸' },
+  { key: 'boll_revert', label: '布林带回归', desc: '触及1分钟布林外轨，短线均值回归' },
+  { key: 'opening_range_break', label: '开盘区间突破', desc: '突破/跌破9:30-10:00高低点区间' },
+  { key: 'day_extreme', label: '日内高低点', desc: '逼近当日振幅上下沿，高抛低吸' },
+  { key: 'volume_divergence', label: '量价背离', desc: '创新高/新低但量能萎缩，反转倾向' },
 ]
 
 function ConfigCard({ config }: { config: TSignalConfig }) {
@@ -216,14 +222,251 @@ function ConfigCard({ config }: { config: TSignalConfig }) {
   )
 }
 
+type NumericOverrideKey =
+  | 'price_change_pct_threshold'
+  | 'volume_ratio_threshold'
+  | 'big_order_imbalance_threshold'
+  | 'signal_score_threshold'
+  | 'cooldown_seconds'
+  | 'min_symbol_interval_sec'
+  | 'max_daily_signals_per_symbol'
+
+const OVERRIDE_FIELDS: Array<{
+  key: NumericOverrideKey
+  label: string
+  step: string
+  min: string
+  max?: string
+  scale: number
+}> = [
+  { key: 'price_change_pct_threshold', label: '涨跌幅阈值 (%)', step: '0.1', min: '0.1', scale: 1 },
+  { key: 'volume_ratio_threshold', label: '量比阈值 (x)', step: '0.1', min: '1', scale: 1 },
+  { key: 'big_order_imbalance_threshold', label: '买卖盘失衡阈值 (%)', step: '1', min: '1', max: '99', scale: 100 },
+  { key: 'signal_score_threshold', label: '共振评分阈值 (0-100, 0=不过滤)', step: '5', min: '0', max: '100', scale: 1 },
+  { key: 'cooldown_seconds', label: 'Cooldown (秒)', step: '1', min: '0', max: '3600', scale: 1 },
+  { key: 'min_symbol_interval_sec', label: '信号最小间隔 (秒)', step: '10', min: '0', max: '1800', scale: 1 },
+  { key: 'max_daily_signals_per_symbol', label: '日信号预算 (每标的/天)', step: '1', min: '0', max: '200', scale: 1 },
+]
+
+const globalDisplay = (config: TSignalConfig, key: NumericOverrideKey): string => {
+  const scale = OVERRIDE_FIELDS.find((f) => f.key === key)?.scale ?? 1
+  return String(Math.round(Number(config[key]) * scale * 100) / 100)
+}
+
+type OverrideDraft = Record<NumericOverrideKey, { on: boolean; value: string }>
+
+function SymbolConfigDialog({
+  symbol,
+  name,
+  config,
+  onClose,
+}: {
+  symbol: string
+  name: string
+  config: TSignalConfig
+  onClose: () => void
+}) {
+  const qc = useQueryClient()
+  const existing = config.symbol_overrides?.[symbol] ?? {}
+  const hasExisting = Object.keys(existing).length > 0
+  const [overrideStrategies, setOverrideStrategies] = useState(existing.strategies !== undefined)
+  const [strategies, setStrategies] = useState<string[]>([...(existing.strategies ?? config.strategies ?? [])])
+  const [fields, setFields] = useState<OverrideDraft>(() => {
+    const out = {} as OverrideDraft
+    for (const f of OVERRIDE_FIELDS) {
+      const v = existing[f.key]
+      out[f.key] = {
+        on: v !== undefined,
+        value:
+          v !== undefined
+            ? String(Math.round(Number(v) * f.scale * 100) / 100)
+            : globalDisplay(config, f.key),
+      }
+    }
+    return out
+  })
+  const [error, setError] = useState<string | null>(null)
+  const mutation = useMutation({
+    mutationFn: (ov: SymbolOverride) => tSignalApi.putPositionConfig(symbol, ov),
+    onSuccess: (next) => {
+      setError(null)
+      qc.setQueryData(configKey(), next)
+      onClose()
+    },
+    onError: (e) => setError(e instanceof Error ? e.message : '保存失败'),
+  })
+  const save = () => {
+    const payload: SymbolOverride = {}
+    if (overrideStrategies) payload.strategies = [...strategies]
+    for (const f of OVERRIDE_FIELDS) {
+      const st = fields[f.key]
+      if (!st.on) continue
+      const raw = Number(st.value)
+      if (!Number.isFinite(raw)) {
+        setError(`${f.label} 请输入有效数字`)
+        return
+      }
+      payload[f.key] = raw / f.scale
+    }
+    mutation.mutate(payload)
+  }
+  const toggleStrategy = (key: string) => {
+    setStrategies((prev) => (prev.includes(key) ? prev.filter((s) => s !== key) : [...prev, key]))
+  }
+  return (
+    <div className="fixed inset-0 z-50 grid place-items-center bg-black/60" onClick={onClose}>
+      <div
+        className="bg-surface border border-border rounded-card p-5 w-[600px] max-w-[calc(100vw-32px)] max-h-[85vh] overflow-auto shadow-xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between mb-1">
+          <h3 className="text-sm font-medium text-foreground flex items-center gap-2">
+            <Settings2 className="h-4 w-4 text-accent" />
+            单票配置 · {name || symbol}
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-7 w-7 grid place-items-center rounded-btn text-muted hover:bg-elevated hover:text-foreground"
+            aria-label="关闭"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <p className="text-[11px] text-muted mb-3">
+          {symbol} · 勾选的字段覆盖全局配置，未勾选跟随全局；保存后立即生效。
+        </p>
+        <div className="mb-3">
+          <label className="flex items-center gap-2 text-xs font-medium text-foreground mb-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={overrideStrategies}
+              onChange={(e) => setOverrideStrategies(e.target.checked)}
+            />
+            单独配置策略 (不勾选 = 跟随全局 {(config.strategies ?? []).length} 个策略)
+          </label>
+          {overrideStrategies && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+              {STRATEGY_OPTIONS.map((s) => {
+                const checked = strategies.includes(s.key)
+                return (
+                  <label
+                    key={s.key}
+                    className={`flex items-start gap-2 px-2.5 py-1.5 rounded-btn border cursor-pointer ${
+                      checked ? 'bg-accent/10 border-accent/40' : 'bg-elevated border-border'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      checked={checked}
+                      onChange={() => toggleStrategy(s.key)}
+                    />
+                    <span className="min-w-0">
+                      <span className="block text-xs font-medium text-foreground">{s.label}</span>
+                      <span className="block text-[11px] text-muted">{s.desc}</span>
+                    </span>
+                  </label>
+                )
+              })}
+            </div>
+          )}
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          {OVERRIDE_FIELDS.map((f) => {
+            const st = fields[f.key]
+            return (
+              <div
+                key={f.key}
+                className={`rounded-btn border px-2.5 py-2 ${
+                  st.on ? 'border-accent/40 bg-accent/5' : 'border-border bg-elevated/40'
+                }`}
+              >
+                <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={st.on}
+                    onChange={(e) =>
+                      setFields((prev) => ({
+                        ...prev,
+                        [f.key]: { ...prev[f.key], on: e.target.checked },
+                      }))
+                    }
+                  />
+                  <span className="min-w-0 flex-1">{f.label}</span>
+                  <span className="text-[10px] text-muted shrink-0">全局 {globalDisplay(config, f.key)}</span>
+                </label>
+                <input
+                  type="number"
+                  step={f.step}
+                  min={f.min}
+                  max={f.max}
+                  disabled={!st.on}
+                  value={st.value}
+                  placeholder={globalDisplay(config, f.key)}
+                  onChange={(e) =>
+                    setFields((prev) => ({
+                      ...prev,
+                      [f.key]: { ...prev[f.key], value: e.target.value },
+                    }))
+                  }
+                  className="mt-1 w-full bg-elevated border border-border rounded-btn px-2 py-1.5 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-accent disabled:opacity-50"
+                />
+              </div>
+            )
+          })}
+        </div>
+        {error && (
+          <p className="mt-2 text-xs text-warn flex items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5" /> {error}
+          </p>
+        )}
+        <div className="mt-4 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            disabled={!hasExisting || mutation.isPending}
+            onClick={() => {
+              setError(null)
+              mutation.mutate({})
+            }}
+            className="inline-flex items-center h-8 px-3 rounded-btn text-xs text-secondary hover:bg-elevated disabled:opacity-50"
+          >
+            清除覆盖 (跟随全局)
+          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={mutation.isPending}
+              className="inline-flex items-center h-8 px-3 rounded-btn border border-border bg-elevated text-xs text-foreground hover:bg-elevated/70 disabled:opacity-50"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={save}
+              disabled={mutation.isPending}
+              className="inline-flex items-center h-8 px-3 rounded-btn bg-accent text-xs text-white hover:bg-accent/90 disabled:opacity-50"
+            >
+              {mutation.isPending ? '保存中...' : '保存单票配置'}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 function PositionRow({
   symbol,
   name,
   enabled,
   active,
   dataStatus,
+  hasOverride,
   onSelect,
   onToggleEnabled,
+  onOpenConfig,
   onRemove,
 }: {
   symbol: string
@@ -231,8 +474,10 @@ function PositionRow({
   enabled: boolean
   active: boolean
   dataStatus: 'ok' | 'failed' | 'never'
+  hasOverride: boolean
   onSelect: () => void
   onToggleEnabled: () => void
+  onOpenConfig: () => void
   onRemove: () => void
 }) {
   // 拉取状态点: 绿=拉到 / 红=失败 / 灰=未拉过; 鼠标悬停给原因提示
@@ -271,9 +516,25 @@ function PositionRow({
             title={statusDot.title}
           />
           <span className="font-medium text-foreground truncate">{name || symbol}</span>
+          {hasOverride && (
+            <span
+              className="shrink-0 px-1 rounded bg-accent/10 text-accent text-[10px]"
+              title="已设置单票配置覆盖 (优先于全局配置)"
+            >
+              单票
+            </span>
+          )}
         </div>
         <div className="text-xs text-muted">{symbol}</div>
       </div>
+      <button
+        type="button"
+        onClick={(e) => { e.stopPropagation(); onOpenConfig() }}
+        className="h-7 w-7 grid place-items-center rounded-btn text-muted hover:bg-elevated hover:text-accent"
+        title="单票配置 (覆盖全局阈值/策略)"
+      >
+        <Settings2 className="h-3.5 w-3.5" />
+      </button>
       <button
         type="button"
         onClick={(e) => { e.stopPropagation(); if (confirm(`移除 ${name || symbol}?`)) onRemove() }}
@@ -297,6 +558,8 @@ export function PositionTPage() {
     setSearchParams(next, { replace: true })
   }
   const [addOpen, setAddOpen] = useState(false)
+  // 单票配置弹窗目标标的 (null = 关闭)
+  const [configSymbol, setConfigSymbol] = useState<string | null>(null)
   // 点击「今日信号」时展示该条完整判定依据（列表里 detail 被截断）
   const [detailSignal, setDetailSignal] = useState<TSignalItem | null>(null)
   // 配置区折叠状态：默认折叠，让列表+详情占主屏
@@ -529,8 +792,10 @@ export function PositionTPage() {
                           enabled={p.enabled}
                           active={p.symbol === selectedSymbol}
                           dataStatus={p.data_status}
+                          hasOverride={Object.keys(config.symbol_overrides?.[p.symbol] ?? {}).length > 0}
                           onSelect={() => setSelectedSymbol(p.symbol)}
                           onToggleEnabled={() => toggleEnabled.mutate({ symbol: p.symbol, enabled: !p.enabled })}
+                          onOpenConfig={() => setConfigSymbol(p.symbol)}
                           onRemove={() => remove.mutate(p.symbol)}
                         />
                       ))}
@@ -781,6 +1046,16 @@ export function PositionTPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {config && configSymbol && (
+        <SymbolConfigDialog
+          key={configSymbol}
+          symbol={configSymbol}
+          name={positions.find((p) => p.symbol === configSymbol)?.name ?? ''}
+          config={config}
+          onClose={() => setConfigSymbol(null)}
+        />
       )}
 
       <AddPositionDialog open={addOpen} onClose={() => setAddOpen(false)} />

@@ -1787,8 +1787,20 @@ export interface HotListStatus {
 }
 
 // ===== API surface =====
-export const api = {
-  health: () => request<{ status: string; version: string; mode: string }>('/health'),
+export interface TSignalSymbolOverride {
+  price_change_pct_threshold?: number
+  volume_ratio_threshold?: number
+  big_order_imbalance_threshold?: number
+  strategies?: string[]
+  signal_score_threshold?: number
+  cooldown_seconds?: number
+  min_symbol_interval_sec?: number
+  max_daily_signals_per_symbol?: number
+  regime_filter?: boolean
+  session_weight?: boolean
+}
+
+export const api = {  health: () => request<{ status: string; version: string; mode: string }>('/health'),
 
   // ===== 人气榜汇总 (二开扩展) =====
   hotListSnapshot: (mode: 'live' | 'mock' = 'live', force = false) =>
@@ -3404,19 +3416,39 @@ export const api = {
       session_weight: boolean
       min_symbol_interval_sec: number
       max_daily_signals_per_symbol: number
+      symbol_overrides: Record<string, TSignalSymbolOverride>
     }>('/api/custom/t-signal/config'),
   tSignalPutConfig: (patch: Record<string, unknown>) =>
     request<Record<string, unknown>>('/api/custom/t-signal/config', {
       method: 'PUT',
       body: JSON.stringify(patch),
     }),
+  tSignalPutPositionConfig: (symbol: string, override: TSignalSymbolOverride) =>
+    request<Record<string, unknown>>(
+      `/api/custom/t-signal/positions/${encodeURIComponent(symbol)}/config`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(override),
+      },
+    ),
   tSignalRecent: (limit = 50, symbol?: string, todayOnly = false) => {
     const params = new URLSearchParams({ limit: String(limit) })
     if (symbol) params.set('symbol', symbol)
     if (todayOnly) params.set('today', '1')
     return request<{
       items: Array<{
-        kind: 'price_change' | 'volume_surge' | 'big_order_imbalance' | 'vwap_revert' | 'rsi_extreme' | 'range_break'
+        kind:
+          | 'price_change'
+          | 'volume_surge'
+          | 'big_order_imbalance'
+          | 'vwap_revert'
+          | 'rsi_extreme'
+          | 'range_break'
+          | 'grid'
+          | 'boll_revert'
+          | 'opening_range_break'
+          | 'day_extreme'
+          | 'volume_divergence'
         symbol: string
         name: string
         ts_ms: number
