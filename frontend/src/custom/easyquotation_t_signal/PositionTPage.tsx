@@ -148,6 +148,7 @@ interface ConfigDraft {
   signal_score_threshold: string
   min_symbol_interval_sec: string
   max_daily_signals_per_symbol: string
+  auto_push_to_feishu: boolean
   strategies: string[]
 }
 const toDraft = (c: TSignalConfig): ConfigDraft => ({
@@ -158,6 +159,7 @@ const toDraft = (c: TSignalConfig): ConfigDraft => ({
   signal_score_threshold: String(c.signal_score_threshold ?? 60),
   min_symbol_interval_sec: String(c.min_symbol_interval_sec ?? 180),
   max_daily_signals_per_symbol: String(c.max_daily_signals_per_symbol ?? 10),
+  auto_push_to_feishu: c.auto_push_to_feishu !== false,
   strategies: [...(c.strategies ?? [])],
 })
 
@@ -238,6 +240,7 @@ function ConfigCard({ config }: { config: TSignalConfig }) {
       signal_score_threshold: Number(draft.signal_score_threshold),
       min_symbol_interval_sec: Number(draft.min_symbol_interval_sec),
       max_daily_signals_per_symbol: Number(draft.max_daily_signals_per_symbol),
+      auto_push_to_feishu: draft.auto_push_to_feishu,
       strategies: draft.strategies,
     })
   }
@@ -280,6 +283,24 @@ function ConfigCard({ config }: { config: TSignalConfig }) {
           )
         })}
       </div>
+      <label
+        className={`flex items-start gap-2 px-3 py-2 mb-3 rounded-btn border cursor-pointer ${
+          draft.auto_push_to_feishu ? 'bg-accent/10 border-accent/40' : 'bg-elevated border-border'
+        }`}
+      >
+        <input
+          type="checkbox"
+          className="mt-0.5"
+          checked={draft.auto_push_to_feishu}
+          onChange={(e) => setDraft({ ...draft, auto_push_to_feishu: e.target.checked })}
+        />
+        <span className="min-w-0">
+          <span className="block text-xs font-medium text-foreground">是否发送外部消息（飞书）</span>
+          <span className="block text-[11px] text-muted">
+            关闭后信号仍会正常生成、落库并显示在本地页面，但不会推送到飞书群；本地测试时可先关闭，避免打扰群成员。
+          </span>
+        </span>
+      </label>
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         <label className="block">
           <span className="text-xs text-muted">涨跌幅阈值 (%)</span>
