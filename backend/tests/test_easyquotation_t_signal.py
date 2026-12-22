@@ -293,7 +293,7 @@ class TestOnRealtimeDf:
             captured["_context"] = context
             return []
 
-        monkeypatch.setattr(poller._evaluator, "evaluate", _spy)
+        monkeypatch.setattr(poller._mock.evaluator, "evaluate", _spy)
         poller.on_realtime_df(df, source="mock")
         q = captured.get("600519.SH") or {}
         assert q.get("close") == 1495.0
@@ -318,7 +318,7 @@ class TestOnRealtimeDf:
                 "volume": 100000.0, "amount": 1e8,
                 "bid1_price": price, "ask1_price": price,
                 "bid1_volume": 100.0, "ask1_volume": 100.0,
-                "source": "tencent", "ts_ms": 1, "trade_date": datetime.now().date(),
+                "source": "sina", "ts_ms": 1, "trade_date": datetime.now().date(),
             }
 
         df = pl.DataFrame(
@@ -344,6 +344,39 @@ class TestOnRealtimeDf:
         monkeypatch.setattr(poller._evaluator, "evaluate", _spy)
         poller.on_realtime_df(df, source="real")
         assert set(captured) == {"02513.HK"}
+
+    def test_real_skips_delayed_tencent_hk_when_sina_configured(self, fresh_module, monkeypatch):
+        """港股实时信号优先新浪，跳过滞后约15分钟的腾讯行，避免重复信号与量能污染。"""
+        import polars as pl
+
+        from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+
+        row = {
+            "symbol": "02513.HK", "name": "智谱", "asset_type": "stock",
+            "last_price": 532.5, "open": 545.0, "prev_close": 565.0,
+            "high": 561.0, "low": 510.5, "change_pct": -0.0575,
+            "volume": 78313.53, "amount": 4.21e9,
+            "bid1_price": 532.5, "ask1_price": 532.5,
+            "bid1_volume": 10.0, "ask1_volume": 10.0,
+            "source": "tencent", "ts_ms": 1, "trade_date": datetime.now().date(),
+        }
+        df = pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA)
+        mod = fresh_module
+        monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
+        monkeypatch.setattr(mod.fr_config, "get_sources", lambda: ["sina", "tencent"])
+        poller = mod.POLLER
+        monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: ["02513.HK"])
+        monkeypatch.setattr(mod, "is_symbol_trading_now", lambda s: True)
+
+        captured: dict = {}
+
+        def _spy(quotes, cfg, now_ms, context=True):
+            captured.update(quotes)
+            return []
+
+        monkeypatch.setattr(poller._evaluator, "evaluate", _spy)
+        poller.on_realtime_df(df, source="real")
+        assert captured == {}
 
     def test_gate_suppresses_persist_and_escalates_on_deepen(self, fresh_module, monkeypatch):
         """闸门回归: 同条件持续不再重复推, 恶化跨档重推, 解除复位。

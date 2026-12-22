@@ -2763,6 +2763,28 @@ class FeishuPusher:
                 logger.warning("t-signal push rollback callback failed: %s", e)
 
 
+class _TSignalRuntime:
+    """单一行情来源 (real/mock) 的评估与闸门运行态，互不污染。"""
+
+    def __init__(self, intraday: IntradayKlineStore) -> None:
+        self.intraday = intraday
+        self.evaluator = SignalEvaluator(bar_store=intraday)
+        self.gate = SignalGate()
+        self.last_symbol_fire: dict[str, float] = {}
+        self.symbol_day_budget: dict[str, int] = {}
+        self.last_side_signal: dict[str, TSignal] = {}
+        self.last_mock_now_ms = 0
+
+    def reset_runtime(self) -> int:
+        self.gate.reset()
+        self.evaluator.reset_runtime()
+        self.last_symbol_fire.clear()
+        self.symbol_day_budget.clear()
+        self.last_side_signal.clear()
+        self.last_mock_now_ms = 0
+        return self.intraday.clear_memory()
+
+
 # ================================================================
 # 后台轮询线程
 # ================================================================
@@ -2776,32 +2798,40 @@ class TSignalPoller:
         self._thread: threading.Thread | None = None
         self._fetcher = QuoteFetcher()
         self._intraday = IntradayKlineStore(settings.data_dir)
-        self._evaluator = SignalEvaluator(bar_store=self._intraday)
-        self._gate = SignalGate()
+        # mock 与 real 各自持有评估窗口/闸门/日预算/最近信号/分钟 bar，
+        # 避免测试页回放消耗真实行情的当日信号预算或残留未来时间戳。
+        self._real = _TSignalRuntime(self._intraday)
+        self._mock = _TSignalRuntime(IntradayKlineStore(None))
         self._store = SignalStore(settings.data_dir)
         self._positions = PositionTStore()
         self._outcomes = OutcomeTracker(settings.data_dir)
         self._pusher = FeishuPusher()
         self._pusher.on_fail = self._on_push_fail
-        # 推送失败回滚: (闸门快照, 回滚信号数); 由 _score_and_gate 在放行后写入
-        self._pending_rollback: tuple[dict, int] | None = None
+        # 推送失败回滚: (runtime, 闸门快照, 回滚信号数); 由 _score_and_gate 在放行后写入
+        self._pending_rollback: tuple[_TSignalRuntime, dict, Any] | None = None
         # 今日信号计数会被内部轮询线程与调度器线程并发读写，用锁保护
         self._signals_lock = threading.Lock()
         self._signals_today = 0
         self._signals_today_date = ""
-        # 跨方向防打脸: 每标的最近一次放行时间 + 每日信号预算计数 (key="day|symbol")
-        self._last_symbol_fire: dict[str, float] = {}
-        self._symbol_day_budget: dict[str, int] = {}
-        # 每标的最近一次放行的方向信号: 反向翻转滞回 (避免几分钟内买卖来回打脸)
-        self._last_side_signal: dict[str, TSignal] = {}
-        # 上一轮 mock 虚拟时间: 时间轴回退表示开始新一回放, 需复位运行时状态
-        self._last_mock_now_ms = 0
+
+    @property
+    def _evaluator(self) -> SignalEvaluator:
+        return self._real.evaluator
+
+    @property
+    def _gate(self) -> SignalGate:
+        return self._real.gate
+
+    def _runtime(self, source: str) -> _TSignalRuntime:
+        return self._real if source == "real" else self._mock
 
     def _sync_daily_repo(self) -> None:
-        if self._evaluator.daily_repo is None:
-            repo = _get_repo_from_app()
-            if repo is not None:
-                self._evaluator.daily_repo = repo
+        repo = _get_repo_from_app()
+        if repo is None:
+            return
+        for runtime in (self._real, self._mock):
+            if runtime.evaluator.daily_repo is None:
+                runtime.evaluator.daily_repo = repo
 
     @property
     def running(self) -> bool:
@@ -2825,8 +2855,8 @@ class TSignalPoller:
         - 信号库/胜率库中 source=mock 的记录 (t_signals.jsonl / outcomes)
         - 闸门与评估器进程内状态: 同一交易日重跑 mock 时, 残留的 active
           不会吞掉首报 (价格走势相同 → 条件一直成立 → 永远静默)
-        - 内存分钟 bar (real 与 mock 混存无法区分, 全清后 real 下轮自动重建;
-          磁盘持久化的 real 历史不动, 不影响真量比)
+        - mock 独立运行态 (评估窗口/闸门/日预算/最近信号/内存分钟 bar);
+          real 运行态与磁盘历史不受影响
         """
         removed_signals = self._store.purge_source("mock")
         removed_outcomes = self._outcomes.purge_source("mock")
@@ -2834,13 +2864,7 @@ class TSignalPoller:
         with self._signals_lock:
             if self._signals_today_date == datetime.now().strftime("%Y-%m-%d"):
                 self._signals_today = max(0, self._signals_today - removed_signals)
-        self._gate.reset()
-        self._evaluator.reset_runtime()
-        self._last_symbol_fire.clear()
-        self._symbol_day_budget.clear()
-        self._last_side_signal.clear()
-        self._last_mock_now_ms = 0
-        memory_bars = self._intraday.clear_memory()
+        memory_bars = self._mock.reset_runtime()
         logger.info(
             "t_signal: 已清理 mock 测试数据 (信号 %d 条, 胜率记录 %d 条, 内存 bar %d 根)",
             removed_signals, removed_outcomes, memory_bars,
@@ -3007,6 +3031,10 @@ class TSignalPoller:
         if not enabled_symbols:
             return
         quotes: dict[str, dict[str, Any]] = {}
+        skipped_delayed_hk: set[str] = set()
+        # 腾讯港股免费行情约滞后 15 分钟，配置了新浪时实时信号只用新浪，避免
+        # 滞后价与跨源累计量差分制造重复 B/S 或虚假量价背离。
+        prefer_sina_hk = "sina" in fr_config.get_sources()
         # mock tick 的 ts_ms 是虚拟时钟时间，分时攒点用它；real 用真实挂钟
         first_ts_ms = 0
         for row in df.iter_rows(named=True):
@@ -3016,6 +3044,14 @@ class TSignalPoller:
             # real 链路按标的所属市场休市：混合批次里已收盘市场的最后快照
             # 不能再触发信号。mock 虚拟时钟不受此限制。
             if source == "real" and not is_symbol_trading_now(sym):
+                continue
+            if (
+                source == "real"
+                and prefer_sina_hk
+                and sym.upper().endswith(".HK")
+                and str(row.get("source") or "").lower() == "tencent"
+            ):
+                skipped_delayed_hk.add(sym)
                 continue
             if not first_ts_ms:
                 first_ts_ms = int(row.get("ts_ms") or 0)
@@ -3037,22 +3073,18 @@ class TSignalPoller:
             }
         if not quotes:
             return
+        runtime = self._runtime(source)
         # mock tick 带虚拟时钟 ts_ms，分时攒点用它（与真实挂钟区分，曲线时间轴正确）
         now_ms = first_ts_ms if (source == "mock" and first_ts_ms) else int(time.time() * 1000)
         if source == "mock" and first_ts_ms:
-            if self._last_mock_now_ms and now_ms < self._last_mock_now_ms:
+            if runtime.last_mock_now_ms and now_ms < runtime.last_mock_now_ms:
                 # 虚拟时钟回退 (切换回放日期/重新回放): 上一轮闸门/窗口/分钟 bar
                 # 不能沿用, 否则残留 active 与未来时间戳会吞掉新一轮全部信号
-                self._gate.reset()
-                self._evaluator.reset_runtime()
-                self._last_symbol_fire.clear()
-                self._symbol_day_budget.clear()
-                self._last_side_signal.clear()
-                self._intraday.clear_memory()
+                runtime.reset_runtime()
                 logger.info("t_signal: mock 回放时钟回退, 已复位运行时状态")
-            self._last_mock_now_ms = now_ms
+            runtime.last_mock_now_ms = now_ms
         self._positions.mark_tick_result(
-            requested=enabled_symbols,
+            requested=enabled_symbols - skipped_delayed_hk,
             succeeded=set(quotes.keys()),
             ts_ms=now_ms,
         )
@@ -3060,19 +3092,19 @@ class TSignalPoller:
         for sym, raw in quotes.items():
             now_price = _safe_float(raw.get("now"))
             volume = _safe_float(raw.get("volume"))
-            if now_price is not None and not self._evaluator._is_premarket(now_ms):
-                self._intraday.append(sym, now_ms, now_price, volume, persist=(source == "real"))
+            if now_price is not None and not runtime.evaluator._is_premarket(now_ms):
+                runtime.intraday.append(sym, now_ms, now_price, volume, persist=(source == "real"))
 
         # mock 链路跳过语境修正层 (regime/时段/买卖流为真实微观结构设计,
         # 对合成随机游走只有噪声抑制效果; 阈值处单策略 60 分可直接过共振线)
         self._sync_daily_repo()
-        signals = self._evaluator.evaluate(quotes, cfg, now_ms, context=(source == "real"))
+        signals = runtime.evaluator.evaluate(quotes, cfg, now_ms, context=(source == "real"))
         # mock 链路：虚拟行情产生的信号打 source 标记（落库/推送均可区分）
         if source != "real":
             for s in signals:
                 s.source = source
         # 共振打分 + 边沿闸门过滤 + 落盘 + 计数 + 胜率登记
-        accepted = self._score_and_gate(signals, cfg, now_ms=now_ms)
+        accepted = self._score_and_gate(signals, cfg, now_ms=now_ms, source=source)
 
         # 今日计数
         self._count_signals(len(accepted))
@@ -3090,6 +3122,7 @@ class TSignalPoller:
         signals: list[TSignal],
         cfg: dict[str, Any],
         now_ms: int | None = None,
+        source: str = "real",
     ) -> list[TSignal]:
         """共振打分 + 边沿触发的推送闸门。
 
@@ -3172,13 +3205,18 @@ class TSignalPoller:
         # 买卖两向互不设防 — 震荡行情会几分钟内买卖来回打脸, 高频信号
         # 也覆盖不了做 T 成本, 在闸门前按标的维度再过滤一层
         now_t = ref_ms / 1000.0
+        runtime = self._runtime(source)
+        gate = runtime.gate
+        last_symbol_fire = runtime.last_symbol_fire
+        symbol_day_budget = runtime.symbol_day_budget
+        last_side_signal = runtime.last_side_signal
         # 已在闸门 active 里的 key 是「条件持续/恶化升级」的重报, 不算打脸,
         # 跳过间隔检查 (升级本身有档位门槛, 自限频); 只挡新条件的翻转
-        active_keys = set(self._gate.snapshot()["active"].keys())
+        active_keys = set(gate.snapshot()["active"].keys())
         # 预算计数带日期前缀, 顺手清理过期日, 避免长期运行内存缓慢增长
-        for bkey in list(self._symbol_day_budget):
+        for bkey in list(symbol_day_budget):
             if not bkey.startswith(day):
-                self._symbol_day_budget.pop(bkey, None)
+                symbol_day_budget.pop(bkey, None)
         gated: list[TSignal] = []
         for s in aggregated:
             scfg = scfg_for(s.symbol)
@@ -3187,7 +3225,7 @@ class TSignalPoller:
             key = (s.symbol, s.kind, s.side)
             # 同/反向波段滞回: 同向需再顺向走出一个波段; 反向需顺新方向
             # 走出足够幅度, 或新信号分数明显更高; 同一轮/跨日不约束。
-            last_sig = self._last_side_signal.get(s.symbol)
+            last_sig = last_side_signal.get(s.symbol)
             if (
                 last_sig is not None
                 and last_sig.side in ("buy", "sell")
@@ -3197,7 +3235,9 @@ class TSignalPoller:
             ):
                 move_pct = (s.price - last_sig.price) / last_sig.price * 100.0
                 if last_sig.side != s.side:
-                    reverse_pct = min(REVERSE_FLIP_MIN_PCT, self._swing_min_pct(s.symbol))
+                    reverse_pct = min(
+                        REVERSE_FLIP_MIN_PCT, self._swing_min_pct(s.symbol, runtime.evaluator)
+                    )
                     favorable = (
                         (s.side == "sell" and move_pct >= reverse_pct)
                         or (s.side == "buy" and move_pct <= -reverse_pct)
@@ -3205,7 +3245,7 @@ class TSignalPoller:
                     if not favorable and s.score < last_sig.score + REVERSE_FLIP_SCORE_MARGIN:
                         continue
                 else:
-                    swing_pct = self._swing_min_pct(s.symbol)
+                    swing_pct = self._swing_min_pct(s.symbol, runtime.evaluator)
                     favorable = (
                         (s.side == "sell" and move_pct >= swing_pct)
                         or (s.side == "buy" and move_pct <= -swing_pct)
@@ -3213,11 +3253,11 @@ class TSignalPoller:
                     if not favorable:
                         continue
             if min_interval > 0 and key not in active_keys:
-                last = self._last_symbol_fire.get(s.symbol)
+                last = last_symbol_fire.get(s.symbol)
                 # 虚拟时间回退到上一轮更早时刻时不视为冷却中 (跨日/重放)
                 if last is not None and now_t >= last and now_t - last < min_interval:
                     continue
-            if budget > 0 and self._symbol_day_budget.get(f"{day}|{s.symbol}", 0) >= budget:
+            if budget > 0 and symbol_day_budget.get(f"{day}|{s.symbol}", 0) >= budget:
                 continue
             gated.append(s)
 
@@ -3227,8 +3267,8 @@ class TSignalPoller:
             (s.symbol, s.kind, s.side) for s in aggregated
         }
         accepted: list[TSignal] = []
-        snapshot = self._gate.snapshot()
-        self._pending_rollback = (snapshot, 0)
+        snapshot = gate.snapshot()
+        self._pending_rollback = (runtime, snapshot, 0)
         for s in gated:
             scfg = scfg_for(s.symbol)
             cooldown = int(scfg.get("cooldown_seconds", 60))
@@ -3240,24 +3280,26 @@ class TSignalPoller:
                 level = int(abs(s.change_pct) / threshold)
             else:
                 level = s.gate_level
-            if self._gate.feed(key, True, level=level, now=now_t, min_refire_sec=cooldown, day=day):
+            if gate.feed(key, True, level=level, now=now_t, min_refire_sec=cooldown, day=day):
                 accepted.append(s)
                 if s.side in ("buy", "sell"):
-                    self._last_side_signal[s.symbol] = s
-                self._last_symbol_fire[s.symbol] = now_t
-                self._symbol_day_budget[f"{day}|{s.symbol}"] = (
-                    self._symbol_day_budget.get(f"{day}|{s.symbol}", 0) + 1
+                    last_side_signal[s.symbol] = s
+                last_symbol_fire[s.symbol] = now_t
+                symbol_day_budget[f"{day}|{s.symbol}"] = (
+                    symbol_day_budget.get(f"{day}|{s.symbol}", 0) + 1
                 )
                 self._store.append(s)
                 self._outcomes.track(s.to_dict())
         # 本轮未出现的 (symbol, kind, side) 视为条件解除 → 静默复位
-        self._gate.sweep(seen)
-        self._pending_rollback = (snapshot, list(accepted)) if accepted else None
+        gate.sweep(seen)
+        self._pending_rollback = (runtime, snapshot, list(accepted)) if accepted else None
         return accepted
 
-    def _swing_min_pct(self, symbol: str) -> float:
+    def _swing_min_pct(
+        self, symbol: str, evaluator: SignalEvaluator | None = None
+    ) -> float:
         """同向波段阈值: 0.8×近20分钟平均振幅, 限制在 [floor, cap], 缺数据回退固定值。"""
-        bars = self._evaluator._bars(symbol)
+        bars = (evaluator or self._evaluator)._bars(symbol)
         if len(bars) >= 3:
             rngs: list[float] = []
             for b in bars[-20:]:
@@ -3297,22 +3339,22 @@ class TSignalPoller:
         pending = self._pending_rollback
         if pending is None:
             return
-        snapshot, accepted = pending
+        runtime, snapshot, accepted = pending
         if not accepted:
             return
-        self._gate.restore(snapshot)
+        runtime.gate.restore(snapshot)
         # 跨方向间隔 + 日预算也要同步撤销: 否则回滚后的重试会被
         # 刚登记的 last_symbol_fire 挡住 min_interval 秒, 等于白回滚
         for s in accepted:
-            if self._last_symbol_fire.get(s.symbol) is not None:
-                self._last_symbol_fire.pop(s.symbol, None)
+            if runtime.last_symbol_fire.get(s.symbol) is not None:
+                runtime.last_symbol_fire.pop(s.symbol, None)
             # 回滚日期与放行时同一口径 (虚拟时间交易的预算 key 不能按挂钟回滚)
             day = datetime.fromtimestamp(s.ts_ms / 1000).strftime("%Y-%m-%d")
             bkey = f"{day}|{s.symbol}"
-            if bkey in self._symbol_day_budget:
-                self._symbol_day_budget[bkey] -= 1
-                if self._symbol_day_budget[bkey] <= 0:
-                    self._symbol_day_budget.pop(bkey, None)
+            if bkey in runtime.symbol_day_budget:
+                runtime.symbol_day_budget[bkey] -= 1
+                if runtime.symbol_day_budget[bkey] <= 0:
+                    runtime.symbol_day_budget.pop(bkey, None)
         self._pending_rollback = None
         logger.warning(
             "t-signal: 飞书推送失败, 已回滚闸门快照 (%d 条信号), 下一轮条件仍成立时将重推",

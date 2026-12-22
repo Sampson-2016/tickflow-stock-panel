@@ -406,6 +406,28 @@ class TestScoreAndGate:
         assert poller._score_and_gate([again], cfg, now_ms=t0 + 60_000) == []
         assert key in poller._gate.snapshot()["active"]
 
+    def test_mock_runtime_does_not_block_real_same_day_signal(
+        self, fresh_module, monkeypatch
+    ):
+        """mock 回放耗尽日预算/置位闸门后，同日 real 信号仍应独立放行。"""
+        mod, poller = self._poller(fresh_module, monkeypatch)
+        cfg = {
+            **mod.load_config(),
+            "cooldown_seconds": 0,
+            "min_symbol_interval_sec": 180,
+            "max_daily_signals_per_symbol": 1,
+            "symbol_overrides": {},
+        }
+        t0 = int(datetime(2026, 12, 22, 10, 50, 0).timestamp() * 1000)
+        mock_sig = _sig(mod, kind="grid", side="buy", score=80.0, ts_ms=t0, source="mock")
+        assert len(poller._score_and_gate([mock_sig], cfg, now_ms=t0, source="mock")) == 1
+        # 同日 60s 后 real 同标的: 既在 mock 的最小间隔内, mock 日预算也已耗尽
+        real_sig = _sig(mod, kind="grid", side="buy", score=80.0, ts_ms=t0 + 60_000)
+        accepted = poller._score_and_gate([real_sig], cfg, now_ms=t0 + 60_000, source="real")
+        assert len(accepted) == 1
+        assert poller._mock.symbol_day_budget["2026-12-22|600519.SH"] == 1
+        assert poller._real.symbol_day_budget["2026-12-22|600519.SH"] == 1
+
 
 # ── OutcomeTracker: 前向收益标注 + 胜率降权 ──────────────────
 
@@ -668,17 +690,17 @@ class TestPushRollback:
 
         # 第一轮触发 (闸门置位, pending_rollback 待推送)
         poller.on_realtime_df(_df(-3.6), source="mock")
-        gate_before = poller._gate.snapshot()
+        gate_before = poller._mock.gate.snapshot()
         assert ("600519.SH", "price_change", "buy") in gate_before["active"] or \
                ("600519.SH", "price_change", "sell") in gate_before["active"]
         # 模拟推送失败回调
         poller._on_push_fail([])
-        gate_after = poller._gate.snapshot()
+        gate_after = poller._mock.gate.snapshot()
         assert gate_after["active"] == {}  # 快照回滚 → 闸门复位
         # 第二轮同条件 → 重新 fire
         poller.on_realtime_df(_df(-3.6), source="mock")
         # on_realtime_df 不返回值, 用 gate 状态确认已重新放行
-        snap = poller._gate.snapshot()
+        snap = poller._mock.gate.snapshot()
         assert len(snap["active"]) == 1
 
     def test_push_fail_noop_without_pending(self, fresh_module):
@@ -854,14 +876,40 @@ class TestMockCleanup:
             return pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA)
 
         poller.on_realtime_df(_df(), source="mock")
-        assert len(poller._gate.snapshot()["active"]) == 1
+        assert len(poller._mock.gate.snapshot()["active"]) == 1
         # 清空 mock 测试数据 → 闸门复位 + mock 信号清除
         cleaned = poller.clear_mock_test_data()
         assert cleaned["signals"] >= 1
-        assert poller._gate.snapshot()["active"] == {}
+        assert poller._mock.gate.snapshot()["active"] == {}
         # 同日重跑 → 条件成立再次 fire
         poller.on_realtime_df(_df(), source="mock")
-        assert len(poller._gate.snapshot()["active"]) == 1
+        assert len(poller._mock.gate.snapshot()["active"]) == 1
+
+    def test_clear_mock_preserves_real_runtime_state(self, fresh_module, monkeypatch):
+        """清空 mock 只复位 mock 运行态, 不影响 real 闸门/预算/分钟 bar。"""
+        mod = fresh_module
+        mod.save_config({"cooldown_seconds": 0, "strategies": ["price_change"]})
+        poller = mod.TSignalPoller()
+        cfg = {
+            **mod.load_config(),
+            "cooldown_seconds": 0,
+            "min_symbol_interval_sec": 180,
+            "max_daily_signals_per_symbol": 1,
+            "symbol_overrides": {},
+        }
+        t0 = int(datetime(2026, 12, 22, 10, 0, 0).timestamp() * 1000)
+        real_sig = _sig(mod, kind="price_change", side="buy", score=80.0, ts_ms=t0)
+        assert len(poller._score_and_gate([real_sig], cfg, now_ms=t0, source="real")) == 1
+        poller._real.intraday.append("600519.SH", t0, 10.0, 1000.0)
+        poller._mock.intraday.append("600519.SH", t0, 99.0, 1000.0)
+        cleaned = poller.clear_mock_test_data()
+        assert cleaned["memory_bars"] == 1
+        assert len(poller._real.intraday.list_today("600519.SH")) == 1
+        assert poller._real.symbol_day_budget["2026-12-22|600519.SH"] == 1
+        assert len(poller._real.gate.snapshot()["active"]) == 1
+        assert poller._mock.intraday.list_today("600519.SH") == []
+        assert poller._mock.symbol_day_budget == {}
+        assert poller._mock.gate.snapshot()["active"] == {}
 
     def test_clear_mock_purges_signals_file(self, fresh_module, monkeypatch):
         """t_signals.jsonl 中的 mock 记录被物理删除, real 记录保留。"""
@@ -2069,10 +2117,10 @@ class TestStrategyOptimizations:
         monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: ["02513.HK"])
         future = int(datetime(2026, 12, 21, 15, 0).timestamp() * 1000)
         earlier = int(datetime(2026, 12, 18, 10, 0).timestamp() * 1000)
-        poller._last_mock_now_ms = future
-        poller._last_symbol_fire["02513.HK"] = future / 1000.0
-        poller._gate.feed(("02513.HK", "grid", "sell"), True, level=3,
-                          now=future / 1000.0, day="2026-12-21")
+        poller._mock.last_mock_now_ms = future
+        poller._mock.last_symbol_fire["02513.HK"] = future / 1000.0
+        poller._mock.gate.feed(("02513.HK", "grid", "sell"), True, level=3,
+                               now=future / 1000.0, day="2026-12-21")
         row = {
             "symbol": "02513.HK", "name": "智谱", "asset_type": "stock",
             "last_price": 10.0, "open": 10.0, "prev_close": 10.0,
@@ -2083,9 +2131,9 @@ class TestStrategyOptimizations:
             "source": "mock", "ts_ms": earlier, "trade_date": datetime(2026, 12, 18).date(),
         }
         poller.on_realtime_df(pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA), source="mock")
-        assert poller._last_mock_now_ms == earlier
-        assert poller._last_symbol_fire == {}
-        assert poller._gate.snapshot()["active"] == {}
+        assert poller._mock.last_mock_now_ms == earlier
+        assert poller._mock.last_symbol_fire == {}
+        assert poller._mock.gate.snapshot()["active"] == {}
 
     def test_pushworthy_only_high_score_or_resonance(self, fresh_module):
         mod = fresh_module
