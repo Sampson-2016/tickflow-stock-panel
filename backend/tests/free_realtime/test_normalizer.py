@@ -89,6 +89,11 @@ class TestNormalizeSina:
         assert row["trade_date"] is not None
         assert row["ts_ms"] is not None
 
+    def test_skip_zero_price_auction_row(self):
+        """新浪盘前集合竞价 last=0 的行不应落库。"""
+        zero = _SINA_SAMPLE.replace(",10.450,10.600,10.300,", ",0.000,0.000,0.000,", 1)
+        assert normalize_sina(zero).is_empty()
+
     def test_empty_input(self):
         assert normalize_sina("").is_empty()
 
@@ -116,13 +121,38 @@ class TestNormalizeSina:
 
 # ── 腾讯样本 ────────────────────────────────────────────────
 # 46 字段，浦发银行 600000.SH
-_TENCENT_SAMPLE = (
-    'v_sh600000="1~浦发银行~600000~10.450~10.400~10.500~10.600~10.300~'
-    '10.450~10.460~123456~108000000~'
-    '200~10.450~300~10.440~400~10.430~500~10.420~600~10.410~'
-    '700~10.470~800~10.480~900~10.490~1000~10.500~1100~10.510~'
-    '20240102~15:00:00~0~0~0~0~0~0~0~0~0~0~0~20240102150000~";'
-)
+def _tencent_sample(
+    last: str = "10.450",
+    volume: str = "123456",
+    high: str = "10.600",
+    low: str = "10.300",
+    amount_wan: str = "12900",
+) -> str:
+    # 88 字段 A 股响应（与腾讯 qt.gtimg.cn 实测布局一致）
+    f = ["0"] * 88
+    f[0] = "51"
+    f[1] = "浦发银行"
+    f[2] = "600000"
+    f[3], f[4], f[5] = last, "10.400", "10.500"
+    f[6], f[7], f[8] = volume, "0", "0"
+    bids = [("10.450", "200"), ("10.440", "300"), ("10.430", "400"), ("10.420", "500"), ("10.410", "600")]
+    asks = [("10.460", "700"), ("10.470", "800"), ("10.480", "900"), ("10.490", "1000"), ("10.500", "1100")]
+    for i, (price, vol) in enumerate(bids):
+        f[9 + i * 2] = price
+        f[10 + i * 2] = vol
+    for i, (price, vol) in enumerate(asks):
+        f[19 + i * 2] = price
+        f[20 + i * 2] = vol
+    f[30] = "20240102150000"
+    f[31], f[32] = "0.050", "0.48"
+    f[33], f[34] = high, low
+    f[35] = f"{last}/{volume}/129000000"
+    f[36], f[37] = volume, amount_wan
+    f[57] = amount_wan
+    return 'v_sh600000="' + "~".join(f) + '";'
+
+
+_TENCENT_SAMPLE = _tencent_sample()
 
 
 class TestNormalizeTencent:
@@ -148,8 +178,29 @@ class TestNormalizeTencent:
         """腾讯买卖量已是"手"。买1量=200手, 卖1量=700手。"""
         df = normalize_tencent(_TENCENT_SAMPLE)
         row = df.row(0, named=True)
+        assert row["bid1_price"] == pytest.approx(10.45)
+        assert row["ask1_price"] == pytest.approx(10.46)
         assert row["bid1_volume"] == pytest.approx(200.0)
         assert row["ask1_volume"] == pytest.approx(700.0)
+
+    def test_amount_wan_to_yuan(self):
+        """P0: 腾讯成交额字段在索引 37，单位万元，需 *10000 转元。"""
+        df = normalize_tencent(_TENCENT_SAMPLE)
+        row = df.row(0, named=True)
+        assert row["amount"] == pytest.approx(129_000_000.0)
+
+    def test_time_field_parsed(self):
+        """时间字段在索引 30（不是 45）。"""
+        df = normalize_tencent(_TENCENT_SAMPLE)
+        assert df.row(0, named=True)["ts_ms"] is not None
+
+    def test_short_payload_ignored(self):
+        short = 'v_sh600000="1~浦发银行~600000~10.45~10.40";'
+        assert normalize_tencent(short).is_empty()
+
+    def test_zero_last_price_row_ignored(self):
+        zero = _tencent_sample(last="0.000", volume="0", high="0.000", low="0.000", amount_wan="0")
+        assert normalize_tencent(zero).is_empty()
 
     def test_change_pct_decimal(self):
         """P0: change_pct 小数制。"""

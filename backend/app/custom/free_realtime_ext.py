@@ -129,6 +129,18 @@ def _mock_replay_day() -> date | None:
     return _parse_date_param(cfg.get("replay_date"))
 
 
+def _prefer_realtime_hk_source(sym: str, df: Any, kind: str) -> Any:
+    """港股实时分时优先只用新浪：腾讯港股免费源约滞后 15 分钟，与新浪混写会锯齿。"""
+    if kind != "real" or not sym.upper().endswith(".HK"):
+        return df
+    if df is None or df.is_empty() or "source" not in df.columns:
+        return df
+    import polars as pl
+
+    sina = df.filter(pl.col("source") == "sina")
+    return sina if not sina.is_empty() else df
+
+
 @router.get("/intraday/{symbol}")
 def get_intraday(symbol: str, kind: str = "real", days: int = 1, date: str | None = None) -> dict:
     """单标的当日内分时数据（默认 kind=real，测试页可传 kind=mock）。
@@ -158,6 +170,7 @@ def get_intraday(symbol: str, kind: str = "real", days: int = 1, date: str | Non
                 want = latest
                 df = scheduler.store().list_day(sym, want, kind=kind)
         effective_date = str(want)
+    df = _prefer_realtime_hk_source(sym, df, kind)
     resp = {
         "symbol": sym,
         "count": df.height,
@@ -208,7 +221,7 @@ def get_intraday_batch(symbols: str, kind: str = "real") -> dict:
     day = (_mock_replay_day() if kind == "mock" else None) or datetime.now(CN_TZ).date()
     data: dict[str, list[dict]] = {}
     for sym in syms:
-        df = scheduler.store().list_day(sym, day, kind=kind)
+        df = _prefer_realtime_hk_source(sym, scheduler.store().list_day(sym, day, kind=kind), kind)
         data[sym] = df.to_dicts() if not df.is_empty() else []
     return {"kind": kind, "data": data}
 

@@ -222,6 +222,8 @@ def normalize_sina(raw_text: str, source: str = "sina") -> pl.DataFrame:
         open_p = _to_float(f[_SINA_OPEN])
         prev_close = _to_float(f[_SINA_PREV_CLOSE])
         last = _to_float(f[_SINA_LAST])
+        if last is None or last <= 0:
+            continue
         high = _to_float(f[_SINA_HIGH])
         low = _to_float(f[_SINA_LOW])
         bid1_price = _to_float(f[_SINA_BID1_PRICE])
@@ -265,25 +267,28 @@ def normalize_sina(raw_text: str, source: str = "sina") -> pl.DataFrame:
 
 
 # ── 腾讯 normalizer ─────────────────────────────────────────────
-# v_sh600000="1~名称~代码~最新~昨收~今开~最高~最低~买1价~卖1价~成交量(手)~成交额~
-#   买1量~买1价~买2量~买2价~...~买5量~买5价~卖1量~卖1价~...~卖5量~卖5价~时间戳~...";
+# 腾讯 A 股 v_sh600000="市场~名称~代码~最新~昨收~今开~成交量(手)~外盘~内盘~
+#   买1价~买1量~买2价~买2量~...~买5价~买5量~卖1价~卖1量~...~卖5价~卖5量~
+#   时间戳~涨跌~涨跌幅~最高~最低~价格/成交量(手)/成交额(元)~成交量(手)~成交额(万元)~...";
+# 注意：索引 6 是成交量、9/19 是买1/卖1价、30 是时间、33/34 是最高/最低、37 是成交额(万元)。
 _TENCENT_RE = re.compile(r'v_(\w{2,10})="([^"]*)"')
 
-# 腾讯字段索引
+# 腾讯字段索引（实测 88 字段 A 股响应）
 _TENCENT_NAME = 1
 _TENCENT_CODE = 2
 _TENCENT_LAST = 3
 _TENCENT_PREV_CLOSE = 4
 _TENCENT_OPEN = 5
-_TENCENT_HIGH = 6
-_TENCENT_LOW = 7
-_TENCENT_BID1_PRICE = 8
-_TENCENT_ASK1_PRICE = 9
-_TENCENT_VOLUME = 10       # 手
-_TENCENT_AMOUNT = 11
-_TENCENT_BID1_VOLUME = 12  # 手（买1量）
-_TENCENT_ASK1_VOLUME = 22  # 手（卖1量，在五档买盘之后）
-_TENCENT_TIME = 45         # "20240102150000"（位置不固定，45 为常见值）
+_TENCENT_VOLUME = 6             # 手
+_TENCENT_BID1_PRICE = 9
+_TENCENT_BID1_VOLUME = 10       # 手（买1量）
+_TENCENT_ASK1_PRICE = 19
+_TENCENT_ASK1_VOLUME = 20       # 手（卖1量，在五档买盘之后）
+_TENCENT_TIME = 30              # "20240102150000"
+_TENCENT_HIGH = 33
+_TENCENT_LOW = 34
+_TENCENT_TURNOVER_RAW = 35      # "最新/成交量(手)/成交额(元)"
+_TENCENT_AMOUNT_WAN = 37        # 成交额（万元）
 
 
 def normalize_tencent_hk(key: str, payload: str, source: str = "tencent") -> pl.DataFrame:
@@ -346,11 +351,13 @@ def normalize_tencent(raw_text: str, source: str = "tencent") -> pl.DataFrame:
                 rows.append(hk_df.row(0, named=True))
             continue
         f = payload.split("~")
-        if len(f) < 11:
+        if len(f) <= _TENCENT_LOW:
             continue
         symbol = tencent_key_to_symbol(key)
         name = f[_TENCENT_NAME]
         last = _to_float(f[_TENCENT_LAST])
+        if last is None or last <= 0:
+            continue
         prev_close = _to_float(f[_TENCENT_PREV_CLOSE])
         open_p = _to_float(f[_TENCENT_OPEN])
         high = _to_float(f[_TENCENT_HIGH])
@@ -358,7 +365,15 @@ def normalize_tencent(raw_text: str, source: str = "tencent") -> pl.DataFrame:
         bid1_price = _to_float(f[_TENCENT_BID1_PRICE])
         ask1_price = _to_float(f[_TENCENT_ASK1_PRICE])
         volume = _to_float(f[_TENCENT_VOLUME])          # 手
-        amount = _to_float(f[_TENCENT_AMOUNT])
+        amount = None
+        if len(f) > _TENCENT_AMOUNT_WAN:
+            amount_wan = _to_float(f[_TENCENT_AMOUNT_WAN])
+            if amount_wan is not None:
+                amount = amount_wan * 10000
+        if amount is None and len(f) > _TENCENT_TURNOVER_RAW:
+            parts = f[_TENCENT_TURNOVER_RAW].split("/")
+            if len(parts) >= 3:
+                amount = _to_float(parts[2])
         bid1_vol = _to_float(f[_TENCENT_BID1_VOLUME]) if len(f) > _TENCENT_BID1_VOLUME else None
         ask1_vol = _to_float(f[_TENCENT_ASK1_VOLUME]) if len(f) > _TENCENT_ASK1_VOLUME else None
         time_str = f[_TENCENT_TIME] if len(f) > _TENCENT_TIME else ""

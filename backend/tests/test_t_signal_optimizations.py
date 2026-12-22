@@ -728,6 +728,29 @@ class TestStatsEndpoint:
         body_all = client.get("/api/custom/t-signal/recent").json()
         assert body_all["count"] == 2
 
+    def test_recent_filters_by_source(self, fresh_module):
+        """?source=real|mock 隔离真实与测试页 mock 信号。"""
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        mod = fresh_module
+        app = FastAPI()
+        app.include_router(mod.router)
+        client = TestClient(app)
+        store = mod.POLLER.signal_store()
+        store.append(mod.TSignal(kind="price_change", symbol="600519.SH", name="X",
+                                 ts_ms=1000, price=10.0, prev_close=9.5, change_pct=5.0,
+                                 detail="real-one", severity="high", source="real"))
+        store.append(mod.TSignal(kind="price_change", symbol="600519.SH", name="X",
+                                 ts_ms=2000, price=20.0, prev_close=19.0, change_pct=5.0,
+                                 detail="mock-one", severity="high", source="mock"))
+        body_real = client.get("/api/custom/t-signal/recent?source=real").json()
+        assert body_real["count"] == 1 and body_real["items"][0]["detail"] == "real-one"
+        body_mock = client.get("/api/custom/t-signal/recent?source=mock").json()
+        assert body_mock["count"] == 1 and body_mock["items"][0]["detail"] == "mock-one"
+        body_all = client.get("/api/custom/t-signal/recent").json()
+        assert body_all["count"] == 2
+
     def test_recent_today_uses_mock_replay_session_day(self, fresh_module, monkeypatch):
         """mock 回放 18 号时 ?today=1 按回放交易日过滤, 不按挂钟今天。"""
         from fastapi import FastAPI

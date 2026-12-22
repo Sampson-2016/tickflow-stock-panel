@@ -153,10 +153,13 @@ class TestClearStorage:
         resp = client.post("/api/free-realtime/test/clear?kind=bad")
         assert resp.status_code == 400
 
-    def test_clear_real_returns_int(self, client):
+    def test_clear_real_returns_int(self, client, monkeypatch):
+        from app.services.free_realtime.scheduler import FreeRealtimeScheduler
+        store = FreeRealtimeScheduler.get_instance().store()
+        monkeypatch.setattr(store, "clear_kind", lambda kind: 3 if kind == "real" else 0)
         resp = client.post("/api/free-realtime/test/clear?kind=real")
         assert resp.status_code == 200
-        assert "removed" in resp.json()
+        assert resp.json()["removed"] == 3
 
 
 class TestMockReset:
@@ -280,6 +283,59 @@ class TestIntradayApi:
             # 显式查今日不混入回放日内存行
             today_resp = client.get("/api/free-realtime/intraday/02513.HK?kind=mock&date=2026-12-21")
             assert today_resp.json()["count"] == 0
+        finally:
+            scheduler._store = saved_store
+
+    def test_real_hk_intraday_prefers_sina_over_delayed_tencent(self, client, tmp_path):
+        """港股实时分时剔除滞后的腾讯行，避免与新浪实时价交替形成锯齿。"""
+        from datetime import datetime
+
+        import polars as pl
+
+        from app.data_providers.free_realtime.schemas import (
+            FREE_REALTIME_COLUMNS,
+            FREE_REALTIME_SCHEMA,
+        )
+        from app.markets import CN_TZ
+        from app.services.free_realtime.scheduler import FreeRealtimeScheduler
+        from app.services.free_realtime.store import RealtimeStore
+
+        scheduler = FreeRealtimeScheduler.get_instance()
+        saved_store = scheduler._store
+        scheduler._store = RealtimeStore(tmp_path)
+        try:
+            store = scheduler.store()
+            day = datetime.now(CN_TZ).date()
+
+            def _row(price: float, source: str, minute: int) -> dict:
+                ts_ms = int(datetime(day.year, day.month, day.day, 9, minute, tzinfo=CN_TZ).timestamp() * 1000)
+                return {
+                    "symbol": "02513.HK", "name": "智谱", "asset_type": "stock",
+                    "last_price": price, "open": 545.0, "prev_close": 565.0,
+                    "high": max(545.0, price), "low": min(545.0, price), "change_pct": 0.0,
+                    "volume": 100.0, "amount": price * 100.0,
+                    "bid1_price": price, "ask1_price": price,
+                    "bid1_volume": 10.0, "ask1_volume": 10.0,
+                    "source": source, "ts_ms": ts_ms, "trade_date": day,
+                }
+
+            df = pl.DataFrame(
+                [_row(542.0, "sina", 31), _row(530.0, "tencent", 32)],
+                schema=FREE_REALTIME_SCHEMA,
+            ).select(FREE_REALTIME_COLUMNS)
+            store.append(df, kind="real", defer=True)
+
+            resp = client.get("/api/free-realtime/intraday/02513.HK?kind=real")
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["count"] == 1
+            assert data["rows"][0]["source"] == "sina"
+
+            batch = client.get("/api/free-realtime/intraday-batch?symbols=02513.HK&kind=real")
+            assert batch.status_code == 200
+            rows = batch.json()["data"]["02513.HK"]
+            assert len(rows) == 1
+            assert rows[0]["source"] == "sina"
         finally:
             scheduler._store = saved_store
 

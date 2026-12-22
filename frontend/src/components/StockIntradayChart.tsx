@@ -140,7 +140,19 @@ export function StockIntradayChart({
   // tick 路径下：把 RealtimeStore tick 聚合成分钟K行（与后端同分钟去重口径一致）。
   // 注意：useMemo 必须在组件顶层调用，不能放在 `if (useTickPath)` 块内（违反 Hooks 规则），
   // 否则条件切换时 React hook 调用顺序错乱，会导致 tickRows 不更新或走错分支。
-  const ticks = (tickQ.data?.rows ?? []) as Array<Record<string, unknown>>
+  const ticks = useMemo(() => {
+    const rows = (tickQ.data?.rows ?? []) as Array<Record<string, unknown>>
+    // A 股 9:15-9:24 集合竞价虚拟匹配价在免费源偶尔出现瞬时极端跳变，
+    // 真实分时从 09:25 最终竞价价开始展示；mock 保留完整回放时间轴。
+    if (intradayKind !== 'real' || !/\.(SH|SZ|BJ)$/i.test(symbol)) return rows
+    return rows.filter((t) => {
+      const tsMs = Number(t.ts_ms ?? 0)
+      if (!(tsMs > 0)) return true
+      const d = new Date(tsMs)
+      const minutes = ((d.getUTCHours() + 8) % 24) * 60 + d.getUTCMinutes()
+      return minutes < 9 * 60 + 15 || minutes >= 9 * 60 + 25
+    })
+  }, [tickQ.data, intradayKind, symbol])
   const tickRows = useMemo(
     () => aggregateTicksToMinuteRows(ticks),
     [ticks],

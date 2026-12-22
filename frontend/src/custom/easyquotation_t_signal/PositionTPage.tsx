@@ -37,7 +37,7 @@ const QK = ['t-signal'] as const
 const statusKey = () => [...QK, 'status'] as const
 const configKey = () => [...QK, 'config'] as const
 const positionsKey = () => [...QK, 'positions'] as const
-const signalsKey = () => [...QK, 'signals', 'recent'] as const
+const signalsKey = (source: 'real' | 'mock') => [...QK, 'signals', 'recent', source] as const
 const dailyRegimeKey = (symbol: string) => [...QK, 'daily-regime', symbol] as const
 
 function dailyRegimeTone(regime?: string) {
@@ -792,10 +792,10 @@ export function PositionTPage() {
   // 分时图轮询节奏：跟随免费实时行情调度器/测试页循环（与超买超卖页同口径），
   // 不再用 t-signal 全局轮询状态做门控
   const intradayRefetchMs = useFreeRealtimeIntradayRefetchMs()
-  // 今日信号列表（全部标的，real/mock 都含；today=1 由服务端按行情交易日过滤，省流量）
+  // 今日信号列表（按当前 real/mock 数据源隔离；today=1 由服务端按行情交易日过滤，省流量）
   const signalsQ = useQuery({
-    queryKey: signalsKey(),
-    queryFn: () => tSignalApi.recent(300, undefined, true),
+    queryKey: signalsKey(activeSource),
+    queryFn: () => tSignalApi.recent(300, undefined, true, activeSource),
     refetchInterval: intradayRefetchMs || 8000,
   })
   // 策略胜率统计（近 5 天，+15 分钟方向命中口径；60s 轮询一次即可）

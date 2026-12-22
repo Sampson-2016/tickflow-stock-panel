@@ -3435,10 +3435,11 @@ export const api = {  health: () => request<{ status: string; version: string; m
         body: JSON.stringify(override),
       },
     ),
-  tSignalRecent: (limit = 50, symbol?: string, todayOnly = false) => {
+  tSignalRecent: (limit = 50, symbol?: string, todayOnly = false, source?: 'real' | 'mock') => {
     const params = new URLSearchParams({ limit: String(limit) })
     if (symbol) params.set('symbol', symbol)
     if (todayOnly) params.set('today', '1')
+    if (source) params.set('source', source)
     return request<{
       items: Array<{
         kind:

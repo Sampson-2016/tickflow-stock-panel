@@ -3422,15 +3422,24 @@ def _signal_session_day() -> str:
 
 
 @router.get("/recent")
-def get_recent(limit: int = 50, symbol: str | None = None, today: int = 0) -> dict[str, Any]:
-    """最近 N 条信号, 时间倒序。可选 ?symbol= 过滤单票, ?today=1 仅当日。
+def get_recent(
+    limit: int = 50,
+    symbol: str | None = None,
+    today: int = 0,
+    source: str | None = None,
+) -> dict[str, Any]:
+    """最近 N 条信号, 时间倒序。可选 ?symbol= 过滤单票, ?today=1 仅当日, ?source=real|mock。
 
     前端按当日轮询展示, 传 today=1 可把过滤下推到服务端, 省去拉全量历史。
+    source 用于隔离真实行情与测试页 mock 回放信号, 避免 mock 信号价格叠加到真实分时图。
     """
     items = POLLER.signal_store().list_recent(min(limit, 500))
     if symbol:
         sym = symbol.strip().upper()
         items = [it for it in items if str(it.get("symbol") or "").upper() == sym]
+    if source:
+        src = source.strip().lower()
+        items = [it for it in items if str(it.get("source") or "real").lower() == src]
     if today:
         t = _signal_session_day()
         items = [it for it in items if _day_of_ts(int(it.get("ts_ms") or 0)) == t]
