@@ -2186,6 +2186,8 @@ class TestSymbolOverrides:
             mod.save_config({"symbol_overrides": {"588330.SH": {"strategies": ["nope"]}}})
         with pytest.raises(ValueError, match=r"symbol_overrides\[588330\.SH\]\.cooldown_seconds"):
             mod.save_config({"symbol_overrides": {"588330.SH": {"cooldown_seconds": 9999}}})
+        with pytest.raises(ValueError, match=r"symbol_overrides\[588330\.SH\]\.auto_push_to_feishu"):
+            mod.save_config({"symbol_overrides": {"588330.SH": {"auto_push_to_feishu": "no"}}})
 
     def test_evaluator_threshold_override_priority(self, fresh_module):
         mod = fresh_module
@@ -2297,6 +2299,79 @@ class TestSymbolOverrides:
         assert len(p2._score_and_gate(
             [_sig(mod, kind=mod.KIND_PRICE, side="sell", score=60, symbol="600519.SH", change_pct=-3.5)], cfg_budget,
         )) == 1
+
+    def test_auto_push_override_saved_and_validated(self, fresh_module):
+        mod = fresh_module
+        cfg = mod.save_config({
+            "auto_push_to_feishu": True,
+            "symbol_overrides": {
+                "588330.SH": {"auto_push_to_feishu": False},
+                "600519.SH": {"auto_push_to_feishu": True},
+            },
+        })
+        assert cfg["symbol_overrides"]["588330.SH"]["auto_push_to_feishu"] is False
+        loaded = mod.load_config()
+        assert loaded["symbol_overrides"]["600519.SH"]["auto_push_to_feishu"] is True
+        assert mod.resolve_symbol_config(loaded, "588330.SH")["auto_push_to_feishu"] is False
+        assert mod.resolve_symbol_config(loaded, "600519.SH")["auto_push_to_feishu"] is True
+        # 未覆盖标的跟随全局
+        assert mod.resolve_symbol_config(loaded, "000001.SZ")["auto_push_to_feishu"] is True
+
+    def test_select_push_signals_respects_per_symbol_toggle(self, fresh_module):
+        mod = fresh_module
+        poller = mod.TSignalPoller()
+        cfg = {
+            **mod.DEFAULT_CONFIG,
+            "auto_push_to_feishu": True,
+            "symbol_overrides": {
+                "588330.SH": {"auto_push_to_feishu": False},
+                "02513.HK": {"auto_push_to_feishu": True},
+            },
+        }
+        accepted = [
+            _sig(mod, symbol="588330.SH", score=90.0, source="real"),
+            _sig(mod, symbol="600519.SH", score=90.0, source="real"),
+        ]
+        pushed = poller._select_push_signals(accepted, cfg)
+        assert [s.symbol for s in pushed] == ["600519.SH"]
+
+        # 全局关闭 + 单票开启: 只有显式开启的标的推送 (单票覆盖全局)
+        cfg_off = {**cfg, "auto_push_to_feishu": False}
+        accepted2 = [
+            _sig(mod, symbol="02513.HK", score=90.0, source="real"),
+            _sig(mod, symbol="600519.SH", score=90.0, source="real"),
+        ]
+        pushed2 = poller._select_push_signals(accepted2, cfg_off)
+        assert [s.symbol for s in pushed2] == ["02513.HK"]
+
+        # 低分信号即使允许推送也不推送
+        low = [_sig(mod, symbol="600519.SH", score=10.0, source="real")]
+        assert poller._select_push_signals(low, cfg) == []
+
+    def test_auto_push_override_endpoint_roundtrip(self, fresh_module):
+        mod = fresh_module
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        app = FastAPI()
+        app.include_router(mod.router)
+        client = TestClient(app)
+
+        mod.POLLER.positions().add("588330.SH")
+        url = "/api/custom/t-signal/positions/588330.SH/config"
+        r = client.put(url, json={"auto_push_to_feishu": False})
+        assert r.status_code == 200
+        assert r.json()["symbol_overrides"]["588330.SH"]["auto_push_to_feishu"] is False
+
+        # 非 bool → 400, 原覆盖保持不变
+        r = client.put(url, json={"auto_push_to_feishu": "off"})
+        assert r.status_code == 400
+        assert mod.load_config()["symbol_overrides"]["588330.SH"]["auto_push_to_feishu"] is False
+
+        # 传 {} 清除覆盖 → 跟随全局
+        r = client.put(url, json={})
+        assert r.status_code == 200
+        assert "588330.SH" not in r.json()["symbol_overrides"]
 
     def test_position_config_endpoint(self, fresh_module):
         mod = fresh_module

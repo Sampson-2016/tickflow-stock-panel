@@ -991,6 +991,10 @@ class TestIntradayKlineStore:
 # ── 新增 API 路由 ─────────────────────────────────────────────
 
 
+def mod_loaded_order(mod) -> list[str]:
+    return [it["symbol"] for it in mod.PositionTStore().list_all()]
+
+
 class TestPositionRoutes:
     def _client(self, fresh_module):
         from fastapi import FastAPI
@@ -1049,6 +1053,40 @@ class TestPositionRoutes:
         client.post("/api/custom/t-signal/positions", json={"symbol": "300308.SZ"})
         r = client.put("/api/custom/t-signal/positions/300308.SZ", json={"enabled": "yes"})
         assert r.status_code == 400
+
+    def test_reorder_positions_persists(self, fresh_module):
+        client = self._client(fresh_module)
+        for sym in ("300308.SZ", "688498.SH", "02513.HK"):
+            assert client.post("/api/custom/t-signal/positions", json={"symbol": sym}).status_code == 200
+
+        r = client.post(
+            "/api/custom/t-signal/positions/reorder",
+            json={"symbols": ["02513.HK", "300308.SZ", "688498.SH"]},
+        )
+        assert r.status_code == 200
+        assert [it["symbol"] for it in r.json()["items"]] == ["02513.HK", "300308.SZ", "688498.SH"]
+        # list 接口返回持久化后的顺序；重新加载 store 仍保持
+        assert [it["symbol"] for it in client.get("/api/custom/t-signal/positions").json()["items"]] == [
+            "02513.HK", "300308.SZ", "688498.SH",
+        ]
+        assert mod_loaded_order(fresh_module) == ["02513.HK", "300308.SZ", "688498.SH"]
+
+        # 非法: 遗漏/重复/非数组 → 400, 原顺序不变
+        assert client.post(
+            "/api/custom/t-signal/positions/reorder",
+            json={"symbols": ["02513.HK", "300308.SZ"]},
+        ).status_code == 400
+        assert client.post(
+            "/api/custom/t-signal/positions/reorder",
+            json={"symbols": ["02513.HK", "02513.HK", "300308.SZ", "688498.SH"]},
+        ).status_code == 400
+        assert client.post(
+            "/api/custom/t-signal/positions/reorder",
+            json={"symbols": "bad"},
+        ).status_code == 400
+        assert [it["symbol"] for it in client.get("/api/custom/t-signal/positions").json()["items"]] == [
+            "02513.HK", "300308.SZ", "688498.SH",
+        ]
 
     def test_intraday_endpoint_empty(self, fresh_module):
         client = self._client(fresh_module)

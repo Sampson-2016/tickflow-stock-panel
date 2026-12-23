@@ -119,7 +119,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "symbol_overrides": {},
 }
 
-# 可单标的覆盖的字段 (轮询间隔/交易时段/飞书推送是全局运行级配置, 不在此列)
+# 可单标的覆盖的字段 (轮询间隔/交易时段是全局运行级配置, 不在此列)
 PER_SYMBOL_CONFIG_KEYS = frozenset({
     "price_change_pct_threshold",
     "volume_ratio_threshold",
@@ -131,6 +131,7 @@ PER_SYMBOL_CONFIG_KEYS = frozenset({
     "max_daily_signals_per_symbol",
     "regime_filter",
     "session_weight",
+    "auto_push_to_feishu",
 })
 
 # 字段白名单, PUT /config 时过滤未知字段 (fail-closed, 避免外部误传)
@@ -2449,6 +2450,26 @@ class PositionTStore:
                     return self._with_status(e.to_dict())
         return None
 
+    def reorder(self, symbols: list[str]) -> list[dict[str, Any]]:
+        """按给定顺序重排全部持仓并落盘 (刷新/重启后保持)。"""
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for raw in symbols:
+            sym = str(raw or "").strip().upper()
+            if not sym:
+                raise ValueError("symbols 不能包含空值")
+            if sym in seen:
+                raise ValueError(f"symbols 包含重复标的: {sym}")
+            seen.add(sym)
+            normalized.append(sym)
+        with self._lock:
+            by_symbol = {e.symbol: e for e in self._entries}
+            if set(normalized) != set(by_symbol):
+                raise ValueError("symbols 必须包含当前全部持仓标的且不能遗漏")
+            self._entries = [by_symbol[sym] for sym in normalized]
+            self._save_locked()
+            return self.list_all()
+
     def mark_tick_result(self, requested: set[str], succeeded: set[str], ts_ms: float) -> None:
         """每轮 poller 后调用: 更新每只标的的拉取状态。
 
@@ -2994,9 +3015,9 @@ class TSignalPoller:
         # 今日计数
         self._count_signals(len(accepted))
 
-        # 推送 (异步 fire-and-forget; 受 auto_push_to_feishu 控制); 低分单策略只落记录
-        to_push = [s for s in accepted if self._pushworthy(s)]
-        if to_push and cfg["auto_push_to_feishu"]:
+        # 推送 (异步 fire-and-forget; 受全局/单票 auto_push_to_feishu 控制); 低分单策略只落记录
+        to_push = self._select_push_signals(accepted, cfg)
+        if to_push:
             self._pusher.push(to_push)
 
         # 胜率回看: 用最新分钟 bar 标注历史信号前向收益 (real 时钟)
@@ -3109,8 +3130,8 @@ class TSignalPoller:
         # 今日计数
         self._count_signals(len(accepted))
 
-        to_push = [s for s in accepted if self._pushworthy(s)]
-        if to_push and cfg["auto_push_to_feishu"]:
+        to_push = self._select_push_signals(accepted, cfg)
+        if to_push:
             self._pusher.push(to_push)
 
         # 胜率回看: 仅 real 时钟 (mock 虚拟时间会让真实 pending 信号被错误标注)
@@ -3328,6 +3349,20 @@ class TSignalPoller:
         """高置信信号才推送: 分数达标或多策略共振; 其余仅落记录。"""
         return s.score >= HIGH_CONFIDENCE_SCORE or len(s.kinds) >= 2
 
+    def _select_push_signals(
+        self, accepted: list[TSignal], cfg: dict[str, Any]
+    ) -> list[TSignal]:
+        """本轮可推送信号: 先过高置信门槛, 再按标的解析飞书开关 (单票覆盖全局)。"""
+        out: list[TSignal] = []
+        for s in accepted:
+            if not self._pushworthy(s):
+                continue
+            scfg = resolve_symbol_config(cfg, s.symbol)
+            if not bool(scfg.get("auto_push_to_feishu", True)):
+                continue
+            out.append(s)
+        return out
+
     def _on_push_fail(self, group: list[TSignal]) -> None:
         """飞书推送失败回调: 恢复闸门快照, 条件保持成立时下一轮会重新放行。
 
@@ -3526,6 +3561,19 @@ def add_position(payload: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
+@router.post("/positions/reorder")
+def reorder_positions(payload: dict[str, Any]) -> dict[str, Any]:
+    """按前端拖拽结果重排持仓 T 列表并持久化: {"symbols": ["...", "..."]}。"""
+    symbols = payload.get("symbols")
+    if not isinstance(symbols, list) or not all(isinstance(s, str) for s in symbols):
+        raise HTTPException(status_code=400, detail="symbols 必须是字符串数组")
+    try:
+        items = POLLER.positions().reorder(symbols)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {"items": items, "count": len(items)}
+
+
 @router.delete("/positions/{symbol}")
 def remove_position(symbol: str) -> dict[str, Any]:
     """移除持仓 T 标的。"""
@@ -3552,7 +3600,7 @@ def put_position_config(symbol: str, payload: dict[str, Any]) -> dict[str, Any]:
     """设置/清除单标的配置覆盖 (字段优先于全局, 传 {} 清除覆盖恢复跟随全局)。
 
     可覆盖字段见 PER_SYMBOL_CONFIG_KEYS (阈值/策略/评分阈值/冷却/间隔/预算/
-    regime_filter/session_weight); 返回保存后的完整配置。
+    regime_filter/session_weight/auto_push_to_feishu); 返回保存后的完整配置。
     """
     sym = symbol.strip().upper()
     if POLLER.positions().get(sym) is None:

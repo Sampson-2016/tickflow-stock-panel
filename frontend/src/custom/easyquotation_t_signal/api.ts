@@ -28,6 +28,7 @@ export const tSignalApi = {
   listPositions: api.tSignalListPositions,
   addPosition: api.tSignalAddPosition,
   removePosition: api.tSignalRemovePosition,
+  reorderPositions: api.tSignalReorderPositions,
   setPositionEnabled: api.tSignalSetPositionEnabled,
   intraday: api.tSignalIntraday,
   dailyRegime: api.tSignalDailyRegime,

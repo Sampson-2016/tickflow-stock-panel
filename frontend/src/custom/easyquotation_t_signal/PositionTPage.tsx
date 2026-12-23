@@ -1,6 +1,23 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useSearchParams } from 'react-router-dom'
+import {
+  DndContext,
+  KeyboardSensor,
+  PointerSensor,
+  closestCenter,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+} from '@dnd-kit/core'
+import {
+  SortableContext,
+  arrayMove,
+  sortableKeyboardCoordinates,
+  useSortable,
+  verticalListSortingStrategy,
+} from '@dnd-kit/sortable'
+import { CSS } from '@dnd-kit/utilities'
 import {
   AlertTriangle,
   Bell,
@@ -8,6 +25,8 @@ import {
   Calculator,
   ChevronDown,
   ChevronRight,
+  GripHorizontal,
+  GripVertical,
   Plus,
   Settings2,
   Trash2,
@@ -39,6 +58,8 @@ const configKey = () => [...QK, 'config'] as const
 const positionsKey = () => [...QK, 'positions'] as const
 const signalsKey = (source: 'real' | 'mock') => [...QK, 'signals', 'recent', source] as const
 const dailyRegimeKey = (symbol: string) => [...QK, 'daily-regime', symbol] as const
+
+type PositionListData = Awaited<ReturnType<typeof tSignalApi.listPositions>>
 
 function dailyRegimeTone(regime?: string) {
   if (regime === 'trend_up') {
@@ -297,7 +318,7 @@ function ConfigCard({ config }: { config: TSignalConfig }) {
         <span className="min-w-0">
           <span className="block text-xs font-medium text-foreground">是否发送外部消息（飞书）</span>
           <span className="block text-[11px] text-muted">
-            关闭后信号仍会正常生成、落库并显示在本地页面，但不会推送到飞书群；本地测试时可先关闭，避免打扰群成员。
+            关闭后信号仍会正常生成、落库并显示在本地页面，但不会推送到飞书群；本地测试时可先关闭，避免打扰群成员。单票可在持仓列表的配置弹窗中单独覆盖此开关。
           </span>
         </span>
       </label>
@@ -443,6 +464,10 @@ function SymbolConfigDialog({
   const hasExisting = Object.keys(existing).length > 0
   const [overrideStrategies, setOverrideStrategies] = useState(existing.strategies !== undefined)
   const [strategies, setStrategies] = useState<string[]>([...(existing.strategies ?? config.strategies ?? [])])
+  const [overridePush, setOverridePush] = useState(existing.auto_push_to_feishu !== undefined)
+  const [pushToFeishu, setPushToFeishu] = useState(
+    existing.auto_push_to_feishu ?? config.auto_push_to_feishu !== false,
+  )
   const [fields, setFields] = useState<OverrideDraft>(() => {
     const out = {} as OverrideDraft
     for (const f of OVERRIDE_FIELDS) {
@@ -470,6 +495,7 @@ function SymbolConfigDialog({
   const save = () => {
     const payload: SymbolOverride = {}
     if (overrideStrategies) payload.strategies = [...strategies]
+    if (overridePush) payload.auto_push_to_feishu = pushToFeishu
     for (const f of OVERRIDE_FIELDS) {
       const st = fields[f.key]
       if (!st.on) continue
@@ -508,6 +534,42 @@ function SymbolConfigDialog({
         <p className="text-[11px] text-muted mb-3">
           {symbol} · 勾选的字段覆盖全局配置，未勾选跟随全局；保存后立即生效。
         </p>
+        <div className="mb-3 rounded-btn border border-border bg-elevated/30 p-2.5">
+          <label className="flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
+            <input
+              type="checkbox"
+              checked={overridePush}
+              onChange={(e) => {
+                setOverridePush(e.target.checked)
+                if (e.target.checked && existing.auto_push_to_feishu === undefined) {
+                  setPushToFeishu(config.auto_push_to_feishu !== false)
+                }
+              }}
+            />
+            <span className="min-w-0 flex-1">单独配置是否发送外部消息（飞书）</span>
+            <span className="text-[10px] text-muted shrink-0">
+              全局：{config.auto_push_to_feishu !== false ? '发送' : '不发送'}
+            </span>
+          </label>
+          {overridePush && (
+            <label className="mt-2 flex items-start gap-2 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={pushToFeishu}
+                onChange={(e) => setPushToFeishu(e.target.checked)}
+              />
+              <span className="min-w-0">
+                <span className="block text-foreground">
+                  {pushToFeishu ? '发送飞书消息' : '不发送飞书消息（仅页面显示）'}
+                </span>
+                <span className="block text-[11px] text-muted leading-relaxed">
+                  关闭后本标的信号仍正常生成、落库并显示在持仓 T 页面，只是不推送飞书群；勾选后以本标的设置为准。
+                </span>
+              </span>
+            </label>
+          )}
+        </div>
         <div className="mb-3">
           <label className="flex items-center gap-2 text-xs font-medium text-foreground mb-2 cursor-pointer">
             <input
@@ -636,6 +698,7 @@ function PositionRow({
   active,
   dataStatus,
   hasOverride,
+  pushMuted,
   onSelect,
   onToggleEnabled,
   onOpenConfig,
@@ -647,11 +710,19 @@ function PositionRow({
   active: boolean
   dataStatus: 'ok' | 'failed' | 'never'
   hasOverride: boolean
+  pushMuted: boolean
   onSelect: () => void
   onToggleEnabled: () => void
   onOpenConfig: () => void
   onRemove: () => void
 }) {
+  const {
+    attributes, listeners, setNodeRef, transform, transition, isDragging,
+  } = useSortable({ id: symbol })
+  const rowRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (active) rowRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [active])
   // 拉取状态点: 绿=拉到 / 红=失败 / 灰=未拉过; 鼠标悬停给原因提示
   const statusDot = (() => {
     if (dataStatus === 'ok') {
@@ -664,11 +735,29 @@ function PositionRow({
   })()
   return (
     <div
-      className={`h-[54px] flex items-center gap-3 px-3 border-b border-border last:border-b-0 cursor-pointer hover:bg-elevated/50 ${
+      ref={(node) => {
+        setNodeRef(node)
+        rowRef.current = node
+      }}
+      style={{
+        transform: CSS.Transform.toString(transform),
+        transition,
+        zIndex: isDragging ? 10 : undefined,
+      }}
+      className={`relative h-[54px] flex items-center gap-2 px-3 border-b border-border last:border-b-0 cursor-pointer hover:bg-elevated/50 ${
         active ? 'bg-accent/10' : ''
-      }`}
+      } ${isDragging ? 'bg-elevated shadow-lg' : ''}`}
       onClick={onSelect}
     >
+      <span
+        {...attributes}
+        {...listeners}
+        onClick={(e) => e.stopPropagation()}
+        className="shrink-0 -ml-1 p-0.5 text-muted hover:text-foreground cursor-grab active:cursor-grabbing touch-none"
+        title="按住拖动调整顺序"
+      >
+        <GripVertical className="h-3.5 w-3.5" />
+      </span>
       <button
         type="button"
         onClick={(e) => { e.stopPropagation(); onToggleEnabled() }}
@@ -694,6 +783,14 @@ function PositionRow({
               title="已设置单票配置覆盖 (优先于全局配置)"
             >
               单票
+            </span>
+          )}
+          {pushMuted && (
+            <span
+              className="shrink-0 px-1 rounded bg-muted/40 text-muted text-[10px]"
+              title="本标的已关闭飞书推送，信号仍会在本页生成和显示"
+            >
+              免打扰
             </span>
           )}
         </div>
@@ -735,6 +832,10 @@ export function PositionTPage() {
   const [configSymbol, setConfigSymbol] = useState<string | null>(null)
   // 点击「今日信号」时展示该条完整判定依据（列表里 detail 被截断）
   const [detailSignal, setDetailSignal] = useState<TSignalItem | null>(null)
+  // 信号详情浮窗位置（默认更靠左上角，避免遮挡持仓列表；可拖动并限制在视口内）
+  const [detailPos, setDetailPos] = useState({ x: 8, y: 8 })
+  const detailCardRef = useRef<HTMLDivElement>(null)
+  const detailDragRef = useRef<{ startX: number; startY: number; originX: number; originY: number } | null>(null)
   // 今日信号按股票筛选（'all' = 全部）
   const [signalFilter, setSignalFilter] = useState<string>('all')
   // 配置区折叠状态：默认折叠，让列表+详情占主屏
@@ -775,6 +876,29 @@ export function PositionTPage() {
   })
 
   const qc = useQueryClient()
+  const reorderPositions = useMutation({
+    mutationFn: (symbols: string[]) => tSignalApi.reorderPositions(symbols),
+    onMutate: async (symbols) => {
+      await qc.cancelQueries({ queryKey: positionsKey() })
+      const prev = qc.getQueryData<PositionListData>(positionsKey())
+      if (prev) {
+        const bySymbol = new Map(prev.items.map((item) => [item.symbol, item]))
+        const items = symbols
+          .map((sym) => bySymbol.get(sym))
+          .filter((item): item is PositionListData['items'][number] => !!item)
+        if (items.length === prev.items.length) {
+          qc.setQueryData<PositionListData>(positionsKey(), { ...prev, items })
+        }
+      }
+      return { prev }
+    },
+    onError: (_err, _symbols, ctx) => {
+      if (ctx?.prev) qc.setQueryData<PositionListData>(positionsKey(), ctx.prev)
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: positionsKey() })
+    },
+  })
   const toggleEnabled = useMutation({
     mutationFn: ({ symbol, enabled }: { symbol: string; enabled: boolean }) =>
       tSignalApi.setPositionEnabled(symbol, enabled),
@@ -839,6 +963,19 @@ export function PositionTPage() {
   const status = statusQ.data
   const config = configQ.data
   const positions = positionsQ.data?.items ?? []
+  const positionSensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  )
+  const handlePositionDragEnd = (event: DragEndEvent) => {
+    const { active, over } = event
+    if (!over || active.id === over.id) return
+    const ids = positions.map((p) => p.symbol)
+    const oldIdx = ids.indexOf(String(active.id))
+    const newIdx = ids.indexOf(String(over.id))
+    if (oldIdx < 0 || newIdx < 0) return
+    reorderPositions.mutate(arrayMove(ids, oldIdx, newIdx))
+  }
 
   const signalFilterOptions = useMemo(() => {
     const counts = new Map<string, number>()
@@ -912,15 +1049,62 @@ export function PositionTPage() {
     }
   }, [selectedSymbol, positions])
 
-  // 信号详情弹窗：Esc 关闭
+  // 信号详情弹窗：Esc 关闭 + 视口变化时把卡片夹回可见范围
   useEffect(() => {
     if (!detailSignal) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setDetailSignal(null)
     }
+    const clampToViewport = () => {
+      const el = detailCardRef.current
+      if (!el) return
+      const maxX = Math.max(0, window.innerWidth - el.offsetWidth - 8)
+      const maxY = Math.max(0, window.innerHeight - 48)
+      setDetailPos((prev) => ({
+        x: Math.min(Math.max(0, prev.x), maxX),
+        y: Math.min(Math.max(0, prev.y), maxY),
+      }))
+    }
+    clampToViewport()
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
+    window.addEventListener('resize', clampToViewport)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('resize', clampToViewport)
+    }
   }, [detailSignal])
+
+  const startDetailDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    if ((e.target as HTMLElement).closest('button')) return
+    detailDragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: detailPos.x,
+      originY: detailPos.y,
+    }
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }
+
+  const moveDetailDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = detailDragRef.current
+    if (!drag) return
+    const el = detailCardRef.current
+    const maxX = Math.max(0, window.innerWidth - (el?.offsetWidth ?? 320) - 8)
+    const maxY = Math.max(0, window.innerHeight - 48)
+    setDetailPos({
+      x: Math.min(Math.max(0, drag.originX + e.clientX - drag.startX), maxX),
+      y: Math.min(Math.max(0, drag.originY + e.clientY - drag.startY), maxY),
+    })
+  }
+
+  const endDetailDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!detailDragRef.current) return
+    detailDragRef.current = null
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    }
+  }
 
   return (
     <div className="h-full flex flex-col">
@@ -959,7 +1143,7 @@ export function PositionTPage() {
           </div>
         </div>
         <p className="mt-1 text-xs text-secondary">
-          主动维护「要做 T 的持仓」列表 — 行情拉取由「分时行情配置」（数据页）统一调度（间隔/时段/开关），命中规则即推飞书 + 落库。
+          主动维护「要做 T 的持仓」列表 — 行情拉取由「分时行情配置」（数据页）统一调度（间隔/时段/开关），命中规则即落库并显示，飞书推送按全局/单票配置发送。
           单票详情页可看当日分时图与历史信号点位。
         </p>
       </header>
@@ -1027,23 +1211,38 @@ export function PositionTPage() {
                       hint="点击「添加」输入项目 symbol (300308.SZ / 00700.HK), 添加后启用即可开始日内监控。"
                     />
                   ) : (
-                    <div className="overflow-y-auto max-h-[162px]">
-                      {positions.map((p) => (
-                        <PositionRow
-                          key={p.symbol}
-                          symbol={p.symbol}
-                          name={p.name}
-                          enabled={p.enabled}
-                          active={p.symbol === selectedSymbol}
-                          dataStatus={p.data_status}
-                          hasOverride={Object.keys(config.symbol_overrides?.[p.symbol] ?? {}).length > 0}
-                          onSelect={() => setSelectedSymbol(p.symbol)}
-                          onToggleEnabled={() => toggleEnabled.mutate({ symbol: p.symbol, enabled: !p.enabled })}
-                          onOpenConfig={() => setConfigSymbol(p.symbol)}
-                          onRemove={() => remove.mutate(p.symbol)}
-                        />
-                      ))}
-                    </div>
+                    <DndContext
+                      sensors={positionSensors}
+                      collisionDetection={closestCenter}
+                      onDragEnd={handlePositionDragEnd}
+                    >
+                      <SortableContext
+                        items={positions.map((p) => p.symbol)}
+                        strategy={verticalListSortingStrategy}
+                      >
+                        <div className="overflow-y-auto max-h-[162px]">
+                          {positions.map((p) => (
+                            <PositionRow
+                              key={p.symbol}
+                              symbol={p.symbol}
+                              name={p.name}
+                              enabled={p.enabled}
+                              active={p.symbol === selectedSymbol}
+                              dataStatus={p.data_status}
+                              hasOverride={Object.keys(config.symbol_overrides?.[p.symbol] ?? {}).length > 0}
+                              pushMuted={config.symbol_overrides?.[p.symbol]?.auto_push_to_feishu === false}
+                              onSelect={() => {
+                                setSelectedSymbol(p.symbol)
+                                setSignalFilter(p.symbol)
+                              }}
+                              onToggleEnabled={() => toggleEnabled.mutate({ symbol: p.symbol, enabled: !p.enabled })}
+                              onOpenConfig={() => setConfigSymbol(p.symbol)}
+                              onRemove={() => remove.mutate(p.symbol)}
+                            />
+                          ))}
+                        </div>
+                      </SortableContext>
+                    </DndContext>
                   )}
                 </div>
 
@@ -1080,7 +1279,10 @@ export function PositionTPage() {
                             key={o.symbol}
                             type="button"
                             title={`${o.symbol} · 今日 ${o.count} 条信号`}
-                            onClick={() => setSignalFilter(o.symbol)}
+                            onClick={() => {
+                              setSignalFilter(o.symbol)
+                              setSelectedSymbol(o.symbol)
+                            }}
                             className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] transition-colors ${
                               active
                                 ? 'border-accent/50 bg-accent/15 text-accent'
@@ -1145,6 +1347,7 @@ export function PositionTPage() {
                             key={`${s.ts_ms}-${s.symbol}-${s.kind}-${i}`}
                             onClick={() => {
                               setSelectedSymbol(s.symbol)
+                              setSignalFilter(s.symbol)
                               setDetailSignal(s)
                             }}
                             className={`w-full text-left px-3 py-2 border-b border-l-2 border-line/30 last:border-b-0 flex items-start gap-2 text-xs ${sideMeta.row}`}
@@ -1243,11 +1446,21 @@ export function PositionTPage() {
           固定在左侧，不遮挡右侧分时图（当前信号会在分时图上用紫色高亮）。 */}
       {detailSignal && (
         <div
-          className="fixed left-4 top-20 z-50 w-[320px] max-w-[calc(100vw-32px)] max-h-[calc(100vh-104px)] overflow-y-auto bg-surface border border-border rounded-card p-4 shadow-2xl"
+          ref={detailCardRef}
+          style={{ left: detailPos.x, top: detailPos.y }}
+          className="fixed z-50 w-[320px] max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] overflow-y-auto bg-surface border border-border rounded-card p-4 shadow-2xl"
           aria-label="信号详情"
         >
-          <div className="flex items-center justify-between mb-3">
+          <div
+            className="flex items-center justify-between mb-3 cursor-grab active:cursor-grabbing select-none touch-none"
+            onPointerDown={startDetailDrag}
+            onPointerMove={moveDetailDrag}
+            onPointerUp={endDetailDrag}
+            onPointerCancel={endDetailDrag}
+            title="按住拖动卡片"
+          >
             <h3 className="text-sm font-medium text-foreground flex items-center gap-2">
+              <GripHorizontal className="h-4 w-4 text-muted shrink-0" />
               <BellRing className="h-4 w-4 text-accent" /> 信号详情
               <span className="inline-flex items-center gap-1 text-[10px] font-normal text-muted">
                 <span className="inline-block w-2 h-2 rounded-full bg-[#8B5CF6]" />

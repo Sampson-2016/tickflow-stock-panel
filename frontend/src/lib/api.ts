@@ -1798,6 +1798,7 @@ export interface TSignalSymbolOverride {
   max_daily_signals_per_symbol?: number
   regime_filter?: boolean
   session_weight?: boolean
+  auto_push_to_feishu?: boolean
 }
 
 export const api = {  health: () => request<{ status: string; version: string; mode: string }>('/health'),
@@ -3537,6 +3538,20 @@ export const api = {  health: () => request<{ status: string; version: string; m
   tSignalRemovePosition: (symbol: string) =>
     request<{ ok: boolean; symbol: string }>(`/api/custom/t-signal/positions/${symbol}`, {
       method: 'DELETE',
+    }),
+  tSignalReorderPositions: (symbols: string[]) =>
+    request<{
+      items: Array<{
+        symbol: string
+        name: string
+        enabled: boolean
+        added_at: string
+        data_status: 'ok' | 'failed' | 'never'
+        last_success_ms: number
+      }>
+      count: number
+    }>('/api/custom/t-signal/positions/reorder', {
+      method: 'POST', body: JSON.stringify({ symbols }),
     }),
   tSignalSetPositionEnabled: (symbol: string, enabled: boolean) =>
     request<{
