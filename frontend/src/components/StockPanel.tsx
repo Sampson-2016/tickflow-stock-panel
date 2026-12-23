@@ -1,6 +1,7 @@
 import { useEffect, useState, useCallback, useRef, useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { X } from 'lucide-react'
+import { cn } from '@/lib/cn'
 import { api, type KlineRow, type FinancialMetricRecord } from '@/lib/api'
 import { useFreeRealtimeIntradayRefetchMs } from '@/custom/free_realtime/hooks'
 import { StockInfoBar } from '@/components/StockInfoBar'
@@ -82,6 +83,8 @@ export function StockPanel({
   const [linkedPrice, setLinkedPrice] = useState<number | null>(null)
   const [selectedDate, setSelectedDate] = useState<string | null>(null)
   const [intradayDismissed, setIntradayDismissed] = useState(false)
+  // 手机端默认展示分时，可切换到日K；桌面端仍并排展示
+  const [mobileChartMode, setMobileChartMode] = useState<'intraday' | 'daily'>('intraday')
   const [dailyResult, setDailyResult] = useState<StockDailyKChartResult | null>(null)
   // 信息条指标配置提升到此层：同时供 StockInfoBar 渲染与 StockDailyKChart 请求 ext 数据
   const [fields, setFields] = useState<ColumnConfig[]>(loadInfoFields)
@@ -126,6 +129,7 @@ export function StockPanel({
     setSelectedDate(null)
     setLinkedPrice(null)
     setDailyResult(null)
+    setMobileChartMode('intraday')
   }, [symbol])
 
   // 当分时开启、无选中日期时，自动选中最新日期
@@ -192,11 +196,35 @@ export function StockPanel({
       />
 
       {infoBarOnly ? null : (
-      <div className="flex gap-3 items-start">
+      <>
+      {showIntraday && selectedDate && !intradayDismissed && (
+        <div className="lg:hidden mb-2 inline-flex items-center gap-1 rounded-btn border border-border bg-surface p-1">
+          {(['intraday', 'daily'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => setMobileChartMode(mode)}
+              className={cn(
+                'h-7 px-3 rounded-btn text-xs font-medium transition-colors',
+                mobileChartMode === mode
+                  ? 'bg-accent text-white'
+                  : 'text-secondary hover:bg-elevated hover:text-foreground',
+              )}
+            >
+              {mode === 'intraday' ? '分时' : '日K'}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-start">
         <StockDailyKChart
           symbol={symbol}
           height={height}
-          className="flex-1 min-w-0"
+          className={cn(
+            'flex-1 min-w-0',
+            showIntraday && selectedDate && !intradayDismissed
+              && mobileChartMode !== 'daily' ? 'hidden lg:block' : '',
+          )}
           dateRange={dateRange}
           markers={markers}
           ranges={ranges}
@@ -212,10 +240,15 @@ export function StockPanel({
         />
 
         {showIntraday && selectedDate && !intradayDismissed && (
-          <div className="relative flex-1 min-w-0 border-l border-border pl-3">
+          <div
+            className={cn(
+              'relative flex-1 min-w-0 border-t border-border pt-3 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-3',
+              mobileChartMode !== 'intraday' ? 'hidden lg:block' : '',
+            )}
+          >
             <button
               onClick={() => setIntradayDismissed(true)}
-              className="absolute -left-1.5 -top-1.5 z-10 flex h-5 w-5 items-center justify-center rounded-full border border-border bg-surface text-muted shadow-sm transition-colors hover:text-foreground hover:bg-elevated"
+              className="hidden lg:flex absolute -left-1.5 -top-1.5 z-10 h-5 w-5 items-center justify-center rounded-full border border-border bg-surface text-muted shadow-sm transition-colors hover:text-foreground hover:bg-elevated"
               title="收起分时图"
               aria-label="收起分时图"
             >
@@ -237,6 +270,7 @@ export function StockPanel({
           </div>
         )}
       </div>
+      </>
       )}
     </div>
   )

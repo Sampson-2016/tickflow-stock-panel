@@ -33,6 +33,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
+import { cn } from '@/lib/cn'
 import { EmptyState } from '@/components/EmptyState'
 import { StockPanel } from '@/components/StockPanel'
 import {
@@ -744,7 +745,7 @@ function PositionRow({
         transition,
         zIndex: isDragging ? 10 : undefined,
       }}
-      className={`relative h-[54px] flex items-center gap-2 px-3 border-b border-border last:border-b-0 cursor-pointer hover:bg-elevated/50 ${
+      className={`relative h-[54px] flex items-center gap-1.5 md:gap-2 px-2 md:px-3 border-b border-border last:border-b-0 cursor-pointer hover:bg-elevated/50 ${
         active ? 'bg-accent/10' : ''
       } ${isDragging ? 'bg-elevated shadow-lg' : ''}`}
       onClick={onSelect}
@@ -812,7 +813,7 @@ function PositionRow({
       >
         <Trash2 className="h-3.5 w-3.5" />
       </button>
-      <ChevronRight className="h-4 w-4 text-muted shrink-0" />
+      <ChevronRight className="hidden sm:block h-4 w-4 text-muted shrink-0" />
     </div>
   )
 }
@@ -838,6 +839,11 @@ export function PositionTPage() {
   const detailDragRef = useRef<{ startX: number; startY: number; originX: number; originY: number } | null>(null)
   // 今日信号按股票筛选（'all' = 全部）
   const [signalFilter, setSignalFilter] = useState<string>('all')
+  // 手机布局：列表/行情分页，避免纵向堆叠过长
+  const [mobilePane, setMobilePane] = useState<'list' | 'chart'>('list')
+  const [isNarrow, setIsNarrow] = useState(() => (
+    typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches
+  ))
   // 配置区折叠状态：默认折叠，让列表+详情占主屏
   const [configCollapsed, setConfigCollapsed] = useState(true)
   // 数据源视图：real 真实行情 / mock 测试页虚拟行情
@@ -1049,13 +1055,22 @@ export function PositionTPage() {
     }
   }, [selectedSymbol, positions])
 
-  // 信号详情弹窗：Esc 关闭 + 视口变化时把卡片夹回可见范围
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 767px)')
+    const onChange = (event: MediaQueryListEvent) => setIsNarrow(event.matches)
+    setIsNarrow(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+
+  // 信号详情弹窗：Esc 关闭；桌面端视口变化时把浮窗夹回可见范围
   useEffect(() => {
     if (!detailSignal) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setDetailSignal(null)
     }
     const clampToViewport = () => {
+      if (isNarrow) return
       const el = detailCardRef.current
       if (!el) return
       const maxX = Math.max(0, window.innerWidth - el.offsetWidth - 8)
@@ -1072,10 +1087,10 @@ export function PositionTPage() {
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('resize', clampToViewport)
     }
-  }, [detailSignal])
+  }, [detailSignal, isNarrow])
 
   const startDetailDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.button !== 0) return
+    if (isNarrow || e.button !== 0) return
     if ((e.target as HTMLElement).closest('button')) return
     detailDragRef.current = {
       startX: e.clientX,
@@ -1108,11 +1123,11 @@ export function PositionTPage() {
 
   return (
     <div className="h-full flex flex-col">
-      <header className="px-6 py-4 border-b border-border bg-surface/50">
-        <div className="flex items-center gap-2">
-          <BellRing className="h-5 w-5 text-accent" />
-          <h1 className="text-lg font-medium text-foreground">持仓 T</h1>
-          <div className="ml-auto flex items-center gap-2">
+      <header className="px-3 py-3 md:px-6 md:py-4 border-b border-border bg-surface/50">
+        <div className="flex items-center gap-2 flex-wrap">
+          <BellRing className="h-5 w-5 text-accent shrink-0" />
+          <h1 className="text-base md:text-lg font-medium text-foreground">持仓 T</h1>
+          <div className="ml-auto flex items-center gap-1.5 md:gap-2">
             <button
               type="button"
               onClick={() => setCostOpen(true)}
@@ -1142,13 +1157,13 @@ export function PositionTPage() {
             )}
           </div>
         </div>
-        <p className="mt-1 text-xs text-secondary">
+        <p className="hidden md:block mt-1 text-xs text-secondary">
           主动维护「要做 T 的持仓」列表 — 行情拉取由「分时行情配置」（数据页）统一调度（间隔/时段/开关），命中规则即落库并显示，飞书推送按全局/单票配置发送。
           单票详情页可看当日分时图与历史信号点位。
         </p>
       </header>
 
-      <div className="flex-1 min-h-0 overflow-hidden px-6 py-4 flex flex-col gap-4">
+      <div className="flex-1 min-h-0 overflow-hidden px-3 py-3 md:px-6 md:py-4 flex flex-col gap-3 md:gap-4">
         {statusQ.isLoading || configQ.isLoading ? (
           <div className="text-sm text-muted py-8 text-center">加载中...</div>
         ) : !status || !config ? (
@@ -1162,14 +1177,14 @@ export function PositionTPage() {
               <button
                 type="button"
                 onClick={() => setConfigCollapsed((v) => !v)}
-                className="w-full flex items-center justify-between px-4 py-2.5 hover:bg-elevated/50"
+                className="w-full flex items-center justify-between gap-2 px-3 md:px-4 py-2.5 hover:bg-elevated/50"
               >
-                <div className="flex items-center gap-3 min-w-0">
+                <div className="flex items-center gap-2 md:gap-3 min-w-0">
                   <BellRing className="h-4 w-4 text-accent shrink-0" />
-                  <span className="text-sm font-medium text-foreground">
-                    信号配置 · 今日信号 {todaySignals.length}
+                  <span className="text-xs md:text-sm font-medium text-foreground whitespace-nowrap">
+                    <span className="hidden sm:inline">信号配置 · </span>今日信号 {todaySignals.length}
                   </span>
-                  <span className="text-[11px] text-muted shrink-0">
+                  <span className="text-[10px] md:text-[11px] text-muted shrink-0 whitespace-nowrap">
                     {status.enabled_position_count}/{status.position_count} 启用
                     {status.last_fetch_error ? ' · 上轮失败' : ''}
                   </span>
@@ -1185,11 +1200,35 @@ export function PositionTPage() {
               )}
             </div>
 
+            {/* 手机端列表/行情切换；桌面端双栏同时展示 */}
+            <div className="lg:hidden flex rounded-btn border border-border bg-surface p-1 gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => setMobilePane('list')}
+                className={cn(
+                  'flex-1 h-8 rounded-btn text-xs font-medium transition-colors',
+                  mobilePane === 'list' ? 'bg-accent text-white' : 'text-secondary hover:bg-elevated',
+                )}
+              >
+                持仓 / 信号
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobilePane('chart')}
+                className={cn(
+                  'flex-1 h-8 rounded-btn text-xs font-medium transition-colors truncate px-2',
+                  mobilePane === 'chart' ? 'bg-accent text-white' : 'text-secondary hover:bg-elevated',
+                )}
+              >
+                行情{selectedSymbol ? ` · ${positions.find((p) => p.symbol === selectedSymbol)?.name || selectedSymbol}` : ''}
+              </button>
+            </div>
+
             {/* 列表 + 详情：右侧整体复用 StockPanel（日K+分时）。
                 左列 = 持仓T列表(上半) + 今日信号(下半)，各占一半高度、各自滚动；右列 = 详情占满剩余宽度 */}
             <div className="grid grid-cols-1 lg:grid-cols-[300px_1fr] gap-4 flex-1 min-h-0">
               {/* 左列容器 */}
-              <div className="flex flex-col gap-3 min-h-0">
+              <div className={cn('flex-col gap-3 min-h-0', mobilePane === 'chart' ? 'hidden lg:flex' : 'flex')}>
                 {/* 持仓 T 列表（上半）：最多展示 3 行，超出滚动，避免占半屏留白 */}
                 <div className="bg-surface border border-border rounded-card flex flex-col overflow-hidden shrink-0">
                   <div className="flex items-center justify-between px-4 py-2 border-b border-border">
@@ -1234,6 +1273,7 @@ export function PositionTPage() {
                               onSelect={() => {
                                 setSelectedSymbol(p.symbol)
                                 setSignalFilter(p.symbol)
+                                setMobilePane('chart')
                               }}
                               onToggleEnabled={() => toggleEnabled.mutate({ symbol: p.symbol, enabled: !p.enabled })}
                               onOpenConfig={() => setConfigSymbol(p.symbol)}
@@ -1259,11 +1299,11 @@ export function PositionTPage() {
                     </h2>
                   </div>
                   {signalFilterOptions.length > 0 && (
-                    <div className="px-3 py-1.5 border-b border-border flex flex-wrap gap-1 flex-shrink-0">
+                    <div className="px-3 py-1.5 border-b border-border flex flex-nowrap lg:flex-wrap gap-1 flex-shrink-0 overflow-x-auto">
                       <button
                         type="button"
                         onClick={() => setSignalFilter('all')}
-                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] transition-colors ${
+                        className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] transition-colors ${
                           signalFilter === 'all'
                             ? 'border-accent/50 bg-accent/15 text-accent'
                             : 'border-border bg-elevated text-secondary hover:text-foreground'
@@ -1283,7 +1323,7 @@ export function PositionTPage() {
                               setSignalFilter(o.symbol)
                               setSelectedSymbol(o.symbol)
                             }}
-                            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] transition-colors ${
+                            className={`shrink-0 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] transition-colors ${
                               active
                                 ? 'border-accent/50 bg-accent/15 text-accent'
                                 : 'border-border bg-elevated text-secondary hover:text-foreground'
@@ -1304,7 +1344,7 @@ export function PositionTPage() {
                   )}
                   {/* 策略胜率 chips（近 5 天，+15 分钟方向命中；damped=已自动降权） */}
                   {(statsQ.data?.items ?? []).filter((st) => st.n > 0).length > 0 && (
-                    <div className="px-4 py-1.5 border-b border-border flex flex-wrap gap-1.5 flex-shrink-0">
+                    <div className="px-4 py-1.5 border-b border-border flex flex-nowrap lg:flex-wrap gap-1.5 flex-shrink-0 overflow-x-auto">
                       {(statsQ.data?.items ?? [])
                         .filter((st: TSignalStatItem) => st.n > 0)
                         .slice(0, 6)
@@ -1312,7 +1352,7 @@ export function PositionTPage() {
                           <span
                             key={`${st.symbol}-${st.kind}`}
                             title={`${st.symbol} · ${st.kind_label} · 近 5 天 ${st.n} 条有向信号 · 平均+15分钟收益 ${st.avg_r15 ?? '-'}%${st.damped ? ' · 已自动降权' : ''}`}
-                            className={`inline-flex items-center gap-1 px-1.5 rounded text-[10px] ${
+                            className={`shrink-0 inline-flex items-center gap-1 px-1.5 rounded text-[10px] ${
                               st.damped
                                 ? 'bg-muted/40 text-muted line-through'
                                 : (st.hit_rate ?? 0) >= 0.5
@@ -1348,6 +1388,7 @@ export function PositionTPage() {
                             onClick={() => {
                               setSelectedSymbol(s.symbol)
                               setSignalFilter(s.symbol)
+                              setMobilePane('chart')
                               setDetailSignal(s)
                             }}
                             className={`w-full text-left px-3 py-2 border-b border-l-2 border-line/30 last:border-b-0 flex items-start gap-2 text-xs ${sideMeta.row}`}
@@ -1406,7 +1447,10 @@ export function PositionTPage() {
                   intradayKind 走 free_realtime 模块的 /api/free-realtime/intraday（real/mock 视图跟随页头切换），
                   而不是 /api/kline/minute（后者会回退 TickFlow 免费服务，但免费服务不支持分钟K，会失败）。 */}
               {selectedSymbol ? (
-                <div className="min-w-0 min-h-0 flex flex-col gap-2 overflow-hidden">
+                <div className={cn(
+                  'min-w-0 min-h-0 flex-col gap-2 overflow-hidden',
+                  mobilePane === 'list' ? 'hidden lg:flex' : 'flex',
+                )}>
                   <DailyRegimeBanner
                     data={dailyRegimeQ.data}
                     loading={dailyRegimeQ.isLoading}
@@ -1423,7 +1467,7 @@ export function PositionTPage() {
                       symbol={selectedSymbol}
                       showIntraday
                       intradayKind={activeSource}
-                      height={560}
+                      height={isNarrow ? 360 : 560}
                       className="min-w-0 min-h-0 overflow-y-auto"
                       refetchIntervalMs={intradayRefetchMs}
                       tradeMarks={tradeMarks}
@@ -1445,28 +1489,43 @@ export function PositionTPage() {
       {/* 今日信号详情：列表里 detail 一行截断，点击后完整展示判定依据。
           固定在左侧，不遮挡右侧分时图（当前信号会在分时图上用紫色高亮）。 */}
       {detailSignal && (
-        <div
-          ref={detailCardRef}
-          style={{ left: detailPos.x, top: detailPos.y }}
-          className="fixed z-50 w-[320px] max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] overflow-y-auto bg-surface border border-border rounded-card p-4 shadow-2xl"
-          aria-label="信号详情"
-        >
+        <>
+          {isNarrow && (
+            <div
+              className="fixed inset-0 z-40 bg-black/50"
+              onClick={() => setDetailSignal(null)}
+              aria-hidden="true"
+            />
+          )}
           <div
-            className="flex items-center justify-between mb-3 cursor-grab active:cursor-grabbing select-none touch-none"
-            onPointerDown={startDetailDrag}
-            onPointerMove={moveDetailDrag}
-            onPointerUp={endDetailDrag}
-            onPointerCancel={endDetailDrag}
-            title="按住拖动卡片"
+            ref={detailCardRef}
+            style={isNarrow ? undefined : { left: detailPos.x, top: detailPos.y }}
+            className={isNarrow
+              ? 'fixed inset-x-0 bottom-0 z-50 max-h-[85vh] overflow-y-auto rounded-t-2xl border-t border-border bg-surface p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] shadow-2xl'
+              : 'fixed z-50 w-[320px] max-w-[calc(100vw-16px)] max-h-[calc(100vh-16px)] overflow-y-auto bg-surface border border-border rounded-card p-4 shadow-2xl'}
+            aria-label="信号详情"
+            role="dialog"
+            aria-modal={isNarrow || undefined}
           >
-            <h3 className="text-sm font-medium text-foreground flex items-center gap-2">
-              <GripHorizontal className="h-4 w-4 text-muted shrink-0" />
-              <BellRing className="h-4 w-4 text-accent" /> 信号详情
-              <span className="inline-flex items-center gap-1 text-[10px] font-normal text-muted">
-                <span className="inline-block w-2 h-2 rounded-full bg-[#8B5CF6]" />
-                分时图已标出
-              </span>
-            </h3>
+            {isNarrow && <div className="mx-auto -mt-1 mb-2 h-1 w-10 rounded-full bg-border" />}
+            <div
+              className={isNarrow
+                ? 'flex items-center justify-between mb-3'
+                : 'flex items-center justify-between mb-3 cursor-grab active:cursor-grabbing select-none touch-none'}
+              onPointerDown={isNarrow ? undefined : startDetailDrag}
+              onPointerMove={isNarrow ? undefined : moveDetailDrag}
+              onPointerUp={isNarrow ? undefined : endDetailDrag}
+              onPointerCancel={isNarrow ? undefined : endDetailDrag}
+              title={isNarrow ? undefined : '按住拖动卡片'}
+            >
+              <h3 className="text-sm font-medium text-foreground flex items-center gap-2">
+                {!isNarrow && <GripHorizontal className="h-4 w-4 text-muted shrink-0" />}
+                <BellRing className="h-4 w-4 text-accent" /> 信号详情
+                <span className="inline-flex items-center gap-1 text-[10px] font-normal text-muted">
+                  <span className="inline-block w-2 h-2 rounded-full bg-[#8B5CF6]" />
+                  分时图已标出
+                </span>
+              </h3>
               <button
                 type="button"
                 onClick={() => setDetailSignal(null)}
@@ -1571,7 +1630,8 @@ export function PositionTPage() {
                 关闭
               </button>
             </div>
-        </div>
+          </div>
+        </>
       )}
 
       {config && configSymbol && (

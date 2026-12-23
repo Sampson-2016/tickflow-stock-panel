@@ -37,6 +37,7 @@ import {
   WifiOff,
   PanelLeftClose,
   PanelLeftOpen,
+  Menu,
 } from 'lucide-react'
 import { Logo } from './Logo'
 import { BRAND_NAME } from '@/lib/brand'
@@ -301,6 +302,10 @@ export function Layout() {
     if (typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches) return true
     try { return localStorage.getItem('tf-nav-collapsed') === '1' } catch { return false }
   })
+  const [isMobile, setIsMobile] = useState(() => (
+    typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches
+  ))
+  const [mobileNavOpen, setMobileNavOpen] = useState(false)
 
   // 分组等权平均涨跌幅 — 复用 watchlist/enriched 查询缓存(与自选页同 key,
   // 盘中随 SSE 刷新)。可见性门控: 子菜单实际可见(侧栏展开 + 二级菜单展开)
@@ -359,17 +364,32 @@ export function Layout() {
   useEffect(() => {
     const compact = window.matchMedia('(max-width: 767px)')
     const syncSidebarWithViewport = (event: MediaQueryListEvent | MediaQueryList) => {
+      setIsMobile(event.matches)
       if (event.matches) {
         setNavCollapsed(true)
+        setMobileNavOpen(false)
         return
       }
+      setMobileNavOpen(false)
       try { setNavCollapsed(localStorage.getItem('tf-nav-collapsed') === '1') } catch {}
     }
     syncSidebarWithViewport(compact)
     compact.addEventListener('change', syncSidebarWithViewport)
     return () => compact.removeEventListener('change', syncSidebarWithViewport)
   }, [])
+  const openMobileNav = () => {
+    setNavCollapsed(false)
+    setMobileNavOpen(true)
+  }
+  const closeMobileNav = () => {
+    setMobileNavOpen(false)
+    if (isMobile) setNavCollapsed(true)
+  }
   const toggleNavCollapsed = () => {
+    if (isMobile) {
+      closeMobileNav()
+      return
+    }
     setNavCollapsed(prev => {
       const next = !prev
       try { localStorage.setItem('tf-nav-collapsed', next ? '1' : '0') } catch {}
@@ -527,10 +547,44 @@ export function Layout() {
 
   return (
     <div
-      className="h-screen grid bg-base text-foreground overflow-hidden transition-[grid-template-columns] duration-200 ease-smooth"
+      className="h-screen flex flex-col md:grid bg-base text-foreground overflow-hidden transition-[grid-template-columns] duration-200 ease-smooth"
       style={{ gridTemplateColumns: navCollapsed ? '3.5rem 1fr' : '14rem 1fr' }}
     >
-      <aside className="border-r border-border bg-surface flex flex-col h-full min-h-0 overflow-hidden">
+      {/* 移动端顶栏：不再常驻占用 56px 侧栏宽度，导航改为抽屉 */}
+      <header className="md:hidden shrink-0 h-12 px-3 flex items-center gap-2 border-b border-border bg-surface">
+        <button
+          type="button"
+          onClick={openMobileNav}
+          className="h-8 w-8 grid place-items-center rounded-btn text-foreground/80 hover:bg-elevated hover:text-foreground"
+          aria-label="打开导航菜单"
+          title="打开导航菜单"
+        >
+          <Menu className="h-5 w-5" />
+        </button>
+        <Logo size={22} className="shrink-0" style={{ color: BRAND }} />
+        <span className="font-bold text-[11px] uppercase tracking-[0.14em] text-foreground whitespace-nowrap">
+          {BRAND_NAME}
+        </span>
+      </header>
+
+      {mobileNavOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/50 md:hidden"
+          onClick={closeMobileNav}
+          aria-hidden="true"
+        />
+      )}
+
+      <aside
+        onClick={(e) => {
+          if (isMobile && (e.target as HTMLElement).closest('a')) closeMobileNav()
+        }}
+        className={cn(
+          'border-r border-border bg-surface flex flex-col h-full min-h-0 overflow-hidden',
+          'fixed inset-y-0 left-0 z-50 w-56 transition-transform duration-200 md:relative md:inset-auto md:z-auto md:w-auto md:translate-x-0',
+          mobileNavOpen ? 'translate-x-0' : '-translate-x-full',
+        )}
+      >
         <div className={cn('border-b border-border shrink-0', navCollapsed ? 'px-2 pt-3 pb-2' : 'px-4 pt-4 pb-3')}>
           {/* Brand block — 收起时只显 logo 居中 */}
           <div className={cn('flex', navCollapsed ? 'flex-col items-center gap-2' : 'items-center gap-2')}>
@@ -877,7 +931,7 @@ export function Layout() {
         initial={{ opacity: 0, y: 8 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
-        className="h-full overflow-auto scrollbar-gutter-stable"
+        className="min-h-0 flex-1 overflow-auto scrollbar-gutter-stable"
       >
         {streamStatus === 'reconnecting' && (
           <div
