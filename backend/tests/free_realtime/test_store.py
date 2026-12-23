@@ -177,6 +177,22 @@ class TestRealtimeStore:
         assert not path.exists()
         assert store.list_today("600000.SH", kind="mock").is_empty()
 
+    def test_mixed_markets_flush_to_own_trade_date_dir(self, tmp_path: Path):
+        """同一批含 A 股/美股时，各自按自身 trade_date 落盘，不能用首行日期覆盖全批。"""
+        store = RealtimeStore(tmp_path)
+        cn_day = date(2026, 12, 23)
+        us_day = date(2026, 12, 22)
+        cn_row = _make_row(symbol="600000.SH", ts_ms=1_700_000_000_000)
+        cn_row["trade_date"] = cn_day
+        us_row = _make_row(symbol="NVDA.US", ts_ms=1_700_000_060_000)
+        us_row["trade_date"] = us_day
+        store.append(_df([cn_row, us_row]), kind="real")
+        base = tmp_path / "user_data" / "free_realtime" / "real"
+        assert (base / str(cn_day) / "600000.SH.parquet").exists()
+        assert (base / str(us_day) / "NVDA.US.parquet").exists()
+        assert store.list_day("600000.SH", cn_day).height == 1
+        assert store.list_day("NVDA.US", us_day).height == 1
+
     def test_mock_real_isolation(self, tmp_path: Path):
         """mock 与 real 落盘目录隔离：互不污染。"""
         store = RealtimeStore(tmp_path)

@@ -75,7 +75,7 @@ from app.extensions import (  # noqa: E402
     BackendExtensionRegistrar,
     ExtensionContext,
 )
-from app.markets import is_symbol_trading_now, market_of  # noqa: E402
+from app.markets import US_TZ, is_symbol_trading_now, market_of  # noqa: E402
 from app.services.free_realtime import config as fr_config  # noqa: E402
 from app.services.free_realtime.signal_gate import SignalGate  # noqa: E402
 
@@ -381,9 +381,17 @@ def is_hk_stock(symbol: str) -> bool:
         return False
 
 
+def is_us_stock(symbol: str) -> bool:
+    """仅美股 (.US 后缀)。"""
+    try:
+        return market_of(symbol) == "us" and symbol.strip().upper().endswith(".US")
+    except Exception:
+        return False
+
+
 def is_supported_symbol(symbol: str) -> bool:
-    """项目当前支持的市场: A 股 + 港股。"""
-    return is_a_stock(symbol) or is_hk_stock(symbol)
+    """项目当前支持的市场: A 股 + 港股 + 美股。"""
+    return is_a_stock(symbol) or is_hk_stock(symbol) or is_us_stock(symbol)
 
 
 def _is_number(v: Any) -> bool:
@@ -895,8 +903,11 @@ class SignalEvaluator:
             self._opening_turn.pop(symbol, None)
 
     @staticmethod
-    def _day_of(now_ms: int) -> str:
+    def _day_of(now_ms: int, symbol: str = "") -> str:
         try:
+            if symbol and market_of(symbol) == "us":
+                dt = datetime.fromtimestamp(now_ms / 1000, tz=US_TZ) - timedelta(hours=4)
+                return dt.strftime("%Y-%m-%d")
             return datetime.fromtimestamp(now_ms / 1000).strftime("%Y-%m-%d")
         except (OSError, OverflowError, ValueError):
             return datetime.now().strftime("%Y-%m-%d")
@@ -1024,11 +1035,18 @@ class SignalEvaluator:
         return 9 * 60 <= m < 9 * 60 + 30
 
     @staticmethod
-    def _is_opening_guard(now_ms: int) -> bool:
-        """开盘后 30 分钟内 (A 股/港股均 9:30 开盘): 返回 True。"""
-        m = _minute_of_day(now_ms)
-        if m is None:
-            return False
+    def _is_opening_guard(now_ms: int, symbol: str = "") -> bool:
+        """开盘后 30 分钟内 (A 股/港股 9:30、美股 9:30 ET 开盘): 返回 True。"""
+        if symbol and market_of(symbol) == "us":
+            try:
+                dt = datetime.fromtimestamp(now_ms / 1000, tz=US_TZ)
+            except (OSError, OverflowError, ValueError):
+                return False
+            m = dt.hour * 60 + dt.minute
+        else:
+            m = _minute_of_day(now_ms)
+            if m is None:
+                return False
         open_m = 9 * 60 + 30
         return open_m <= m < open_m + SignalEvaluator.OPENING_GUARD_MINUTES
 
@@ -1097,16 +1115,16 @@ class SignalEvaluator:
         量价背离自带缩量衰竭条件, 不额外要求反弹。
         仅在 bar 与评估属同一交易日且数量足够时生效, 冷启动不干预。
         """
-        if not signals or self._is_opening_guard(now_ms):
+        if not signals or self._is_opening_guard(now_ms, symbol):
             return
         bars = self._bars(symbol)
         if len(bars) < 3:
             return
         try:
-            bar_day = self._day_of(int(bars[-1].get("ts_ms") or 0))
+            bar_day = self._day_of(int(bars[-1].get("ts_ms") or 0), symbol)
         except (TypeError, ValueError, OSError, OverflowError):
             return
-        if bar_day != self._day_of(now_ms):
+        if bar_day != self._day_of(now_ms, symbol):
             return
         recent = bars[-self.TURN_CONFIRM_BARS:]
         lows = [float(b["l"]) for b in recent if b.get("l")]
@@ -1149,10 +1167,10 @@ class SignalEvaluator:
         if len(bars) < self.REGIME_BARS:
             return
         try:
-            bar_day = self._day_of(int(bars[-1].get("ts_ms") or 0))
+            bar_day = self._day_of(int(bars[-1].get("ts_ms") or 0), symbol)
         except (TypeError, ValueError, OSError, OverflowError):
             return
-        if bar_day != self._day_of(now_ms):
+        if bar_day != self._day_of(now_ms, symbol):
             return
         regime = self._regime(symbol)
         if regime not in ("trend_up", "trend_down"):
@@ -1176,7 +1194,7 @@ class SignalEvaluator:
         """
         if not signals or self.daily_repo is None:
             return
-        info = daily_regime_for_symbol(symbol, self._day_of(now_ms), self.daily_repo)
+        info = daily_regime_for_symbol(symbol, self._day_of(now_ms, symbol), self.daily_repo)
         regime = str(info.get("regime") or "unknown")
         hint = str(info.get("summary") or "")
         strength = str(info.get("strength") or "")
@@ -1202,14 +1220,18 @@ class SignalEvaluator:
     def _session_factor(now_ms: int, symbol: str = "") -> float:
         """按标的所属市场的时段权重: 早盘开市 30 分钟内 ×0.8, 尾盘收盘前 30 分钟 ×1.1。
 
-        A 股: 9:31-10:00 / 14:30-15:00; 港股: 9:31-10:00 / 15:30-16:00。
+        A 股: 9:31-10:00 / 14:30-15:00; 港股: 9:31-10:00 / 15:30-16:00;
+        美股按美东时间 9:31-10:00 / 15:30-16:00。
         """
         try:
-            dt = datetime.fromtimestamp(now_ms / 1000)
+            if symbol and market_of(symbol) == "us":
+                dt = datetime.fromtimestamp(now_ms / 1000, tz=US_TZ)
+            else:
+                dt = datetime.fromtimestamp(now_ms / 1000)
         except (OSError, OverflowError, ValueError):
             return 1.0
         m = dt.hour * 60 + dt.minute
-        if market_of(symbol) == "hk":
+        if market_of(symbol) in ("hk", "us"):
             late_start, close = 15 * 60 + 30, 16 * 60
         else:
             late_start, close = 14 * 60 + 30, 15 * 60
@@ -1289,13 +1311,13 @@ class SignalEvaluator:
             # 每个标的独立过守卫/语境/日线定调, 避免后评估标的的状态误伤前一个标的
             sym_signals: list[TSignal] = []
 
-            # 按市场分流: A 股/港股共用价格与分钟 bar 策略; 港股跳过盘口与量比
+            # 按市场分流: A 股/港股/美股共用价格与分钟 bar 策略; 港美股跳过盘口与量比
             if is_a_stock(symbol):
                 self._evaluate_a_stock(
                     symbol, raw, name, price_th, vol_th, imb_th, strategies, now_ms, sym_signals,
                     cfg=scfg, context=context,
                 )
-            elif is_hk_stock(symbol):
+            elif is_hk_stock(symbol) or is_us_stock(symbol):
                 self._evaluate_hk(
                     symbol, raw, name, price_th, strategies, now_ms, sym_signals,
                     cfg=scfg, context=context,
@@ -1319,7 +1341,7 @@ class SignalEvaluator:
         cfg: dict[str, Any] | None = None,
         context: bool = True,
     ) -> None:
-        self._maybe_reset_day(symbol, self._day_of(now_ms))
+        self._maybe_reset_day(symbol, self._day_of(now_ms, symbol))
         now_price = self._safe_float(raw.get("now"))
         # 昨收: 统一行情 schema 键为 prev_close, 旧 easyquotation 口径为 close, 两者兼容
         prev_close = self._safe_float(
@@ -1874,13 +1896,13 @@ class SignalEvaluator:
         cfg: dict[str, Any] | None = None,
         context: bool = True,
     ) -> None:
-        """港股评估: 涨跌幅 + 价格/分钟 bar 类策略 (与 A 股共用实现)。
+        """港股/美股评估: 涨跌幅 + 价格/分钟 bar 类策略 (与 A 股共用实现)。
 
         字段: price / lastPrice (腾讯 hkquote; 均为字符串), 兼容统一行情
         schema 的 now / prev_close (mock 与调度器标准化链路使用这套键)。
-        无 bid/ask: 盘口失衡跳过; 量比口径不适用港股 (amount 跨日波动剧烈) 跳过。
+        无 bid/ask: 盘口失衡跳过; 量比口径不适用港美股 (amount 跨日波动剧烈) 跳过。
         """
-        self._maybe_reset_day(symbol, self._day_of(now_ms))
+        self._maybe_reset_day(symbol, self._day_of(now_ms, symbol))
         price = self._safe_float(raw.get("price"))
         if price is None:
             price = self._safe_float(raw.get("now"))
@@ -2405,7 +2427,7 @@ class PositionTStore:
         if not sym:
             raise ValueError("symbol 不能为空")
         if not is_supported_symbol(sym):
-            raise ValueError(f"不支持的市场或格式: {sym} (本模块仅支持 A 股 / 港股)")
+            raise ValueError(f"不支持的市场或格式: {sym} (本模块仅支持 A 股 / 港股 / 美股)")
         if is_hk_stock(sym):
             # 统一行情通道（free_realtime provider）暂无港股源，.HK 标的会一直
             # 停在 data_status=failed；这里显式告警而非静默失败。

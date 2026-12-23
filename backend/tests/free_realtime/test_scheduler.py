@@ -65,6 +65,27 @@ class TestCaptureSession:
         assert is_capture_now(self._dt(15, 30), ["600000.SH"]) is False
 
 
+    def test_us_session_by_symbol(self):
+        """美股按美东 24x5 判断：北京时间午夜后仍抓，周末按美东收市判断。"""
+        # 北京 2026-12-23 03:00（周三）= 美东 12-22 14:00（周二盘中）
+        assert is_capture_now(datetime(2026, 12, 23, 3, 0), ["NVDA.US"]) is True
+        # 北京 12-26 08:00（周六）= 美东 12-25 19:00（周五盘后）→ 抓
+        assert is_capture_now(datetime(2026, 12, 26, 8, 0), ["NVDA.US"]) is True
+        # 北京 12-26 09:00（周六）= 美东 12-25 20:00（周末休市）→ 不抓
+        assert is_capture_now(datetime(2026, 12, 26, 9, 0), ["NVDA.US"]) is False
+        # 北京 12-28 08:00（周一）= 美东 12-27 19:00（周日未开夜盘）→ 不抓
+        assert is_capture_now(datetime(2026, 12, 28, 8, 0), ["NVDA.US"]) is False
+        # 北京 12-28 09:00（周一）= 美东 12-27 20:00（周日夜盘开市）→ 抓
+        assert is_capture_now(datetime(2026, 12, 28, 9, 0), ["NVDA.US"]) is True
+
+    def test_us_session_handles_dst(self):
+        """夏令时美东 20:00 = 北京次日 08:00（冬令时是 09:00）。"""
+        # 2026-07-11 周六 07:00 北京 = 美东 07-10 19:00（周五盘后）→ 抓
+        assert is_capture_now(datetime(2026, 7, 11, 7, 0), ["NVDA.US"]) is True
+        # 2026-07-11 周六 08:00 北京 = 美东 07-10 20:00（周末休市）→ 不抓
+        assert is_capture_now(datetime(2026, 7, 11, 8, 0), ["NVDA.US"]) is False
+
+
 class TestCircuitBreaker:
     def test_success_resets_fails(self):
         b = CircuitBreaker(threshold=3, cooldown_sec=60)

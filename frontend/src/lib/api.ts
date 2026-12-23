@@ -198,6 +198,8 @@ export interface MinuteKlineRow {
   close: number
   volume: number
   amount: number
+  /** tick 聚合路径附带该分钟末个 tick 的毫秒时间戳（美股跨日轴定位用） */
+  ts_ms?: number
 }
 
 export interface MinuteKlineSession {

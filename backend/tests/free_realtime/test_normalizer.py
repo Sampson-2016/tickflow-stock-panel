@@ -10,6 +10,7 @@ P0 重点：单位转换口径断言（避免百分数/小数、股/手混用）
 from __future__ import annotations
 
 import json
+from datetime import datetime
 
 import pytest
 
@@ -24,6 +25,7 @@ from app.data_providers.free_realtime.normalizer import (
     sina_key_to_symbol,
 )
 from app.data_providers.free_realtime.schemas import FREE_REALTIME_COLUMNS
+from app.markets import US_TZ
 
 # ── 新浪样本 ────────────────────────────────────────────────
 # 33 字段（含五档买卖盘），浦发银行 600000.SH
@@ -342,6 +344,10 @@ class TestSymbolConversion:
         assert project_symbol_to_tencent_key("02513.HK") == "hk02513"
         assert project_symbol_to_eastmoney_secid("02513.HK") == "116.02513"
 
+    def test_us_symbol_keys(self):
+        assert sina_key_to_symbol("gb_nvda") == "NVDA.US"
+        assert project_symbol_to_sina_key("NVDA.US") == "gb_nvda"
+
 
 _SINA_HK_SAMPLE = (
     'var hq_str_rt_hk02513="Z.AI,智谱,524.000,510.000,562.500,522.500,'
@@ -408,3 +414,66 @@ class TestNormalizeHK:
         assert row["last_price"] == pytest.approx(555.5)
         assert row["volume"] == pytest.approx(134772.58)
         assert row["change_pct"] == pytest.approx(0.0892)
+
+
+def _sina_us_sample(
+    regular_last: str = "134.9300",
+    regular_pct: str = "-4.60",
+    ext_last: str = "135.0987",
+    ext_time: str = "Dec 23 03:38AM EST",
+    regular_time: str = "Dec 22 04:00PM EST",
+) -> str:
+    f = [""] * 36
+    f[0], f[1], f[2], f[3] = "英伟达", regular_last, regular_pct, "2026-12-23 16:38:35"
+    f[4], f[5], f[6], f[7] = "-6.5100", "134.8950", "136.4500", "133.8900"
+    f[8], f[9] = "243.1200", "118.2500"
+    f[10], f[11], f[12] = "206977515", "289244270", "3238320000000"
+    f[13], f[14] = "9.34", "14.450000"
+    f[19] = "24000000000"
+    f[20] = "69"
+    f[21], f[22], f[23] = ext_last, "0.13", "0.17"
+    f[24], f[25], f[26] = ext_time, regular_time, "141.4400"
+    f[30] = "27996492768.5117"
+    return f'var hq_str_gb_nvda="{",".join(f)}";'
+
+
+class TestNormalizeUS:
+    def test_extended_session_price_chosen(self):
+        """夜盘/盘后更新时间晚于常规收盘 → 取扩展时段价，基准为最近常规收盘。"""
+        row = normalize_sina(_sina_us_sample()).row(0, named=True)
+        assert row["symbol"] == "NVDA.US"
+        assert row["name"] == "英伟达"
+        assert row["last_price"] == pytest.approx(135.0987)
+        assert row["prev_close"] == pytest.approx(134.93)
+        assert row["change_pct"] == pytest.approx((135.0987 - 134.93) / 134.93, rel=1e-6)
+        assert row["volume"] == pytest.approx(2069775.15)  # 股→手
+        assert row["amount"] == pytest.approx(27996492768.5117)
+        assert row["source"] == "sina"
+        expected_ts = int(datetime(2026, 12, 23, 3, 38, tzinfo=US_TZ).timestamp() * 1000)
+        assert row["ts_ms"] == expected_ts
+        # 美东 04:00 为日界：03:38 仍归属 12-22 美股交易日
+        assert str(row["trade_date"]) == "2026-12-22"
+
+    def test_regular_session_price_chosen(self):
+        """常规更新时间晚于扩展时段 → 取 f[1]，涨跌幅百分数转小数制。"""
+        text = _sina_us_sample(
+            ext_time="Dec 21 08:00PM EST", regular_time="Dec 22 04:00PM EST"
+        )
+        row = normalize_sina(text).row(0, named=True)
+        assert row["last_price"] == pytest.approx(134.93)
+        assert row["prev_close"] == pytest.approx(141.44)
+        assert row["change_pct"] == pytest.approx(-0.046)
+        assert str(row["trade_date"]) == "2026-12-22"
+
+    def test_zero_extended_price_falls_back_regular(self):
+        text = _sina_us_sample(ext_last="0.00")
+        row = normalize_sina(text).row(0, named=True)
+        assert row["last_price"] == pytest.approx(134.93)
+
+    def test_zero_regular_price_and_no_ext_ignored(self):
+        text = _sina_us_sample(regular_last="0.0000", ext_last="0.00")
+        assert normalize_sina(text).is_empty()
+
+    def test_columns_match_schema(self):
+        df = normalize_sina(_sina_us_sample())
+        assert df.columns == FREE_REALTIME_COLUMNS

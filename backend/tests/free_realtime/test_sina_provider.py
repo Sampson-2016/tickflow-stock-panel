@@ -21,6 +21,16 @@ _SINA_SAMPLE = (
 )
 
 
+_SINA_US_SAMPLE = (
+    'var hq_str_gb_nvda="英伟达,134.9300,-4.60,2026-12-23 16:38:35,-6.5100,'
+    '134.8950,136.4500,133.8900,243.1200,118.2500,206977515,289244270,'
+    '3238320000000,9.34,14.450000,0.00,0.00,0.00,0.00,24000000000,69,'
+    '135.0987,0.13,0.17,Dec 23 03:38AM EST,Dec 22 04:00PM EST,141.4400,'
+    '0,1,2026,27996492768.5117,135.9100,132.6000,696333846.5046,135.9000,'
+    '134.9300,5194703,1798015114";'
+)
+
+
 def _mock_resp(text: str) -> MagicMock:
     resp = MagicMock()
     resp.text = text
@@ -97,3 +107,33 @@ class TestSinaProvider:
         provider = SinaProvider(client=mock_client)
         df = provider.get_realtime(["600000.SH", "000001.SZ"])
         assert df.height == 2
+
+    def test_us_symbol_url_and_parse(self):
+        mock_client = MagicMock()
+        mock_client.get.return_value = _mock_resp(_SINA_US_SAMPLE)
+        provider = SinaProvider(client=mock_client)
+        df = provider.get_realtime(["NVDA.US"])
+        url = mock_client.get.call_args[0][0]
+        assert url.endswith("list=gb_nvda")
+        assert df.height == 1
+        row = df.row(0, named=True)
+        assert row["symbol"] == "NVDA.US"
+        assert row["last_price"] == pytest.approx(135.0987)
+        assert row["source"] == "sina"
+        assert provider.supports_symbol("NVDA.US") is True
+
+    def test_stamp_trade_date_by_market(self):
+        """轮询时间戳覆盖：A 股按北京日期，美股按美东 04:00 日界。"""
+        from datetime import UTC, datetime
+        from unittest.mock import patch
+
+        ts = datetime(2026, 12, 23, 8, 38, tzinfo=UTC).timestamp()
+        mock_client = MagicMock()
+        mock_client.get.return_value = _mock_resp(_SINA_SAMPLE + _SINA_US_SAMPLE)
+        provider = SinaProvider(client=mock_client)
+        with patch("app.data_providers.free_realtime.base.time.time", return_value=ts):
+            df = provider.get_realtime(["600000.SH", "NVDA.US"])
+        by_sym = {r["symbol"]: r for r in df.to_dicts()}
+        assert str(by_sym["600000.SH"]["trade_date"]) == "2026-12-23"
+        # 北京 12-23 16:38 = 美东 12-23 03:38，美东 04:00 日界下仍属 12-22 交易日
+        assert str(by_sym["NVDA.US"]["trade_date"]) == "2026-12-22"

@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import time
 from abc import ABC, abstractmethod
+from datetime import datetime, timedelta
 
 import polars as pl
+
+from app.markets import CN_TZ, MARKET_US, US_TZ, market_of
 
 # 默认 HTTP 超时（秒）。方案约束"一般不超过 3s"。
 DEFAULT_TIMEOUT_SEC = 3.0
@@ -50,21 +53,27 @@ class FreeRealtimeProvider(ABC):
         """
         raise NotImplementedError
 
+    def supports_symbol(self, symbol: str) -> bool:
+        """该 provider 是否支持此标的市场。默认不支持美股，支持的源按需覆写。"""
+        return market_of(str(symbol)) != MARKET_US
+
     @staticmethod
     def _stamp_poll_time(df: pl.DataFrame) -> pl.DataFrame:
         """用本地轮询时间覆盖 ts_ms，确保每次轮询是独立 tick。
 
         - 空 df 直接返回
-        - trade_date 由 ts_ms 派生（北京时间当日日期）
+        - A/港股 trade_date 取北京时间当日；美股取美东交易日（04:00 为日界）
         """
         if df.is_empty():
             return df
         now_ms = int(time.time() * 1000)
-        from datetime import datetime, timedelta, timezone
-
-        beijing_tz = timezone(timedelta(hours=8))
-        trade_date = datetime.fromtimestamp(now_ms / 1000, tz=beijing_tz).date()
+        cn_date = datetime.fromtimestamp(now_ms / 1000, tz=CN_TZ).date()
+        us_date = (datetime.fromtimestamp(now_ms / 1000, tz=US_TZ) - timedelta(hours=4)).date()
+        dates = [
+            us_date if market_of(str(sym)) == MARKET_US else cn_date
+            for sym in df["symbol"].to_list()
+        ]
         return df.with_columns([
             pl.lit(now_ms).alias("ts_ms"),
-            pl.lit(trade_date).alias("trade_date"),
+            pl.Series("trade_date", dates, dtype=pl.Date),
         ])

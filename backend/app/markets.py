@@ -13,8 +13,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as dt_time
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CN_TZ = timezone(timedelta(hours=8))
+try:
+    US_TZ = ZoneInfo("America/New_York")
+except ZoneInfoNotFoundError:  # Windows 等缺 tzdata 环境兜底（无 DST）
+    US_TZ = timezone(timedelta(hours=-5))
 
 MARKET_CN = "cn"
 MARKET_HK = "hk"

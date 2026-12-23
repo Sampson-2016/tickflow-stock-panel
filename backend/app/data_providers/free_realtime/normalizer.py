@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import polars as pl
 
@@ -23,7 +23,7 @@ from app.data_providers.free_realtime.schemas import (
     empty_realtime_df,
     infer_asset_type,
 )
-from app.markets import CN_TZ, market_of, normalize_symbol
+from app.markets import CN_TZ, US_TZ, market_of, normalize_symbol
 
 
 def _to_float(val, default: float | None = None) -> float | None:
@@ -89,24 +89,66 @@ def _parse_hk_time(date_str: str, time_str: str) -> tuple[int, date] | None:
     return int(dt.timestamp() * 1000), dt.date()
 
 
+def _parse_cn_datetime(raw: str) -> datetime | None:
+    """新浪美股 f[3] "2026-12-23 16:38:35"（北京时间）→ aware datetime。"""
+    if not raw:
+        return None
+    try:
+        return datetime.strptime(raw.strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=CN_TZ)
+    except ValueError:
+        return None
+
+
+def _parse_sina_us_et(raw: str, ref_dt: datetime) -> datetime | None:
+    """新浪美股美东时间 "Dec 23 03:38AM EST" → aware datetime（自动补年份）。"""
+    if not raw:
+        return None
+    tokens = raw.strip().split()
+    if len(tokens) < 4:
+        return None
+    # 去掉 EST/EDT 后缀，用 America/New_York 时区规则解析（自动处理夏令时）
+    body = " ".join(tokens[:-1])
+    ref_cn = ref_dt.astimezone(CN_TZ) if ref_dt.tzinfo else ref_dt.replace(tzinfo=CN_TZ)
+    best: datetime | None = None
+    for year in (ref_cn.year - 1, ref_cn.year, ref_cn.year + 1):
+        try:
+            naive = datetime.strptime(f"{year} {body}", "%Y %b %d %I:%M%p")
+        except ValueError:
+            return None
+        candidate = naive.replace(tzinfo=US_TZ)
+        if best is None or abs(candidate - ref_cn) < abs(best - ref_cn):
+            best = candidate
+    return best
+
+
+def _us_trade_date(dt_et: datetime) -> date:
+    """美股交易日以美东 04:00 为日界（盘前 04:00 至次日 04:00 夜盘）。"""
+    return (dt_et.astimezone(US_TZ) - timedelta(hours=4)).date()
+
+
 # ── 符号转换 ───────────────────────────────────────────────────
 def sina_key_to_symbol(key: str) -> str:
-    """sh600000 → 600000.SH；hk02513 / rt_hk02513 → 02513.HK。"""
+    """sh600000 → 600000.SH；hk02513 / rt_hk02513 → 02513.HK；gb_nvda → NVDA.US。"""
     k = key.lower()
     if k.startswith("rt_hk"):
         return normalize_symbol(f"hk{k[5:]}")
     if k.startswith("hk"):
         return normalize_symbol(k)
+    if k.startswith("gb_"):
+        return normalize_symbol(k[3:])
     if k.startswith(("sh", "sz", "bj")):
         return f"{k[2:]}.{k[:2].upper()}"
     return key
 
 
 def project_symbol_to_sina_key(symbol: str) -> str:
-    """600000.SH → sh600000；02513.HK → rt_hk02513（港股实时口径）。"""
+    """600000.SH → sh600000；02513.HK → rt_hk02513；NVDA.US → gb_nvda。"""
     code, _, ex = symbol.partition(".")
-    if market_of(symbol) == "hk":
+    market = market_of(symbol)
+    if market == "hk":
         return f"rt_hk{code}"
+    if market == "us":
+        return f"gb_{code.lower()}"
     return f"{ex.lower()}{code}"
 
 
@@ -196,6 +238,70 @@ def normalize_sina_hk(key: str, payload: str, source: str = "sina") -> pl.DataFr
     return pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA)
 
 
+def normalize_sina_us(key: str, payload: str, source: str = "sina") -> pl.DataFrame:
+    """新浪美股 hq_str_gb_nvda → 标准 DataFrame。
+
+    新浪美股价 f[1] 为常规时段最新价，f[21] 为盘前/盘后/夜盘最新价，
+    f[24]/f[25] 为两者的美东更新时间；取更新时间更晚的一侧作为最新价。
+    扩展时段涨跌基准用最近常规收盘价 f[1]，成交量 f[10] 为股需 /100 转手。
+    """
+    f = payload.split(",")
+    if len(f) < 27:
+        return empty_realtime_df()
+    symbol = sina_key_to_symbol(key)
+    cn_dt = _parse_cn_datetime(f[3])
+    ref_dt = cn_dt or datetime.now(CN_TZ)
+    regular_last = _to_float(f[1])
+    ext_last = _to_float(f[21])
+    regular_dt = _parse_sina_us_et(f[25], ref_dt)
+    ext_dt = _parse_sina_us_et(f[24], ref_dt)
+
+    use_ext = (
+        ext_last is not None
+        and ext_last > 0
+        and ext_dt is not None
+        and (regular_dt is None or ext_dt > regular_dt)
+    )
+    if use_ext:
+        last = ext_last
+        prev_close = regular_last if regular_last and regular_last > 0 else _to_float(f[26])
+        change_pct = _change_pct(last, prev_close)
+        event_dt = ext_dt
+        trade_date = _us_trade_date(ext_dt)
+    else:
+        last = regular_last
+        if last is None or last <= 0:
+            return empty_realtime_df()
+        prev_close = _to_float(f[26])
+        change_pct = _to_float(f[2])
+        change_pct = change_pct / 100 if change_pct is not None else _change_pct(last, prev_close)
+        event_dt = regular_dt or cn_dt
+        trade_date = _us_trade_date(regular_dt) if regular_dt else (cn_dt.date() if cn_dt else None)
+
+    volume_shares = _to_float(f[10])
+    row = {
+        "symbol": symbol,
+        "name": f[0],
+        "asset_type": infer_asset_type(symbol),
+        "last_price": last,
+        "open": _to_float(f[5]),
+        "prev_close": prev_close,
+        "high": _to_float(f[6]),
+        "low": _to_float(f[7]),
+        "change_pct": change_pct,
+        "volume": volume_shares / 100 if volume_shares is not None else None,
+        "amount": _to_float(f[30]) if len(f) > 30 else None,
+        "bid1_price": None,
+        "ask1_price": None,
+        "bid1_volume": None,
+        "ask1_volume": None,
+        "source": source,
+        "ts_ms": int(event_dt.timestamp() * 1000) if event_dt else None,
+        "trade_date": trade_date,
+    }
+    return pl.DataFrame([row], schema=FREE_REALTIME_SCHEMA)
+
+
 def normalize_sina(raw_text: str, source: str = "sina") -> pl.DataFrame:
     """新浪 hq.sinajs.cn 响应 → 标准化 DataFrame。
 
@@ -208,6 +314,11 @@ def normalize_sina(raw_text: str, source: str = "sina") -> pl.DataFrame:
     for m in _SINA_RE.finditer(raw_text):
         key, payload = m.group(1), m.group(2)
         if not payload:
+            continue
+        if key.lower().startswith("gb_"):
+            us_df = normalize_sina_us(key, payload, source)
+            if not us_df.is_empty():
+                rows.append(us_df.row(0, named=True))
             continue
         if key.lower().startswith(("hk", "rt_hk")):
             hk_df = normalize_sina_hk(key, payload, source)

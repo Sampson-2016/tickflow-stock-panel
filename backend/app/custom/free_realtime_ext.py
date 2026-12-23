@@ -1072,13 +1072,25 @@ def _real_loop() -> None:
         if not sources:
             time.sleep(1.0)
             continue
-        idx = _test_state.setdefault("real_idx", 0) % len(sources)
+        symbols_all = scheduler.collect_symbols()
+        eligible = []
+        for name in sources:
+            try:
+                p = get_provider(name)
+            except ValueError:
+                continue
+            if any(p.supports_symbol(s) for s in symbols_all):
+                eligible.append(name)
+        if not eligible:
+            time.sleep(1.0)
+            continue
+        idx = _test_state.setdefault("real_idx", 0) % len(eligible)
         with _test_state["lock"]:
             _test_state["real_idx"] = idx + 1
-        source = sources[idx]
+        source = eligible[idx]
         try:
             provider = get_provider(source)
-            symbols = scheduler.collect_symbols()
+            symbols = [s for s in symbols_all if provider.supports_symbol(s)]
             if symbols:
                 df = provider.get_realtime(symbols)
                 if not df.is_empty():

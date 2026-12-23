@@ -172,10 +172,18 @@ class TestSymbolConversion:
         assert fresh_module.is_hk_stock("600519.SH") is False
         assert fresh_module.is_hk_stock("AAPL.US") is False
 
+    def test_is_us_stock(self, fresh_module):
+        assert fresh_module.is_us_stock("AAPL.US") is True
+        assert fresh_module.is_us_stock("NVDA.US") is True
+        assert fresh_module.is_us_stock("00700.HK") is False
+        assert fresh_module.is_us_stock("600519.SH") is False
+
     def test_is_supported_symbol(self, fresh_module):
         assert fresh_module.is_supported_symbol("600519.SH") is True
         assert fresh_module.is_supported_symbol("00700.HK") is True
-        assert fresh_module.is_supported_symbol("AAPL.US") is False
+        assert fresh_module.is_supported_symbol("AAPL.US") is True
+        # 无后缀格式仍不接受
+        assert fresh_module.is_supported_symbol("AAPL") is False
         # 指数: 本期也接受 (走 A 股通道), 阈值在评估器内仍按 change_pct 算
         assert fresh_module.is_supported_symbol("000300.SH") is True
 
@@ -623,6 +631,29 @@ class TestSignalEvaluator:
         # 港股不应该出现 KIND_VOLUME / KIND_BIG_ORDER
         assert all(s.kind == fresh_module.KIND_PRICE for s in sigs if s.symbol.endswith(".HK"))
 
+    def test_us_price_change_threshold_buy(self, fresh_module):
+        """美股: 统一行情字段 now/prev_close 触发涨跌幅阈值, 跳过盘口与量比。"""
+        ev = fresh_module.SignalEvaluator()
+        quotes = {"NVDA.US": {
+            "name": "英伟达", "now": 135.0, "prev_close": 130.0,
+            "volume": 100000.0, "amount": 1e8,
+        }}
+        sigs = ev.evaluate(quotes, _legacy_cfg(fresh_module), now_ms=1)
+        kinds = [s.kind for s in sigs]
+        assert fresh_module.KIND_PRICE in kinds
+        assert fresh_module.KIND_VOLUME not in kinds
+        assert fresh_module.KIND_BIG_ORDER not in kinds
+        s = next(s for s in sigs if s.kind == fresh_module.KIND_PRICE)
+        assert s.change_pct == pytest.approx(3.846, rel=0.01)
+        assert s.prev_close == 130.0
+        assert s.price == pytest.approx(135.0)
+
+    def test_us_trade_day_uses_eastern_4am_boundary(self, fresh_module):
+        """北京 12-23 03:00 (美东 12-22 14:00) 仍属美东 12-22 交易日。"""
+        ts_ms = int(datetime(2026, 12, 23, 3, 0).timestamp() * 1000)
+        assert fresh_module.SignalEvaluator._day_of(ts_ms, "NVDA.US") == "2026-12-22"
+        assert fresh_module.SignalEvaluator._day_of(ts_ms, "600519.SH") == "2026-12-23"
+
 
 # ── CooldownTracker ────────────────────────────────────────
 
@@ -883,9 +914,15 @@ class TestPositionTStore:
     def test_add_rejects_unsupported_market(self, fresh_module):
         store = fresh_module.PositionTStore()
         with pytest.raises(ValueError, match="不支持的市场"):
-            store.add("AAPL.US")
-        with pytest.raises(ValueError, match="不支持的市场"):
             store.add("600519")  # 无后缀, 不被识别
+        with pytest.raises(ValueError, match="不支持的市场"):
+            store.add("BAD.SYMBOL")
+
+    def test_add_us_stock(self, fresh_module):
+        store = fresh_module.PositionTStore()
+        entry = store.add("NVDA.US", name="英伟达")
+        assert entry["symbol"] == "NVDA.US"
+        assert entry["name"] == "英伟达"
 
     def test_remove(self, fresh_module):
         store = fresh_module.PositionTStore()
@@ -1026,8 +1063,17 @@ class TestPositionRoutes:
 
     def test_add_rejects_unsupported(self, fresh_module):
         client = self._client(fresh_module)
-        r = client.post("/api/custom/t-signal/positions", json={"symbol": "AAPL.US"})
+        r = client.post("/api/custom/t-signal/positions", json={"symbol": "600519"})
         assert r.status_code == 400
+
+    def test_add_us_stock_accepted(self, fresh_module):
+        client = self._client(fresh_module)
+        r = client.post(
+            "/api/custom/t-signal/positions",
+            json={"symbol": "NVDA.US", "name": "英伟达"},
+        )
+        assert r.status_code == 200
+        assert r.json()["symbol"] == "NVDA.US"
 
     def test_remove_position(self, fresh_module):
         client = self._client(fresh_module)

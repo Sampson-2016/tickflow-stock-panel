@@ -63,6 +63,7 @@ export function aggregateTicksToMinuteRows(
     low: number
     volume: number
     amount: number
+    tsMs: number
   }
   const byMinute = new Map<string, MinuteAcc>()
   let prevVol = 0
@@ -78,9 +79,10 @@ export function aggregateTicksToMinuteRows(
     prevAmt = t.amount
     let acc = byMinute.get(key)
     if (!acc) {
-      acc = { open: t.price, close: t.price, high: t.price, low: t.price, volume: 0, amount: 0 }
+      acc = { open: t.price, close: t.price, high: t.price, low: t.price, volume: 0, amount: 0, tsMs: t.tsMs }
       byMinute.set(key, acc)
     }
+    acc.tsMs = t.tsMs
     acc.close = t.price
     if (t.price > acc.high) acc.high = t.price
     if (t.price < acc.low) acc.low = t.price
@@ -89,7 +91,8 @@ export function aggregateTicksToMinuteRows(
   }
   const priceDecimals = inferPriceDecimals(sorted.map((t) => t.price))
   const rows: MinuteKlineRow[] = []
-  for (const [key, acc] of Array.from(byMinute.entries()).sort()) {
+  // 按真实时间排序：美股交易时段跨 UTC 日界，不能按 HH:mm 字符串排序
+  for (const [key, acc] of Array.from(byMinute.entries()).sort((a, b) => a[1].tsMs - b[1].tsMs)) {
     rows.push({
       datetime: `${key}:00Z`,
       open: Number(acc.open.toFixed(priceDecimals)),
@@ -98,6 +101,7 @@ export function aggregateTicksToMinuteRows(
       close: Number(acc.close.toFixed(priceDecimals)),
       volume: Math.max(0, Math.floor(acc.volume)),
       amount: Math.max(0, Math.round(acc.amount)),
+      ts_ms: acc.tsMs,
     })
   }
   return rows

@@ -21,7 +21,7 @@ from typing import ClassVar
 from app.config import settings
 from app.data_providers.free_realtime.registry import get_provider
 from app.data_providers.free_realtime.schemas import empty_realtime_df
-from app.markets import CN_TZ, MARKET_CN, MARKET_HK, market_of
+from app.markets import CN_TZ, MARKET_CN, MARKET_HK, MARKET_US, US_TZ, market_of
 from app.services.free_realtime import config as fr_config
 from app.services.free_realtime.store import RealtimeStore
 
@@ -92,25 +92,54 @@ def _in_sessions(t: dt_time, sessions: tuple[tuple[dt_time, dt_time], ...]) -> b
     return any(start <= t < end for start, end in sessions)
 
 
+def _to_cn_tz(now: datetime) -> datetime:
+    if now.tzinfo is None:
+        return now.replace(tzinfo=CN_TZ)
+    return now.astimezone(CN_TZ)
+
+
+def _is_us_capture_now(now: datetime) -> bool:
+    """美股 24x5 抓取时段（美东时间，含盘前/盘中/盘后/夜盘）。
+
+    - 周一至周四：全天（夜盘延续到次日 04:00）
+    - 周五：00:00-20:00（20:00 后周末休市）
+    - 周日：20:00-24:00（夜盘开市）
+    - 周六：不抓
+    """
+    aware = now if now.tzinfo is not None else now.replace(tzinfo=CN_TZ)
+    et = aware.astimezone(US_TZ)
+    wd, t = et.weekday(), et.time()
+    if wd == 6:
+        return t >= dt_time(20, 0)
+    if wd == 5:
+        return False
+    if wd == 4:
+        return t < dt_time(20, 0)
+    return True
+
+
 def is_capture_now(dt: datetime | None = None, symbols: list[str] | None = None) -> bool:
     """当前是否处于免费行情抓取时段。
 
     - 不传 symbols：保持旧口径 A 股 9:15-11:30 + 13:00-15:00（兼容既有调用/测试）
-    - 传 symbols：按标的所属市场判断，任一 A 股或港股在交易即抓取。
-      港股覆盖 9:15-12:00 / 13:00-16:00，解决 A 股 15:00 收盘后
-      智谱等港股停更的问题。
+    - 传 symbols：按标的所属市场判断，任一市场在交易即抓取。
+      港股 9:15-12:00 / 13:00-16:00；美股按美东 24x5
+      （盘前/盘中/盘后/夜盘，自动处理夏令时）。
     """
     now = dt or datetime.now(CN_TZ)
-    if now.weekday() >= 5:  # 5=Sat, 6=Sun
-        return False
-    t = now.time()
+    cn_now = _to_cn_tz(now)
     if not symbols:
-        return _in_sessions(t, _CAPTURE_SESSIONS)
+        if cn_now.weekday() >= 5:  # 5=Sat, 6=Sun
+            return False
+        return _in_sessions(cn_now.time(), _CAPTURE_SESSIONS)
 
     markets = {market_of(str(s)) for s in symbols if s}
-    if MARKET_HK in markets and _in_sessions(t, _HK_CAPTURE_SESSIONS):
-        return True
-    return MARKET_CN in markets and _in_sessions(t, _CAPTURE_SESSIONS)
+    if cn_now.weekday() < 5:
+        if MARKET_HK in markets and _in_sessions(cn_now.time(), _HK_CAPTURE_SESSIONS):
+            return True
+        if MARKET_CN in markets and _in_sessions(cn_now.time(), _CAPTURE_SESSIONS):
+            return True
+    return MARKET_US in markets and _is_us_capture_now(now)
 
 
 class CircuitBreaker:
@@ -346,14 +375,26 @@ class FreeRealtimeScheduler:
         if not active:
             self._last_error = "all sources broken"
             return
+        # 只从支持当前批次标的的源里选（美股仅新浪支持，避免腾讯/东财误解析）
+        eligible: list[tuple[str, object]] = []
+        for name in active:
+            try:
+                candidate = get_provider(name)
+            except ValueError:
+                continue
+            if any(candidate.supports_symbol(sym) for sym in symbols):
+                eligible.append((name, candidate))
+        if not eligible:
+            self._last_error = "no source supports current symbols"
+            return
         # round-robin 选下一个可用源
-        self._source_idx %= len(active)
-        source = active[self._source_idx]
+        self._source_idx %= len(eligible)
+        source, provider = eligible[self._source_idx]
         self._source_idx += 1
 
-        provider = get_provider(source)
+        batch = [s for s in symbols if provider.supports_symbol(s)]
         try:
-            df = provider.get_realtime(symbols)
+            df = provider.get_realtime(batch)
         except Exception as e:
             self._last_error = f"{source} fetch failed: {e}"
             broken = self._breakers.mark_fail(source)

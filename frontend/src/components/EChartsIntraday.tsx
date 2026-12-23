@@ -22,6 +22,7 @@ import {
   categoryAxis,
   compressMinute,
   decompressMinute,
+  etMinutesOfTs,
   marketOf,
   tickSpec,
   type Market,
@@ -236,6 +237,19 @@ function getLimitPrices(prevClose: number, priceLimit?: PriceLimitInfo): {
  * 这里把每个点映射到「已交易分钟」位置（compressMinute），午休自动折叠，
  * 且同一套轴天然支持 A股/港股不同交易时段（见 tradingSessions.ts）。
  */
+function tickRowX(row: MinuteKlineRow, spec: MarketSpec): number {
+  const minute = spec.useEastern && typeof row.ts_ms === 'number'
+    ? etMinutesOfTs(row.ts_ms)
+    : beijingMinutesOfDay(row.datetime)
+  return compressMinute(minute, spec)
+}
+
+function tickTsX(ts: number, spec: MarketSpec): number {
+  if (spec.useEastern) return compressMinute(etMinutesOfTs(ts), spec)
+  const d = new Date(ts)
+  return compressMinute(d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60, spec)
+}
+
 function buildTickOption(
   data: MinuteKlineRow[],
   prevClose: number | undefined,
@@ -252,8 +266,8 @@ function buildTickOption(
   tradeMarks: IntradayTradeMark[] = [],
   priceDecimals = 2,
 ): EChartsOption {
-  // 每个点映射到压缩交易分钟位置（午休/非交易段折叠到段边界）
-  const xs = data.map((row) => compressMinute(beijingMinutesOfDay(row.datetime), spec))
+  // 每个点映射到压缩交易分钟位置（午休/非交易段折叠到段边界；美股按美东时段）
+  const xs = data.map((row) => tickRowX(row, spec))
   const closePairs: [number, number][] = []
   const avgPairs: [number, number][] = []
   const volPairs: [number, number][] = []
@@ -348,10 +362,7 @@ function buildTickOption(
     })),
   })
   // T 信号 B/S 标记: ts_ms → 压缩交易分钟定位
-  series.push(...tradeMarkSeries(tradeMarks, (ts) => {
-    const d = new Date(ts)
-    return compressMinute(d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60, spec)
-  }))
+  series.push(...tradeMarkSeries(tradeMarks, (ts) => tickTsX(ts, spec)))
 
   return {
     backgroundColor: 'transparent',
@@ -541,7 +552,7 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
   if (tickMode) {
     // 从 times 推断 showCallAuction：times[0] === "09:15" 表示含集合竞价段
     const showCallAuction = times.length > 0 && times[0] === '09:15'
-    return buildTickOption(data, prevClose, avgPrices, lineColor, areaColor, yMode, ct, tickSpec(market, showCallAuction), priceLimit, showLimitLines, showAvgLine, priceLines, tradeMarks, priceDecimals)
+    return buildTickOption(data, prevClose, avgPrices, lineColor, areaColor, yMode, ct, tickSpec(market, showCallAuction, data[0]?.ts_ms), priceLimit, showLimitLines, showAvgLine, priceLines, tradeMarks, priceDecimals)
   }
   // 将数据映射到全天时间轴上的正确位置
   const timeIndexMap = new Map(times.map((t, i) => [t, i]))
@@ -877,9 +888,11 @@ export function EChartsIntraday({
   // 让 closes 数组中"未发生分钟点"保持 null，配合 connectNulls:false + areaStyle:undefined，
   // echarts 只画已发生的点，新数据从左往右逐步增长。
   const times = useMemo(
-    () => (market === 'HK'
-      ? categoryAxis('HK', false).times
-      : (showCallAuction ? FULL_DAY_TIMES_WITH_CALL : FULL_DAY_TIMES)),
+    () => (market === 'US'
+      ? []
+      : market === 'HK'
+        ? categoryAxis('HK', false).times
+        : (showCallAuction ? FULL_DAY_TIMES_WITH_CALL : FULL_DAY_TIMES)),
     [market, showCallAuction],
   )
 
@@ -980,8 +993,8 @@ export function EChartsIntraday({
 
     if (data.length > 0) {
       // tick 模式 hover 用: 每行的压缩交易分钟位置（与 buildTickOption 同口径）
-      const spec = tickSpec(market, times[0] === '09:15')
-      rowXsRef.current = data.map((row) => compressMinute(beijingMinutesOfDay(row.datetime), spec))
+      const spec = tickSpec(market, times[0] === '09:15', data[0]?.ts_ms)
+      rowXsRef.current = data.map((row) => tickRowX(row, spec))
       // 构建全日索引 → 数据索引 的映射（基于当前 times 数组）
       const timeIndexMap = new Map(times.map((t, i) => [t, i]))
       const mapping = new Map<number, number>()
@@ -1028,8 +1041,8 @@ export function EChartsIntraday({
 
   return (
     <div className="w-full">
-      {/* 按钮行: 左侧「显示竞价」切换，右侧 Y 轴模式切换 */}
-      {showLimitLines && <div className="flex items-center justify-between px-1 pb-0.5">
+      {/* 按钮行: 左侧「显示竞价」切换，右侧 Y 轴模式切换（美股无竞价/涨跌停，不展示） */}
+      {showLimitLines && market !== 'US' && <div className="flex items-center justify-between px-1 pb-0.5">
         <button
           onClick={() => setShowCallAuction(v => !v)}
           className={`px-2.5 py-0.5 text-[10px] font-mono cursor-pointer transition-colors rounded border ${

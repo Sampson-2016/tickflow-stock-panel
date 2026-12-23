@@ -119,25 +119,29 @@ class RealtimeStore:
             self._flush_to_parquet(rows, sym, kind)
 
     def _flush_to_parquet(self, rows: list[dict], symbol: str, kind: str) -> None:
-        try:
-            trade_date = rows[0].get("trade_date")
-            if not trade_date:
-                return
-            day_dir = _root(self._data_dir, kind) / str(trade_date)
-            day_dir.mkdir(parents=True, exist_ok=True)
-            path = day_dir / f"{symbol}.parquet"
-            new_df = pl.DataFrame(rows, schema=FREE_REALTIME_SCHEMA).select(FREE_REALTIME_COLUMNS)
-            if path.exists():
-                # 读取已有 + 合并 + 按 ts_ms 去重 + 排序
-                old = pl.read_parquet(path)
-                merged = pl.concat([old, new_df]).unique(
-                    subset=["symbol", "ts_ms"], keep="last"
-                ).sort("ts_ms")
-                merged.write_parquet(path)
-            else:
-                new_df.write_parquet(path)
-        except Exception as e:
-            logger.warning("free_realtime flush failed kind=%s sym=%s: %s", kind, symbol, e)
+        # 混合市场批次可能落在不同交易日（美股按美东交易日、A/港股按北京日期），逐日分组落盘
+        by_date: dict[str, list[dict]] = {}
+        for row in rows:
+            d = row.get("trade_date")
+            if d:
+                by_date.setdefault(str(d), []).append(row)
+        for trade_date, day_rows in by_date.items():
+            try:
+                day_dir = _root(self._data_dir, kind) / trade_date
+                day_dir.mkdir(parents=True, exist_ok=True)
+                path = day_dir / f"{symbol}.parquet"
+                new_df = pl.DataFrame(day_rows, schema=FREE_REALTIME_SCHEMA).select(FREE_REALTIME_COLUMNS)
+                if path.exists():
+                    # 读取已有 + 合并 + 按 ts_ms 去重 + 排序
+                    old = pl.read_parquet(path)
+                    merged = pl.concat([old, new_df]).unique(
+                        subset=["symbol", "ts_ms"], keep="last"
+                    ).sort("ts_ms")
+                    merged.write_parquet(path)
+                else:
+                    new_df.write_parquet(path)
+            except Exception as e:
+                logger.warning("free_realtime flush failed kind=%s sym=%s: %s", kind, symbol, e)
 
     # ── 读取 ───────────────────────────────────────────────
     def list_today(self, symbol: str, kind: str = "real") -> pl.DataFrame:

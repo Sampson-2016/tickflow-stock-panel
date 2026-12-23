@@ -29,7 +29,7 @@ interface SearchHit {
 /**
  * 添加持仓 T 标的弹窗 — 复用项目 instrumentSearch 体验。
  *
- * A 股 / ETF 用搜索框（与自选添加一致）；港股用单独快捷输入（项目 search 端点
+ * A 股 / ETF / 美股用搜索框（与自选添加一致）；港股用单独快捷输入（项目 search 端点
  * 默认 market=cn 不返回港股, 这是底层 API 的限制而非本模块选择)。
  */
 export function AddPositionDialog({ open, onClose, onAdded, title, onAdd, hideHkInput }: Props) {
@@ -149,7 +149,7 @@ export function AddPositionDialog({ open, onClose, onAdded, title, onAdd, hideHk
             <input
               ref={inputRef}
               type="text"
-              placeholder="搜索 A 股 / ETF (代码 / 名称 / 拼音)"
+              placeholder="搜索 A 股 / ETF / 美股 (代码 / 名称 / 拼音)"
               value={query}
               onChange={(e) => { setQuery(e.target.value); setOpen(true); setActiveIdx(-1) }}
               onFocus={() => { if (query.trim()) setOpen(true) }}
@@ -182,7 +182,7 @@ export function AddPositionDialog({ open, onClose, onAdded, title, onAdd, hideHk
           )}
           {open_ && query.trim() && results.length === 0 && !search.isLoading && (
             <div className="absolute z-10 mt-1 w-full px-3 py-2 bg-surface border border-border rounded-card text-xs text-muted">
-              无匹配结果 — 若要添加港股请用下方输入框
+              无匹配结果 — 港股请用下方输入框，美股请输入完整代码（如 NVDA.US）搜索
             </div>
           )}
         </div>
@@ -227,7 +227,7 @@ export function AddPositionDialog({ open, onClose, onAdded, title, onAdd, hideHk
           </button>
         </div>
         <p className="text-[11px] text-muted mb-3">
-          项目 search 端点默认只返回 A 股/ETF; 港股 (.HK 后缀) 走此快捷入口。
+          项目 search 端点默认只返回 A 股/ETF/美股; 港股 (.HK 后缀) 走此快捷入口。
         </p>
           </>
         )}

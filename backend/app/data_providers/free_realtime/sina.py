@@ -33,6 +33,9 @@ class SinaProvider(FreeRealtimeProvider):
 
     name = "sina"
 
+    def supports_symbol(self, symbol: str) -> bool:
+        return True
+
     def __init__(
         self,
         timeout: float = DEFAULT_TIMEOUT_SEC,
