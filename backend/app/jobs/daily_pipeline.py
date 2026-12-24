@@ -188,17 +188,27 @@ def run_market_sync(
         emit("sync_daily", 12 + int(30 * cur / tot),
              f"日K 批次 {cur}/{tot}", stage_pct=int(100 * cur / tot), skip_log=True)
 
-    df = kline_sync.sync_daily_batch(
+    # 流式落盘: 每段拉完即按日分区写 parquet 并释放内存, 避免全市场 OOM
+    daily_rows = 0
+
+    def _persist_segment(part: pl.DataFrame) -> None:
+        nonlocal daily_rows
+        if part.is_empty():
+            return
+        daily_rows += part.height
+        repo.append_daily(part, market=market)
+
+    kline_sync.sync_daily_batch(
         universe,
         batch_size=100, rpm=60,
         start_time=start, end_time=end,
         on_chunk_done=_chunk,
         adjust="forward",
+        on_segment=_persist_segment,
     )
-    if df.is_empty():
+    if daily_rows == 0:
         emit("sync_daily", 45, f"{market} 日K 未获取到数据")
         return {"universe": len(universe), "daily_rows": 0, "enriched_rows": 0, "skipped": skipped}
-    daily_rows = repo.append_daily(df, market=market)
     emit("sync_daily", 45, f"{market} 日K 写入 {daily_rows} 行")
     _invalidate(f"kline_daily_{market}")
 

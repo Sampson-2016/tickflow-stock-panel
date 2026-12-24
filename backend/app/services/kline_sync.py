@@ -95,7 +95,9 @@ def sync_daily_batch(symbols: list[str],
                      end_time: datetime | None = None,
                      on_chunk_done: Callable[[int, int], None] | None = None,
                      failed_out: list[str] | None = None,
-                     adjust: str = "none") -> pl.DataFrame:
+                     adjust: str = "none",
+                     on_segment: Callable[[pl.DataFrame], None] | None = None,
+                     segment_chunks: int = 5) -> pl.DataFrame:
     """批量拉取多股日 K。
 
     优先使用 start_time / end_time 区间 + count=10000,确保覆盖完整时间段。
@@ -106,11 +108,23 @@ def sync_daily_batch(symbols: list[str],
 
     failed_out: 可选出参。拉取失败的分块标的会追加进该 list, 供上层判定「部分失败」
                 而非静默当成功(某分块断网 → 这些标的本轮未更新, 保持旧数据)。
+
+    on_segment: 流式落盘回调 (与 sync_minute_batch 同契约)。传入时每累积
+        segment_chunks 个 chunk 就 concat 后回调并清空缓冲, 结果不进入全局 out,
+        函数末尾返回空 DataFrame, 由调用方在回调中累计写入行数。内存峰值从
+        「全量」降到「单段」, 避免全市场同步时 DataFrame 累积 + concat 翻倍 OOM。
+        不传时保持原契约: 全量累积后一次性 concat 返回。
+    segment_chunks: 流式模式下每段包含的 chunk 数, 权衡内存与 parquet 重写次数。
+        默认 5, 小内存机器可调小 (最小 1)。
     """
     tf = get_client()
-    out: list[pl.DataFrame] = []
+    out: list[pl.DataFrame] = []       # 仅 on_segment=None 时使用
+    seg_out: list[pl.DataFrame] = []   # 流式模式段内缓冲
     chunks = chunked(symbols, batch_size)
     failed_syms: list[str] = []
+    total_chunks = len(chunks)
+    flush_size = max(1, int(segment_chunks))
+    seg_chunk_count = 0  # 流式模式已缓冲的 chunk 数(一个 chunk 可产生多个标的 df)
 
     for i, chunk in enumerate(chunks):
         sleep_between_batches(i, rpm)
@@ -128,21 +142,33 @@ def sync_daily_batch(symbols: list[str],
                                       as_dataframe=True, show_progress=False)
         except Exception as e:  # noqa: BLE001
             logger.warning("batch fetch failed for %d symbols (chunk %d/%d): %s",
-                           len(chunk), i + 1, len(chunks), e)
+                           len(chunk), i + 1, total_chunks, e)
             failed_syms.extend(chunk)
             continue
 
         # 兼容两种形态:dict[sym → df] 和扁平 df
+        buf = seg_out if on_segment is not None else out
         if isinstance(raw, dict):
             for sym, sub in raw.items():
                 if sub is None or len(sub) == 0:
                     continue
-                out.append(_normalize_daily(sub, default_symbol=sym))
+                buf.append(_normalize_daily(sub, default_symbol=sym))
         elif raw is not None and len(raw) > 0:
-            out.append(_normalize_daily(raw))
+            buf.append(_normalize_daily(raw))
+        del raw
+
+        # 段满即落盘并释放, 避免全量累积
+        if on_segment is not None:
+            seg_chunk_count += 1
+            if seg_chunk_count >= flush_size:
+                merged = pl.concat(seg_out, how="diagonal_relaxed")
+                seg_out.clear()
+                seg_chunk_count = 0
+                on_segment(merged)
+                del merged
 
         if on_chunk_done:
-            on_chunk_done(i + 1, len(chunks))
+            on_chunk_done(i + 1, total_chunks)
 
     # 部分失败可见化: 聚合一条 WARNING(而非只有逐块 debug/warning), 并回传出参。
     if failed_syms:
@@ -150,6 +176,13 @@ def sync_daily_batch(symbols: list[str],
                        len(failed_syms), len(symbols), failed_syms[:10])
         if failed_out is not None:
             failed_out.extend(failed_syms)
+
+    if on_segment is not None:
+        # 尾段 flush
+        if seg_out:
+            on_segment(pl.concat(seg_out, how="diagonal_relaxed"))
+            seg_out.clear()
+        return pl.DataFrame()
 
     if not out:
         return pl.DataFrame()
@@ -209,16 +242,26 @@ def sync_and_persist_daily_batch(
     end_time = end_date or datetime.now()
     start_time = start_date or (end_time - timedelta(days=365))
 
-    df = sync_daily_batch(
+    # 流式落盘: 每 segment_chunks 个 chunk 即写 parquet 并释放内存,
+    # 避免全市场同步时全量 DataFrame 累积 + concat 翻倍触发 OOM。
+    total_rows = 0
+
+    def _persist_segment(part: pl.DataFrame) -> None:
+        nonlocal total_rows
+        if part.is_empty():
+            return
+        total_rows += part.height
+        repo.append_daily(part)
+
+    sync_daily_batch(
         symbols, count=count, batch_size=limit.batch, rpm=limit.rpm,
         start_time=start_time, end_time=end_time,
         on_chunk_done=on_chunk_done,
+        on_segment=_persist_segment,
     )
 
-    if df.is_empty():
+    if total_rows == 0:
         return 0
-
-    repo.append_daily(df)
 
     try:
         d = repo.store.data_dir.as_posix()
@@ -229,7 +272,7 @@ def sync_and_persist_daily_batch(
     except Exception as e:  # noqa: BLE001
         logger.warning("refresh view failed: %s", e)
 
-    return df.height
+    return total_rows
 
 
 def sync_daily_by_quotes(repo: KlineRepository) -> int:
