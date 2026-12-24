@@ -26,7 +26,22 @@ import { StockIntradayChart } from '@/components/StockIntradayChart'
 const QK = ['free-realtime-test'] as const
 const collectKey = () => [...QK, 'collect-symbols'] as const
 // mock 虚拟时钟起点白名单（与后端 _ALLOWED_START_TIMES 一致）
-const START_TIMES = ['09:15', '09:30', '10:30', '11:00', '13:00', '14:00'] as const
+const START_TIMES = [
+  '09:15', '09:30', '10:30', '11:00', '13:00', '14:00',
+  '21:30', '22:30',
+] as const
+
+/** 指定日期(默认今天)美股常规开盘对应的北京时间（自动处理夏令时/冬令时） */
+function usOpenBeijing(replayDate?: string): string {
+  const d = replayDate ? new Date(`${replayDate}T12:00:00Z`) : new Date()
+  const name = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York',
+    timeZoneName: 'shortOffset',
+  }).formatToParts(d).find((p) => p.type === 'timeZoneName')?.value ?? 'GMT-5'
+  const m = name.match(/GMT([+-])(\d+)/)
+  const isDst = !!m && m[1] === '-' && Number(m[2]) <= 4
+  return isDst ? '21:30' : '22:30'
+}
 
 export function FreeRealtimeTestPage() {
   const qc = useQueryClient()
@@ -361,7 +376,9 @@ export function FreeRealtimeTestPage() {
             <span className="text-sm text-muted-foreground">
               mock 时间起点
               <span className="ml-1 text-xs text-muted-foreground/70">
-                从该时刻按倍率节奏生成 tick（1x 即真实交易节奏，画完整天约 5.25 小时；最高 1200x）
+                北京钟面时间（1x 即真实交易节奏；最高 1200x）。美股常规开盘美东 09:30 =
+                北京 {usOpenBeijing(mode === 'real' && replayDate ? replayDate : undefined)}
+                （夏令时/冬令时自动切换）
               </span>
             </span>
             <div className="mt-1 flex flex-wrap gap-2">

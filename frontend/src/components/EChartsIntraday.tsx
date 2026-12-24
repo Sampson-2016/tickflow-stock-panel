@@ -23,10 +23,15 @@ import {
   compressMinute,
   decompressMinute,
   etMinutesOfTs,
+  etTimeLabelOfTs,
   marketOf,
   tickSpec,
+  usSessionContains,
+  usSessionLabelOfTs,
+  US_SESSION_TABS,
   type Market,
   type MarketSpec,
+  type UsSessionKey,
 } from '@/lib/tradingSessions'
 
 type YMode = 'adaptive' | 'limit'
@@ -177,6 +182,7 @@ function intradayTooltipHtml(
   ct: ChartTheme,
   showAvg: boolean,
   priceDecimals = 2,
+  useEastern = false,
 ): string {
   const hasPrev = prevClose != null && Number.isFinite(prevClose) && prevClose > 0
   const pct = hasPrev ? ((row.close - prevClose) / prevClose) * 100 : null
@@ -187,7 +193,10 @@ function intradayTooltipHtml(
     `<div style="display:flex;justify-content:space-between;gap:18px;line-height:1.65">` +
     `<span style="color:${ct.text};opacity:.65">${label}</span>` +
     `<span style="color:${valueColor ?? ct.tooltipText};font-weight:600">${value}</span></div>`
-  const time = formatMinuteTime(row.datetime)
+  const bjTime = formatMinuteTime(row.datetime)
+  const time = useEastern && typeof row.ts_ms === 'number'
+    ? `${bjTime} 北京 / ${etTimeLabelOfTs(row.ts_ms)} ET · ${usSessionLabelOfTs(row.ts_ms)}`
+    : bjTime
   return (
     `<div style="min-width:150px;font-family:'JetBrains Mono',monospace;font-size:11px">` +
     `<div style="margin-bottom:4px;font-weight:600">${time}</div>` +
@@ -265,6 +274,7 @@ function buildTickOption(
   priceLines: Props['priceLines'] = [],
   tradeMarks: IntradayTradeMark[] = [],
   priceDecimals = 2,
+  usSession: UsSessionKey = 'all',
 ): EChartsOption {
   // 每个点映射到压缩交易分钟位置（午休/非交易段折叠到段边界；美股按美东时段）
   const xs = data.map((row) => tickRowX(row, spec))
@@ -319,6 +329,24 @@ function buildTickOption(
   // 涨跌停 markLine（仅在 limit 模式下显示，与 buildOption 行为一致）
   const markLineData = buildPriceMarkLines(prevClose, priceLines, ct.crosshair, ct.text, ct.tooltipBg)
 
+  // 美股全览：用极淡底色区分盘前/盘中/盘后/夜盘；单时段视图不需要分段
+  const sessionMarkArea = spec.useEastern && usSession === 'all' ? {
+    silent: true,
+    label: {
+      show: true,
+      position: 'insideTop',
+      color: ct.text,
+      fontSize: 9,
+      opacity: 0.65,
+    },
+    data: [
+      [{ xAxis: 0, name: '盘前', itemStyle: { color: 'rgba(148,163,184,0.06)' } }, { xAxis: 330 }],
+      [{ xAxis: 330, name: '盘中', itemStyle: { color: 'rgba(59,130,246,0.05)' } }, { xAxis: 720 }],
+      [{ xAxis: 720, name: '盘后', itemStyle: { color: 'rgba(148,163,184,0.06)' } }, { xAxis: 960 }],
+      [{ xAxis: 960, name: '夜盘', itemStyle: { color: 'rgba(139,92,246,0.06)' } }, { xAxis: 1440 }],
+    ],
+  } : undefined
+
   const series: any[] = [
     {
       name: '价格',
@@ -332,6 +360,7 @@ function buildTickOption(
       // tick 模式下不要 connectNulls，让 echarts 在 gap 处断开
       connectNulls: false,
       markLine: markLineData.length > 0 ? { symbol: 'none', data: markLineData, animation: false, silent: true } : undefined,
+      markArea: sessionMarkArea,
     },
   ]
   if (showAvgLine) {
@@ -400,7 +429,7 @@ function buildTickOption(
             idx = i
           }
         }
-        return intradayTooltipHtml(data[idx], avgPrices[idx], prevClose, ct, showAvgLine, priceDecimals)
+        return intradayTooltipHtml(data[idx], avgPrices[idx], prevClose, ct, showAvgLine, priceDecimals, !!spec.useEastern)
       },
     },
     axisPointer: { link: [{ xAxisIndex: 'all' }] },
@@ -431,6 +460,8 @@ function buildTickOption(
         axisLabel: {
           color: ct.text,
           fontSize: 10,
+          lineHeight: spec.useEastern ? 12 : undefined,
+          interval: spec.useEastern ? 0 : undefined,
           fontFamily: 'JetBrains Mono, monospace',
           formatter: (v: any) => {
             const n = typeof v === 'number' ? v : Number(v?.value)
@@ -548,11 +579,11 @@ function buildTickOption(
   }
 }
 
-function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgPrices: number[], lineColor: string, areaColor: string, yMode: YMode, ct: ChartTheme, priceLimit?: PriceLimitInfo, showLimitLines = true, showAvgLine = true, priceLines: Props['priceLines'] = [], times: string[] = FULL_DAY_TIMES, tickMode: boolean = false, currentPrice?: number, tradeMarks?: IntradayTradeMark[], market: Market = 'CN', priceDecimals = 2): EChartsOption {
+function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgPrices: number[], lineColor: string, areaColor: string, yMode: YMode, ct: ChartTheme, priceLimit?: PriceLimitInfo, showLimitLines = true, showAvgLine = true, priceLines: Props['priceLines'] = [], times: string[] = FULL_DAY_TIMES, tickMode: boolean = false, currentPrice?: number, tradeMarks?: IntradayTradeMark[], market: Market = 'CN', priceDecimals = 2, usSession: UsSessionKey = 'all'): EChartsOption {
   if (tickMode) {
     // 从 times 推断 showCallAuction：times[0] === "09:15" 表示含集合竞价段
     const showCallAuction = times.length > 0 && times[0] === '09:15'
-    return buildTickOption(data, prevClose, avgPrices, lineColor, areaColor, yMode, ct, tickSpec(market, showCallAuction, data[0]?.ts_ms), priceLimit, showLimitLines, showAvgLine, priceLines, tradeMarks, priceDecimals)
+    return buildTickOption(data, prevClose, avgPrices, lineColor, areaColor, yMode, ct, tickSpec(market, showCallAuction, data[0]?.ts_ms, usSession), priceLimit, showLimitLines, showAvgLine, priceLines, tradeMarks, priceDecimals, usSession)
   }
   // 将数据映射到全天时间轴上的正确位置
   const timeIndexMap = new Map(times.map((t, i) => [t, i]))
@@ -855,7 +886,6 @@ export function EChartsIntraday({
   const moRef = useRef<MutationObserver | null>(null)
   const priceDoubleClickHandlerRef = useRef<((event: { offsetX: number; offsetY: number }) => void) | null>(null)
   const dataRef = useRef(data)
-  dataRef.current = data
   // tick 模式 ref：updateAxisPointer 回调读取（避免重建 chart）
   const tickModeRef = useRef(tickMode)
   tickModeRef.current = tickMode
@@ -874,16 +904,31 @@ export function EChartsIntraday({
   const [yMode, setYMode] = useState<YMode>('adaptive')
   // 是否显示集合竞价段（9:15-9:29），默认开启，与测试页 mock 起点 09:15 对齐
   const [showCallAuction, setShowCallAuction] = useState(true)
+  const [usSession, setUsSession] = useState<UsSessionKey>('all')
   const ct = useChartTheme()
-  const avgPrices = useMemo(() => computeIntradayAverage(data), [data])
+  // 市场交易时段轴: 港股 9:30-12:00/13:00-16:00, 美股按美东分时段, 其余按 A股 (含可选竞价段)
+  const market = marketOf(symbol)
+  // 美股切到单个时段时只展示该时段数据；无数据就保持空图，不回退到其他时段
+  const displayData = useMemo(
+    () => (market === 'US' && usSession !== 'all'
+      ? data.filter((row) => typeof row.ts_ms === 'number' && usSessionContains(row.ts_ms, usSession))
+      : data),
+    [data, market, usSession],
+  )
+  const displayMarks = useMemo(
+    () => (market === 'US' && usSession !== 'all'
+      ? (tradeMarks ?? []).filter((m) => usSessionContains(m.ts_ms, usSession))
+      : tradeMarks),
+    [tradeMarks, market, usSession],
+  )
+  dataRef.current = displayData
+  const avgPrices = useMemo(() => computeIntradayAverage(displayData), [displayData])
   const priceDecimals = useMemo(() => inferPriceDecimals([
     ...data.flatMap((r) => [r.open, r.high, r.low, r.close]),
     prevClose,
     currentPrice,
     ...(priceLines?.map((l) => l.value) ?? []),
   ]), [data, prevClose, currentPrice, priceLines])
-  // 市场交易时段轴: 港股 9:30-12:00/13:00-16:00, 其余按 A股 (含可选竞价段)
-  const market = marketOf(symbol)
   // times = 全日时间轴（连续交易分钟槽位, 午休不占位）。tick 模式下也用全日时间轴，
   // 让 closes 数组中"未发生分钟点"保持 null，配合 connectNulls:false + areaStyle:undefined，
   // echarts 只画已发生的点，新数据从左往右逐步增长。
@@ -897,15 +942,19 @@ export function EChartsIntraday({
   )
 
   // 分时线颜色：基于最新价 vs 昨收
-  const lastClose = data.length > 0 ? data[data.length - 1].close : null
+  const lastClose = displayData.length > 0 ? displayData[displayData.length - 1].close : null
   const lineIsUp = lastClose != null && prevClose != null ? lastClose > prevClose : true
   const lineIsFlat = lastClose != null && prevClose != null ? lastClose === prevClose : false
   const lineColor = lineIsFlat ? '#A1A1AA' : lineIsUp ? '#C74040' : '#2D9B65'
   const areaFill = lineIsFlat ? 'rgba(180,180,190,0.40)' : lineIsUp ? 'rgba(199,64,64,0.40)' : 'rgba(34,197,94,0.40)'
 
   useEffect(() => {
-    setInfoIdx(data.length - 1)
-  }, [data.length])
+    setUsSession('all')
+  }, [symbol, date])
+
+  useEffect(() => {
+    setInfoIdx(displayData.length - 1)
+  }, [displayData.length])
 
   useEffect(() => {
     const el = containerRef.current
@@ -991,15 +1040,15 @@ export function EChartsIntraday({
       chart.getZr().on('dblclick', handlePriceDoubleClick)
     }
 
-    if (data.length > 0) {
+    if (displayData.length > 0) {
       // tick 模式 hover 用: 每行的压缩交易分钟位置（与 buildTickOption 同口径）
-      const spec = tickSpec(market, times[0] === '09:15', data[0]?.ts_ms)
-      rowXsRef.current = data.map((row) => tickRowX(row, spec))
+      const spec = tickSpec(market, times[0] === '09:15', displayData[0]?.ts_ms, usSession)
+      rowXsRef.current = displayData.map((row) => tickRowX(row, spec))
       // 构建全日索引 → 数据索引 的映射（基于当前 times 数组）
       const timeIndexMap = new Map(times.map((t, i) => [t, i]))
       const mapping = new Map<number, number>()
-      for (let i = 0; i < data.length; i++) {
-        const timeKey = formatMinuteTime(data[i].datetime)
+      for (let i = 0; i < displayData.length; i++) {
+        const timeKey = formatMinuteTime(displayData[i].datetime)
         const fullDayIdx = timeIndexMap.get(timeKey)
         if (fullDayIdx !== undefined) {
           mapping.set(fullDayIdx, i)
@@ -1007,11 +1056,13 @@ export function EChartsIntraday({
       }
       fullDayToDataIdx.current = mapping
 
-      chart.setOption(buildOption(data, prevClose, avgPrices, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, showAvgLine, priceLines, times, tickMode, currentPrice, tradeMarks, market, priceDecimals), true)
+      chart.setOption(buildOption(displayData, prevClose, avgPrices, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, showAvgLine, priceLines, times, tickMode, currentPrice, displayMarks, market, priceDecimals, usSession), true)
     } else {
+      rowXsRef.current = []
+      fullDayToDataIdx.current = new Map()
       chart.clear()
     }
-  }, [data, prevClose, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, showAvgLine, priceLines, times, tickMode, currentPrice, tradeMarks, market, priceDecimals])
+  }, [displayData, displayMarks, prevClose, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, showAvgLine, priceLines, times, tickMode, currentPrice, market, priceDecimals, usSession])
 
   useEffect(() => {
     return () => {
@@ -1029,7 +1080,7 @@ export function EChartsIntraday({
     }
   }, [])
 
-  const d = infoIdx >= 0 && infoIdx < data.length ? data[infoIdx] : null
+  const d = infoIdx >= 0 && infoIdx < displayData.length ? displayData[infoIdx] : null
   const avg = d != null ? avgPrices[infoIdx] : null
   const chg = d && prevClose != null ? d.close - prevClose : null
   const isUp = chg != null ? chg > 0 : true
@@ -1038,9 +1089,31 @@ export function EChartsIntraday({
   const chgPct = d && prevClose != null && prevClose > 0
     ? (d.close - prevClose) / prevClose * 100
     : null
+  const usTabsHeight = market === 'US' ? 24 : 0
 
   return (
     <div className="w-full">
+      {/* 美股时段切换: 全览 / 盘前 / 盘中 / 盘后 / 夜盘；选中时段无数据时图表留空 */}
+      {market === 'US' && (
+        <div className="flex items-center px-1 pb-1" style={{ height: usTabsHeight }}>
+          <div className="inline-flex items-center rounded bg-elevated overflow-hidden">
+            {US_SESSION_TABS.map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                onClick={() => setUsSession(tab.key)}
+                className={`px-2.5 py-0.5 text-[10px] font-mono cursor-pointer transition-colors border-l border-border/40 first:border-l-0 ${
+                  usSession === tab.key
+                    ? 'bg-accent/20 text-accent'
+                    : 'text-muted hover:text-secondary'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       {/* 按钮行: 左侧「显示竞价」切换，右侧 Y 轴模式切换（美股无竞价/涨跌停，不展示） */}
       {showLimitLines && market !== 'US' && <div className="flex items-center justify-between px-1 pb-0.5">
         <button
@@ -1085,6 +1158,14 @@ export function EChartsIntraday({
           {d && (
             <>
               {date && <span className="text-muted">{date}</span>}
+              <span className="text-muted">北京</span>
+              <span className="text-secondary">{formatMinuteTime(d.datetime)}</span>
+              {market === 'US' && typeof d.ts_ms === 'number' && Number.isFinite(d.ts_ms) && (
+                <>
+                  <span className="text-muted">美东</span>
+                  <span className="text-secondary">{etTimeLabelOfTs(d.ts_ms)} ET</span>
+                </>
+              )}
               <span className="text-muted">开</span>
               <span style={{ color: priceClr }}>{d.open.toFixed(priceDecimals)}</span>
               <span className="text-muted">高</span>
@@ -1122,7 +1203,7 @@ export function EChartsIntraday({
           )}
         </div>
       </div>
-      <div ref={containerRef} className="w-full" style={{ height: height - 42, cursor: 'crosshair' }} />
+      <div ref={containerRef} className="w-full" style={{ height: Math.max(80, height - 42 - usTabsHeight), cursor: 'crosshair' }} />
     </div>
   )
 }

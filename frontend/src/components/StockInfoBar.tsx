@@ -146,6 +146,7 @@ export function StockInfoBar({
   const rtPrice = realtime?.price
   const rtPrevClose = realtime?.prevClose
   const rtVolume = realtime?.volumeHands
+  const rtOpen = realtime?.open
   const rtHigh = realtime?.high
   const rtLow = realtime?.low
   const close = rtPrice != null && rtPrice > 0 ? rtPrice : Number(latest.close)
@@ -191,9 +192,9 @@ export function StockInfoBar({
         const lo = rtLow != null && rtLow > 0 ? rtLow : Number(latest.low)
         return `${((hi - lo) / prevClose * 100).toFixed(2)}%`
       }
-      case 'open': return fmtPrice(Number(latest.open))
-      case 'high': return fmtPrice(Number(latest.high))
-      case 'low':  return fmtPrice(Number(latest.low))
+      case 'open': return fmtPrice(rtOpen != null && rtOpen > 0 ? rtOpen : Number(latest.open))
+      case 'high': return fmtPrice(rtHigh != null && rtHigh > 0 ? rtHigh : Number(latest.high))
+      case 'low':  return fmtPrice(rtLow != null && rtLow > 0 ? rtLow : Number(latest.low))
       // 财务指标：百分比字段存储为百分点(12.3 表示 12.3%)，直接 toFixed(2) + %
       case 'eps':         return financialMetrics?.eps_basic != null ? fmtPrice(financialMetrics.eps_basic) : null
       case 'bps':         return financialMetrics?.bps != null ? fmtPrice(financialMetrics.bps) : null

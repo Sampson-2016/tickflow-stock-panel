@@ -26,7 +26,7 @@ from app.data_providers.free_realtime.schemas import (
     empty_realtime_df,
     infer_asset_type,
 )
-from app.markets import CN_TZ, MARKET_HK, market_of
+from app.markets import CN_TZ, MARKET_HK, MARKET_US, US_TZ, market_of
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +45,8 @@ _close_cache: dict[str, tuple] = {}
 _MOCK_SESSIONS: dict[str, tuple[tuple[dt_time, dt_time], ...]] = {
     "cn": ((dt_time(9, 15), dt_time(11, 30)), (dt_time(13, 0), dt_time(15, 0))),
     MARKET_HK: ((dt_time(9, 15), dt_time(12, 0)), (dt_time(13, 0), dt_time(16, 0))),
+    # 美股按美东本地时段定义; mock 时钟转成美东时间后自动处理夏令时/冬令时
+    MARKET_US: ((dt_time(9, 30), dt_time(16, 0)),),
 }
 
 
@@ -52,8 +54,27 @@ def _market_sessions(symbol: str) -> tuple[tuple[dt_time, dt_time], ...]:
     return _MOCK_SESSIONS.get(market_of(str(symbol)), _MOCK_SESSIONS["cn"])
 
 
-def _symbol_open_at(symbol: str, t: dt_time) -> bool:
-    return any(start <= t < end for start, end in _market_sessions(symbol))
+def _market_tz(symbol: str):
+    return US_TZ if market_of(str(symbol)) == MARKET_US else CN_TZ
+
+
+def _symbol_open_at(symbol: str, now: datetime) -> bool:
+    """按标的市场本地时间判断是否处于交易时段（美股自动换算美东）。"""
+    local_t = now.astimezone(_market_tz(symbol)).time()
+    return any(start <= local_t < end for start, end in _market_sessions(symbol))
+
+
+def _trade_date_of(symbol: str, now: datetime):
+    """标的口径交易日：美股按美东 04:00 日界，其余按北京日期。"""
+    if market_of(str(symbol)) == MARKET_US:
+        et = now.astimezone(US_TZ)
+        return (et - timedelta(hours=4)).date()
+    return now.astimezone(CN_TZ).date()
+
+
+def _bar_minute_of(symbol: str, now: datetime) -> int:
+    local = now.astimezone(_market_tz(symbol))
+    return local.hour * 60 + local.minute
 
 
 def _resolve_last_close(symbol: str) -> float | None:
@@ -84,15 +105,27 @@ def _resolve_last_close(symbol: str) -> float | None:
         end = today
         start = end - timedelta(days=30)
         df = repo.get_daily(symbol, start, end, columns=["date", "raw_close"])
-        if df.is_empty() or "raw_close" not in df.columns:
-            # 确认查无数据：写负缓存，避免每 tick 重复扫描
-            _close_cache[symbol] = (today, None, now_ts + _NEG_CACHE_TTL_SEC)
-            return fallback
         vals = [
             v for v in df.sort("date")["raw_close"].to_list()
             if v is not None and v > 0
-        ]
+        ] if "raw_close" in df.columns else []
         if not vals:
+            # 美股日线通常不在本地 repo，用新浪实时报价的昨收/现价兜底一次
+            if market_of(str(symbol)) == MARKET_US:
+                try:
+                    from app.data_providers.free_realtime.sina import SinaProvider
+
+                    q = SinaProvider().get_realtime([symbol])
+                    if not q.is_empty():
+                        row = q.row(0, named=True)
+                        quote = row.get("prev_close") or row.get("last_price")
+                        if quote is not None and float(quote) > 0:
+                            close = float(quote)
+                            _close_cache[symbol] = (today, close, 0.0)
+                            return close
+                except Exception as e:
+                    logger.debug("mock us quote fallback failed for %s: %s", symbol, e)
+            # 确认查无数据：写负缓存，避免每 tick 重复扫描
             _close_cache[symbol] = (today, None, now_ts + _NEG_CACHE_TTL_SEC)
             return fallback
         close = float(vals[-1])
@@ -151,6 +184,7 @@ class MockProvider(FreeRealtimeProvider):
         self._fail_remaining: int = 0
         # 虚拟时钟：若 start_time 配置则每次 get_realtime 推进一个 base interval
         self._mock_clock: datetime | None = None
+        self._mock_end_dt: datetime | None = None
         self._init_mock_clock()
 
     def set_config(self, config: dict) -> None:
@@ -203,6 +237,7 @@ class MockProvider(FreeRealtimeProvider):
                 day.year, day.month, day.day, t.hour, t.minute, tzinfo=CN_TZ
             )
         self._session_ended = False
+        self._mock_end_dt = None
 
     def _replay_day_date(self):
         """真实回放模式的交易日 (date 对象); 非回放模式或日期非法返回 None。"""
@@ -229,6 +264,64 @@ class MockProvider(FreeRealtimeProvider):
                 return max(ends)
         return dt_time(15, 0)
 
+    def _session_end_dt(self, from_dt: datetime, symbols: list[str]) -> datetime:
+        """绝对时间口径的 mock 结束时刻；美股盘会跨北京午夜，不能只比 HH:MM。"""
+        if not symbols:
+            return from_dt.replace(hour=15, minute=0, second=0, microsecond=0)
+        explicit = _parse_start_time(self._config.get("end_time"))
+        if explicit is not None:
+            return from_dt.replace(
+                hour=explicit.hour, minute=explicit.minute,
+                second=0, microsecond=0,
+            )
+        if from_dt.tzinfo is None:
+            from_dt = from_dt.replace(tzinfo=CN_TZ)
+        per_symbol_ends: list[datetime] = []
+        for sym in symbols:
+            tz = _market_tz(sym)
+            local_date = from_dt.astimezone(tz).date()
+            for delta in (0, 1, 2):
+                day = local_date + timedelta(days=delta)
+                ends = [
+                    datetime.combine(day, end_t, tzinfo=tz)
+                    for _, end_t in _market_sessions(str(sym))
+                ]
+                future = [e for e in ends if e > from_dt]
+                if future:
+                    # 当天还有下午盘/尾盘时以当天最后收盘为准（午休不是收盘）
+                    per_symbol_ends.append(max(ends))
+                    break
+        return max(per_symbol_ends) if per_symbol_ends else from_dt.replace(
+            hour=15, minute=0, second=0, microsecond=0
+        )
+
+    def _session_start_dt(self, at_dt: datetime, symbols: list[str]) -> datetime:
+        """回填起点：各标的市场当段开盘时刻的最早值（美股自动换算）。"""
+        if not symbols:
+            return at_dt.replace(hour=9, minute=15, second=0, microsecond=0)
+        starts: list[datetime] = []
+        for sym in symbols:
+            tz = _market_tz(sym)
+            local_date = at_dt.astimezone(tz).date()
+            day_starts = [
+                datetime.combine(local_date, st, tzinfo=tz)
+                for st, _ in _market_sessions(str(sym))
+            ]
+            passed = [s for s in day_starts if s <= at_dt]
+            starts.append(max(passed) if passed else min(day_starts))
+        return min(starts)
+
+    def _with_replay_date(self, dt: datetime) -> datetime:
+        day = self._replay_day_date()
+        if day is None:
+            return dt
+        local = dt.astimezone(CN_TZ)
+        return local.replace(year=day.year, month=day.month, day=day.day)
+
+    def mock_session_start(self, symbols: list[str], at_dt: datetime) -> datetime:
+        """供 mock 循环计算回填起点（replay 模式日期对齐到 replay_date）。"""
+        return self._session_start_dt(self._with_replay_date(at_dt), symbols)
+
     def _skip_lunch(self, symbols: list[str]) -> None:
         """时钟落在所有请求标的均休市的午休窗口时跳到 13:00。
 
@@ -237,9 +330,9 @@ class MockProvider(FreeRealtimeProvider):
         """
         if self._mock_clock is None or not symbols:
             return
-        t = self._mock_clock.time()
+        t = self._mock_clock.astimezone(CN_TZ).time()
         if dt_time(11, 30) <= t < dt_time(13, 0) and not any(
-            _symbol_open_at(str(s), t) for s in symbols
+            _symbol_open_at(str(s), self._mock_clock) for s in symbols
         ):
             self._mock_clock = self._mock_clock.replace(
                 hour=13, minute=0, second=0, microsecond=0
@@ -258,8 +351,11 @@ class MockProvider(FreeRealtimeProvider):
         day = self._replay_day_date()
         if day is not None:
             dt = dt.replace(year=day.year, month=day.month, day=day.day)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=CN_TZ)
         self._mock_clock = dt
         self._session_ended = False
+        self._mock_end_dt = None
 
     def step_mock_clock(self, delta_seconds: float) -> None:
         """推进虚拟时钟；仅当 start_time 已配置时生效。"""
@@ -293,9 +389,9 @@ class MockProvider(FreeRealtimeProvider):
 
         # 钳制到虚拟交易日收盘: 越过 end_time 后 get_realtime 会置收盘标志并
         # 停止推进时钟, 回放 while 循环依赖时钟推进, 不钳会死循环
-        end_t = self._session_end_time(symbols)
-        end_dt = from_dt.replace(hour=end_t.hour, minute=end_t.minute,
-                                 second=0, microsecond=0)
+        end_dt = self._session_end_dt(from_dt, symbols)
+        prev_end = self._mock_end_dt
+        self._mock_end_dt = end_dt
         if end_dt > from_dt and to_dt > end_dt:
             to_dt = end_dt
 
@@ -305,12 +401,16 @@ class MockProvider(FreeRealtimeProvider):
         self._config["interval_seconds"] = float(interval_sec)
 
         rows: list[pl.DataFrame] = []
-        # 循环：检查"下一次推进后是否会越界"，避免生成多余的 tick（也避免浪费 RNG step）
-        while self._mock_clock is not None and \
-                self._mock_clock + timedelta(seconds=interval_sec) < to_dt:
-            df = self.get_realtime(symbols)
-            if not df.is_empty():
-                rows.append(df)
+        try:
+            # 循环：检查"下一次推进后是否会越界"，避免生成多余的 tick（也避免浪费 RNG step）
+            while self._mock_clock is not None and \
+                    self._mock_clock + timedelta(seconds=interval_sec) < to_dt:
+                df = self.get_realtime(symbols)
+                if not df.is_empty():
+                    rows.append(df)
+        finally:
+            # backfill 只借用临时收盘界; 恢复主回放循环原有状态
+            self._mock_end_dt = prev_end
 
         if not rows:
             return empty_realtime_df()
@@ -357,19 +457,25 @@ class MockProvider(FreeRealtimeProvider):
                 # 持仓T/超买超卖/分钟bar 下游自然全部停止, 时间轴停在 end_time
                 return empty_realtime_df()
             base = float(self._config.get("interval_seconds", 1.0))
+            if self._mock_clock.tzinfo is None:
+                self._mock_clock = self._mock_clock.replace(tzinfo=CN_TZ)
+            prev_clock = self._mock_clock
+            if self._mock_end_dt is None:
+                # 以本段起点定收盘（避免首次 tick 恰好跨过 15:00 时误算到次日）
+                self._mock_end_dt = self._session_end_dt(prev_clock, symbols)
             self._mock_clock = self._mock_clock + timedelta(seconds=base)
             self._skip_lunch(symbols)
             now = self._mock_clock
-            if now.time() >= self._session_end_time(symbols):
+            if now >= self._mock_end_dt:
                 self._session_ended = True
                 return empty_realtime_df()
-            # 逐标的按所属市场时段过滤: 混合批次里已收盘/午休的标的不再生成行情
-            active = [s for s in symbols if _symbol_open_at(str(s), now.time())]
+            # 逐标的按所属市场本地时段过滤: 混合批次里已收盘/午休的标的不再生成行情
+            active = [s for s in symbols if _symbol_open_at(str(s), now)]
             if not active:
                 return empty_realtime_df()
             symbols = active
         ts_ms = int(now.timestamp() * 1000)
-        trade_date = now.date()
+        trade_date = now.astimezone(CN_TZ).date()
         # 真实分时回放: 用最近 30 日真实 1 分钟 K 线重放该交易日;
         # 标的数据拉不到时逐标的回退随机游走
         if str(self._config.get("mode") or "random") == "real":
@@ -434,7 +540,7 @@ class MockProvider(FreeRealtimeProvider):
                     names: dict) -> dict:
         """把虚拟时钟映射到分钟 bar: 分钟内 o→c 线性插值, 量额按分钟累计。"""
         bars = day["bars"]
-        now_m = now.hour * 60 + now.minute
+        now_m = _bar_minute_of(sym, now)
         idx = -1
         for i, b in enumerate(bars):
             # 东财 1 分钟 bar 时间戳 = 结束时刻 (m=571 即 09:30→09:31 那根),
@@ -495,7 +601,7 @@ class MockProvider(FreeRealtimeProvider):
             "ask1_volume": 100.0,
             "source": self.name,
             "ts_ms": ts_ms,
-            "trade_date": trade_date,
+            "trade_date": _trade_date_of(sym, now),
         }
 
     def _random_frame(self, symbols: list[str], now: datetime, ts_ms: int,
@@ -505,26 +611,27 @@ class MockProvider(FreeRealtimeProvider):
         names = self._config.get("names", {})
         rows: list[dict] = []
         for sym in symbols:
+            sym_trade_date = _trade_date_of(sym, now)
             base = base_prices.get(sym)
             if base is None or base <= 0:
                 base = _resolve_last_close(sym) or _DEFAULT_BASE_PRICE
             price = self._next_price(sym, base)
             ext = self._day_extremes.get(sym)
-            if ext is None or ext[0] != trade_date:
+            if ext is None or ext[0] != sym_trade_date:
                 day_high, day_low = max(price, base), min(price, base)
             else:
                 day_high, day_low = max(price, ext[1]), min(price, ext[2])
-            self._day_extremes[sym] = (trade_date, day_high, day_low)
+            self._day_extremes[sym] = (sym_trade_date, day_high, day_low)
             prev_close = base
             change_pct = (price - prev_close) / prev_close if prev_close else 0.0
             vol_step = float(self._rng.randint(100, 1000))
             cum = self._cum_volume.get(sym)
-            if cum is None or cum[0] != trade_date:
+            if cum is None or cum[0] != sym_trade_date:
                 total_vol, total_amt = vol_step, price * vol_step * 100.0
             else:
                 total_vol = cum[1] + vol_step
                 total_amt = cum[2] + price * vol_step * 100.0
-            self._cum_volume[sym] = (trade_date, total_vol, total_amt)
+            self._cum_volume[sym] = (sym_trade_date, total_vol, total_amt)
             rows.append({
                 "symbol": sym,
                 "name": names.get(sym, sym),
@@ -543,6 +650,6 @@ class MockProvider(FreeRealtimeProvider):
                 "ask1_volume": float(self._rng.randint(100, 1000)),
                 "source": self.name,
                 "ts_ms": ts_ms,
-                "trade_date": trade_date,
+                "trade_date": sym_trade_date,
             })
         return pl.DataFrame(rows, schema=FREE_REALTIME_SCHEMA)

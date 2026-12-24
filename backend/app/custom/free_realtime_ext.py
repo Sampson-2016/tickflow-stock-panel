@@ -502,7 +502,10 @@ _MIN_MOCK_SLEEP_SEC = 0.005
 # 高速 mock 回放批量刷盘间隔（秒）：避免每个 tick 全量重写 parquet 拖慢高速回放
 _MOCK_STORE_FLUSH_SEC = 0.5
 # mock 虚拟时钟起点白名单（"09:15" 早盘集合竞价起 / "10:30" 等其他交易时段点）
-_ALLOWED_START_TIMES = ("09:15", "09:30", "10:30", "11:00", "13:00", "14:00")
+_ALLOWED_START_TIMES = (
+    "09:15", "09:30", "10:30", "11:00", "13:00", "14:00",
+    "21:30", "22:30",
+)
 
 
 def _latest_ts_ms(df: Any) -> float:
@@ -894,8 +897,8 @@ def _mock_loop() -> None:
             provider.set_names(found)
 
     # ── 计算回放范围与起点 ─
-    # start_time 仅作为 mock 时钟起点。如果 start_time > 09:15（如 10:00），
-    # 先 backfill 9:15 → start_time 段（一气呵成、不睡眠），再进入 1-tick-per-interval 流式。
+    # start_time 仅作为 mock 时钟起点（北京钟面时间）；回填起点按各市场本地开盘时间
+    # 计算（A/HK 09:15，美股美东 09:30 自动换算夏令时/冬令时）。
     interval_sec = max(1, int(fr_config.get_interval_sec()))
     # 先初始化兜底值：except 分支会引用，避免 NameError 杀死 mock 线程
     now_real = datetime.now(CN_TZ)
@@ -914,9 +917,21 @@ def _mock_loop() -> None:
                 now_real.year, now_real.month, now_real.day,
                 t_start.hour, t_start.minute, tzinfo=CN_TZ,
             )
+            if cfg.get("mode") == "real" and cfg.get("replay_date"):
+                rd = datetime.strptime(str(cfg["replay_date"]), "%Y-%m-%d").date()
+                mock_start = mock_start.replace(year=rd.year, month=rd.month, day=rd.day)
     except Exception as e:
         logger.warning("mock clock init failed: %s", e)
         mock_start = today_0915
+
+    base_start = today_0915
+    try:
+        initial_syms = scheduler.collect_symbols()
+        if initial_syms:
+            base_start = provider.mock_session_start(initial_syms, mock_start)
+    except Exception as e:
+        logger.warning("mock session base init failed: %s", e)
+    today_0915 = base_start
 
     # ── 接口 1：backfill 9:15 → start_time（一气呵成） ─
     # 仅当 start_time > 09:15 时回放，避免起点本身在 09:15 的无意义回放。

@@ -5,6 +5,7 @@ import { QK } from '@/lib/queryKeys'
 import { aggregateTicksToMinuteRows } from '@/components/StockIntradayChart'
 import { useFreeRealtimeIntradayRefetchMs } from '@/custom/free_realtime/hooks'
 import { storage } from '@/lib/storage'
+import { etMinutesOfTs } from '@/lib/tradingSessions'
 import {
   EChartsCandlestick,
   OVERLAY_INDICATORS,
@@ -167,10 +168,22 @@ export function StockDailyKChart({
     enabled: !!symbol,
     refetchInterval: refetchMs,
   })
-  const liveMinuteRows = useMemo(
-    () => aggregateTicksToMinuteRows((liveTickQ.data?.rows ?? []) as Array<Record<string, unknown>>),
-    [liveTickQ.data],
-  )
+  const liveMinuteRows = useMemo(() => {
+    const raw = (liveTickQ.data?.rows ?? []) as Array<Record<string, unknown>>
+    // 美股日K只取常规时段 09:30-16:00 ET；盘前/盘后/夜盘只进分时，不能污染日K OHLC
+    const rows = /\.US$/i.test(symbol)
+      ? raw.filter((t) => {
+          const ts = Number(t.ts_ms ?? 0)
+          if (!(ts > 0)) return true
+          const m = etMinutesOfTs(ts)
+          return m >= 570 && m <= 960
+        })
+      : raw
+    return aggregateTicksToMinuteRows(rows)
+  }, [liveTickQ.data, symbol])
+  // 合成日K的日期必须用后端实际返回的行情交易日（美股夜盘仍属上一交易日），
+  // 不能按浏览器本地日期，否则夜盘/盘前会被标成次日，甚至与落库日K重复。
+  const liveDate = (typeof liveTickQ.data?.date === 'string' && liveTickQ.data.date) || todayStr
   const liveToday = useMemo(() => {
     if (liveMinuteRows.length === 0) return undefined
     const open = liveMinuteRows[0].open
@@ -185,18 +198,18 @@ export function StockDailyKChart({
       amount += r.amount
     }
     const close = liveMinuteRows[liveMinuteRows.length - 1].close
-    return { date: todayStr, open, high, low, close, volume, change_pct: undefined }
-  }, [liveMinuteRows, todayStr])
+    return { date: liveDate, open, high, low, close, volume, change_pct: undefined }
+  }, [liveMinuteRows, liveDate])
 
-  // 合并：仅当落库日K最后一根早于今天（今日未落库）且实时合成行有效时追加；
-  // 落库已有今日行（盘后同步完成）则以落库为准，不做任何覆盖。
+  // 合并：仅当落库日K最后一根早于实时交易日且合成行有效时追加；
+  // 落库已有该交易日行（盘后同步完成）则以落库为准，不做任何覆盖。
   const rows = useMemo(() => {
     const base = toOHLC(kline.data?.rows ?? [])
     if (!liveToday || base.length === 0) return base
     const lastDate = base[base.length - 1].date
-    if (lastDate >= todayStr) return base
+    if (lastDate >= liveDate) return base
     return [...base, liveToday]
-  }, [kline.data?.rows, liveToday, todayStr])
+  }, [kline.data?.rows, liveToday, liveDate])
   const stockInfo = kline.data?.stock_info
   const limitMarkers = useMemo(() => buildLimitUpMarkers(kline.data?.rows ?? []), [kline.data?.rows])
   const allMarkers = useMemo(() => [

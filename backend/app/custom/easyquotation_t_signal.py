@@ -2788,7 +2788,9 @@ class FeishuPusher:
         score_tag = f" · 共振 {first.score:.0f} 分" if first.score else ""
         name_part = (f"{first.name} ({symbol})"
                      if first.name and first.name != symbol else symbol)
-        title = f"{mock_tag}[T 信号] {name_part} {sign}{first.change_pct:.2f}%"
+        side_label = {"buy": "买入", "sell": "卖出"}.get(first.side, "")
+        side_part = f"{side_label} " if side_label else ""
+        title = f"{mock_tag}[T 信号] {side_part}{name_part} {sign}{first.change_pct:.2f}%"
         subtitle = f"{ts} · 现价 {first.price:.2f} · {KIND_LABELS.get(first.kind, first.kind)}{score_tag}"
         lines = [
             f"- **{KIND_LABELS.get(s.kind, s.kind)}** ({s.severity})\n  {s.detail}"

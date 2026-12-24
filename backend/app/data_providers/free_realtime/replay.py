@@ -19,10 +19,10 @@ from __future__ import annotations
 import json
 import logging
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
-from app.markets import CN_TZ
+from app.markets import CN_TZ, US_TZ
 
 logger = logging.getLogger(__name__)
 
@@ -75,10 +75,48 @@ def _is_hk_symbol(symbol: str) -> bool:
     return symbol.strip().upper().endswith(".HK")
 
 
+def _is_us_symbol(symbol: str) -> bool:
+    return symbol.strip().upper().endswith(".US")
+
+
 def _eastmoney_secid(symbol: str) -> str:
     """02513.HK → 116.02513 (东财港股 secid)。"""
     code, _, _ = symbol.strip().upper().partition(".")
     return f"116.{code}"
+
+
+def _eastmoney_us_kline(symbol: str, span_min: int, count: int) -> list[str]:
+    """东财美股 K 线（按 105/106/107 顺序探测市场号；时间列为北京时间）。"""
+    now_ts = datetime.now().timestamp()
+    tag = f"emus{span_min}"
+    cached = _raw_cache.get((symbol, tag))
+    if cached and now_ts < cached[0]:
+        return cached[1]
+    if not _is_us_symbol(symbol):
+        return []
+    code = symbol.strip().upper().partition(".")[0]
+    rows: list = []
+    for market in (105, 106, 107):
+        url = (
+            "https://push2his.eastmoney.com/api/qt/stock/kline/get"
+            f"?secid={market}.{code}&klt={span_min}&fqt=1&lmt={count}&end=20500101"
+            "&fields1=f1,f2,f3,f4,f5,f6"
+            "&fields2=f51,f52,f53,f54,f55,f56,f57,f58"
+        )
+        req = urllib.request.Request(url, headers=_EASTMONEY_HEADERS)
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            logger.debug("eastmoney us kline %s market=%s failed: %s", symbol, market, e)
+            continue
+        data = raw.get("data") if isinstance(raw, dict) else None
+        got = data.get("klines") if isinstance(data, dict) else None
+        if isinstance(got, list) and got:
+            rows = got
+            break
+    _raw_cache[(symbol, tag)] = (now_ts + _RAW_CACHE_TTL, rows)
+    return rows
 
 
 # ── 原始拉取 (带内存缓存) ─────────────────────────────────────
@@ -298,6 +336,29 @@ def parse_tencent_mkline(raw_bars: list[list], date_str: str,
     return _parse_day_from_bars(unified, date_str, span_min)
 
 
+def parse_eastmoney_us_kline(rows: list, date_str: str, span_min: int) -> dict:
+    """东财美股 K 线（北京时间）→ 美东口径 day 结构，仅保留常规 09:30-16:00 ET。"""
+    unified: list[dict] = []
+    for row in rows:
+        try:
+            parts = str(row).split(",")
+            dt_cn = datetime.strptime(parts[0].strip(), "%Y-%m-%d %H:%M").replace(tzinfo=CN_TZ)
+            dt_et = dt_cn.astimezone(US_TZ)
+            m = dt_et.hour * 60 + dt_et.minute
+            if m < 9 * 60 + 30 or m > 16 * 60:
+                continue
+            unified.append({
+                "dt": dt_et,
+                "o": float(parts[1]), "c": float(parts[2]),
+                "h": float(parts[3]), "l": float(parts[4]),
+                "v": float(parts[5]) / 100.0, "amt": float(parts[6]),
+                "source": "eastmoney_us",
+            })
+        except (ValueError, TypeError, IndexError):
+            continue
+    return _parse_day_from_bars(unified, date_str, span_min)
+
+
 def parse_eastmoney_hk_kline(rows: list, date_str: str, span_min: int) -> dict:
     """东财港股 K 线 → day 结构。volume 股→手, amount 已是元。"""
     unified: list[dict] = []
@@ -489,15 +550,28 @@ def list_replay_dates(symbol: str) -> list[str]:
             _dates_cache[symbol] = (now_ts + _DATES_CACHE_TTL, dates)
             return dates
     hk = _is_hk_symbol(symbol)
+    us = _is_us_symbol(symbol)
     raw: list = []
     fetch_error: Exception | None = None
     try:
-        raw = _eastmoney_hk_kline(symbol, 15, 1000) if hk else _tencent_mkline(symbol, "m15", 800)
+        if us:
+            raw = _eastmoney_us_kline(symbol, 15, 1000)
+        else:
+            raw = _eastmoney_hk_kline(symbol, 15, 1000) if hk else _tencent_mkline(symbol, "m15", 800)
     except Exception as e:
         fetch_error = e
         logger.warning("replay dates fetch failed for %s: %s", symbol, e)
     network_dates: list[str] = []
-    if hk:
+    if us:
+        for row in raw:
+            try:
+                dt_cn = datetime.strptime(str(row).split(",", 1)[0].strip(), "%Y-%m-%d %H:%M").replace(tzinfo=CN_TZ)
+                d = (dt_cn.astimezone(US_TZ) - timedelta(hours=4)).date().isoformat()
+            except (ValueError, TypeError):
+                continue
+            if d not in network_dates:
+                network_dates.append(d)
+    elif hk:
         if not raw:
             try:
                 minute_payload = _tencent_hk_minute(symbol)
@@ -543,7 +617,11 @@ def _day_from_source(symbol: str, date_str: str, source: str,
     """从指定源拉原始数据并解析出目标日; 该日无数据返回 None。"""
     day: dict | None = None
     try:
-        if source == "eastmoney":
+        if source == "eastmoney_us":
+            day = parse_eastmoney_us_kline(
+                _eastmoney_us_kline(symbol, span_min, datalen), date_str, span_min
+            )
+        elif source == "eastmoney":
             day = parse_eastmoney_hk_kline(
                 _eastmoney_hk_kline(symbol, span_min, datalen), date_str, span_min
             )
@@ -581,17 +659,22 @@ def fetch_minute_bars(symbol: str, date_str: str, use_cache: bool = True) -> dic
             pass
     # 来源链: A 股 腾讯1分 → 新浪5分 → 腾讯15分;
     # 港股 东财1分 → 5分 → 15分 → 腾讯当日分钟分时 → 腾讯5日分钟分时 (历史日兜底)
-    sources = (
-        (
+    if _is_us_symbol(symbol):
+        sources = (
+            ("eastmoney_us", 1, 1000),
+            ("eastmoney_us", 5, 1000),
+            ("eastmoney_us", 15, 1000),
+        )
+    elif _is_hk_symbol(symbol):
+        sources = (
             ("eastmoney", 1, 1000),
             ("eastmoney", 5, 1000),
             ("eastmoney", 15, 1000),
             ("tencent_hk_minute", 1, 1000),
             ("tencent_hk_day", 1, 1000),
         )
-        if _is_hk_symbol(symbol)
-        else (("tencent", 1, 800), ("sina", 5, 1000), ("tencent", 15, 800))
-    )
+    else:
+        sources = (("tencent", 1, 800), ("sina", 5, 1000), ("tencent", 15, 800))
     day: dict | None = None
     for source, span_min, datalen in sources:
         day = _day_from_source(symbol, date_str, source, span_min, datalen)
@@ -600,6 +683,15 @@ def fetch_minute_bars(symbol: str, date_str: str, use_cache: bool = True) -> dic
     if day is None:
         logger.warning("replay: %s %s 所有来源均无分钟K线数据", symbol, date_str)
         return None
+    if _is_us_symbol(symbol) and day.get("pre_close") is None:
+        try:
+            wider = parse_eastmoney_us_kline(
+                _eastmoney_us_kline(symbol, 5, 1000), date_str, 5
+            )
+            if wider.get("pre_close"):
+                day["pre_close"] = wider["pre_close"]
+        except Exception as e:
+            logger.debug("replay us prev_close fetch failed for %s: %s", symbol, e)
     # 港股 klt=1 只返回当日根数, 缺昨日收盘时用 5/15 分钟窗口补齐昨收
     if _is_hk_symbol(symbol) and day.get("pre_close") is None:
         for span_min in (5, 15):

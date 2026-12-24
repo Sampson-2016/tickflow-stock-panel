@@ -223,3 +223,75 @@ class TestRealReplay:
         row2 = df2.row(0, named=True)
         assert row2["last_price"] == pytest.approx(481.2)
         assert calls == [("02513.HK", "2026-12-18")]
+
+
+class TestUsMockSession:
+    """美股 mock 按美东本地时段（09:30-16:00 ET）自动处理夏令时/冬令时。"""
+
+    def test_us_winter_open_in_beijing_2230(self):
+        from datetime import datetime
+
+        from app.markets import CN_TZ
+
+        provider = _make_provider(
+            base_prices={"NVDA.US": 135.0},
+            interval_seconds=60.0,
+        )
+        # 冬令时 EST：美东 09:30 = 北京 22:30
+        provider.set_mock_clock(datetime(2026, 12, 23, 22, 30, tzinfo=CN_TZ))
+        df = provider.get_realtime(["NVDA.US"])
+        assert df.height == 1
+        row = df.row(0, named=True)
+        assert str(row["trade_date"]) == "2026-12-23"
+
+    def test_us_winter_before_open_no_row(self):
+        from datetime import datetime
+
+        from app.markets import CN_TZ
+
+        provider = _make_provider(base_prices={"NVDA.US": 135.0}, interval_seconds=60.0)
+        provider.set_mock_clock(datetime(2026, 12, 23, 21, 30, tzinfo=CN_TZ))
+        assert provider.get_realtime(["NVDA.US"]).is_empty()
+
+    def test_us_summer_open_in_beijing_2130(self):
+        from datetime import datetime
+
+        from app.markets import CN_TZ
+
+        provider = _make_provider(
+            base_prices={"NVDA.US": 135.0},
+            interval_seconds=60.0,
+        )
+        # 夏令时 EDT：美东 09:30 = 北京 21:30
+        provider.set_mock_clock(datetime(2026, 7, 15, 21, 30, tzinfo=CN_TZ))
+        df = provider.get_realtime(["NVDA.US"])
+        assert df.height == 1
+        assert str(df.row(0, named=True)["trade_date"]) == "2026-07-15"
+
+    def test_us_real_replay_uses_et_bar_minutes(self, monkeypatch):
+        from app.data_providers.free_realtime import replay
+
+        day = {
+            "date": "2026-12-23",
+            "pre_close": 134.93,
+            "source": "eastmoney_us",
+            "bars": [
+                {"m": 575, "span": 5, "o": 134.0, "c": 134.5, "h": 134.6,
+                 "l": 133.9, "v": 100.0, "amt": 1345000.0},
+                {"m": 580, "span": 5, "o": 134.5, "c": 135.0, "h": 135.1,
+                 "l": 134.4, "v": 120.0, "amt": 1620000.0},
+            ],
+        }
+        monkeypatch.setattr(replay, "fetch_minute_bars", lambda *a, **k: day)
+        provider = _make_provider(
+            mode="real",
+            replay_date="2026-12-23",
+            start_time="22:30",
+            interval_seconds=300.0,
+            base_prices={"NVDA.US": 100.0},
+        )
+        df = provider.get_realtime(["NVDA.US"])
+        row = df.row(0, named=True)
+        assert str(row["trade_date"]) == "2026-12-23"
+        assert row["prev_close"] == pytest.approx(134.93)
+        assert row["last_price"] > 134.0

@@ -1354,14 +1354,21 @@ class TestMockNamesAndPushTitle:
             severity="high", source="mock", side="buy", score=62.0,
         )
         pusher._send_group("300308.SZ", [named])
-        assert captured[-1] == "[MOCK] [T 信号] 中际旭创 (300308.SZ) +0.07%"
+        assert captured[-1] == "[MOCK] [T 信号] 买入 中际旭创 (300308.SZ) +0.07%"
         unnamed = mod.TSignal(
             kind=mod.KIND_PRICE, symbol="300308.SZ", name="300308.SZ", ts_ms=1000,
             price=452.3, prev_close=452.0, change_pct=0.07, detail="d",
             severity="high", source="mock", side="buy", score=62.0,
         )
         pusher._send_group("300308.SZ", [unnamed])
-        assert captured[-1] == "[MOCK] [T 信号] 300308.SZ +0.07%"
+        assert captured[-1] == "[MOCK] [T 信号] 买入 300308.SZ +0.07%"
+        sold = mod.TSignal(
+            kind=mod.KIND_RSI_EXTREME, symbol="03308.HK", name="中际旭创", ts_ms=1000,
+            price=436.6, prev_close=441.0, change_pct=-1.00, detail="d",
+            severity="high", source="real", side="sell", score=77.0,
+        )
+        pusher._send_group("03308.HK", [sold])
+        assert captured[-1] == "[T 信号] 卖出 中际旭创 (03308.HK) -1.00%"
 
 
 class TestVwapEscalation:
