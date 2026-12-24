@@ -264,3 +264,68 @@ class TestGridPresetStore:
             store.put_state({"presets": "not-a-list"})
         with pytest.raises(ValueError):
             store.put_state("not-a-dict")  # type: ignore[arg-type]
+
+
+class TestTencentUsMinuteReplay:
+    """腾讯美股分钟分时 (usMinute) 解析与本地实时落盘合并。"""
+
+    PAYLOAD = {
+        "date": "2026-12-24",
+        "qt": ["real", "谷歌-A", "GOOGL.OQ", "291.95", "289.42", "291.50", "3437886", "0"],
+        "rows": [
+            "0930 291.83 514646",
+            "0931 291.90 929703",
+            "0932 291.69 1009987",
+        ],
+    }
+
+    def test_parse_rows_to_us_day(self):
+        from app.data_providers.free_realtime import replay
+
+        day = replay.parse_tencent_us_minute(self.PAYLOAD, "2026-12-24")
+        assert day["source"] == "tencent_us_minute"
+        assert day["pre_close"] == 289.42
+        bars = day["bars"]
+        # ET 09:30 起相对 04:00 日界 = 330 分钟
+        assert [b["m"] for b in bars] == [330, 331, 332]
+        assert bars[0]["c"] == 291.83
+        assert bars[0]["v"] == pytest.approx(5146.46)  # 股 → 手
+        assert bars[0]["amt"] == pytest.approx(291.83 * 514646)
+        assert bars[1]["o"] == 291.83 and bars[1]["h"] == 291.90
+        assert bars[1]["v"] == pytest.approx((929703 - 514646) / 100.0)
+        assert bars[2]["l"] == 291.69
+
+    def test_date_mismatch_returns_empty(self):
+        from app.data_providers.free_realtime import replay
+
+        day = replay.parse_tencent_us_minute(self.PAYLOAD, "2026-12-23")
+        assert day["bars"] == [] and day["pre_close"] is None
+
+    def test_merged_day_prefers_local_on_same_minute(self, monkeypatch):
+        from app.data_providers.free_realtime import replay
+
+        date_str = "2026-12-24"
+        local = replay._us_day_from_bars(
+            [{"m": 332, "o": 291.70, "c": 291.75, "h": 291.80, "l": 291.70,
+              "v": 10.0, "amt": 2917.0}],
+            date_str, 289.42, "free_realtime",
+        )
+        monkeypatch.setattr(replay, "_local_realtime_day", lambda s, d: local)
+        monkeypatch.setattr(replay, "_tencent_us_minute", lambda s: self.PAYLOAD)
+        day = replay._us_tencent_merged_day("GOOGL.US", date_str)
+        assert day is not None
+        assert day["source"] == "tencent_us_minute+free_realtime"
+        assert [b["m"] for b in day["bars"]] == [330, 331, 332]
+        # 同一分钟以本地实时落盘为准 (OHLC/量额更精确)
+        assert day["bars"][-1]["c"] == 291.75
+        assert day["bars"][-1]["v"] == 10.0
+        assert day["pre_close"] == 289.42
+
+    def test_merged_day_falls_back_to_tencent_without_local(self, monkeypatch):
+        from app.data_providers.free_realtime import replay
+
+        monkeypatch.setattr(replay, "_local_realtime_day", lambda s, d: None)
+        monkeypatch.setattr(replay, "_tencent_us_minute", lambda s: self.PAYLOAD)
+        day = replay._us_tencent_merged_day("GOOGL.US", "2026-12-24")
+        assert day is not None and day["source"] == "tencent_us_minute"
+        assert len(day["bars"]) == 3

@@ -60,6 +60,7 @@ export function aggregateTicksToMinuteRows(
       volume: Number(t.volume ?? 0),
       amount: Number(t.amount ?? 0),
       tradeDate: String(t.trade_date ?? ''),
+      source: String(t.source ?? ''),
     }))
     .filter((t) => t.tsMs > 0 && t.price > 0)
     .sort((a, b) => a.tsMs - b.tsMs)
@@ -104,9 +105,12 @@ export function aggregateTicksToMinuteRows(
       amtDelta = t.amount
     } else if (!initialized) {
       // 数据集首条 tick：skipInitial 时仅作累计基准（首分钟增量记 0）；
+      // 例外：开盘前缀由后端 backfill 补齐时，首条就是开盘分钟的真实累计
+      // （不含盘前遗留量），应完整计入首分钟，否则会缺开盘第一根量柱。
       // 否则保留原有口径（A股集合竞价首条累计量计入首分钟）
-      volDelta = skipInitial ? 0 : t.volume
-      amtDelta = skipInitial ? 0 : t.amount
+      const countFirst = !skipInitial || sorted[0].source === 'backfill'
+      volDelta = countFirst ? t.volume : 0
+      amtDelta = countFirst ? t.amount : 0
       prevVol = t.volume
       prevAmt = t.amount
       prevDate = t.tradeDate
@@ -115,8 +119,10 @@ export function aggregateTicksToMinuteRows(
       const newDay = prevDate !== '' && t.tradeDate !== '' && t.tradeDate !== prevDate
       if (newDay) {
         // 新交易日：累计值从 0 重新计起；美股首条同样是遗留累计值，仅作基准
-        volDelta = skipInitial ? 0 : t.volume
-        amtDelta = skipInitial ? 0 : t.amount
+        // （若该日开盘前缀是 backfill 行则不含遗留量，照常计入首分钟）
+        const countFirst = !skipInitial || t.source === 'backfill'
+        volDelta = countFirst ? t.volume : 0
+        amtDelta = countFirst ? t.amount : 0
         prevVol = t.volume
         prevAmt = t.amount
         prevDate = t.tradeDate || prevDate
@@ -172,7 +178,7 @@ export function aggregateTicksToMinuteRows(
       high: Number(acc.high.toFixed(priceDecimals)),
       low: Number(acc.low.toFixed(priceDecimals)),
       close: Number(acc.close.toFixed(priceDecimals)),
-      volume: Math.max(0, Math.floor(acc.volume)),
+      volume: Math.max(0, Math.round(acc.volume * 100) / 100),
       amount: Math.max(0, Math.round(acc.amount)),
       ts_ms: acc.tsMs,
     })

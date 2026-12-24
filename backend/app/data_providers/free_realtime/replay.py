@@ -210,6 +210,46 @@ def _tencent_hk_minute(symbol: str) -> dict | None:
     return payload
 
 
+def _tencent_us_minute(symbol: str) -> dict | None:
+    """腾讯美股当日分钟分时 (usMinute/query; 覆盖常规时段 09:30 起, 当前交易日)。
+
+    行格式 "HHMM price cum_volume_shares": 美东时间(分钟尾标签)、价格、当日累计量(股)。
+    仅在常规时段有数据 (无盘前/盘后), 用于补齐新加入美股的 09:30 开盘前缀。
+    """
+    now_ts = datetime.now().timestamp()
+    tag = "usminute"
+    cached = _raw_cache.get((symbol, tag))
+    if cached and now_ts < cached[0]:
+        return cached[1]
+    if not _is_us_symbol(symbol):
+        return None
+    code = symbol.strip().upper().partition(".")[0]
+    key = f"us{code}"
+    url = f"https://web.ifzq.gtimg.cn/appstock/app/usMinute/query?code={key}"
+    req = urllib.request.Request(url, headers=_TENCENT_UA_HEADERS)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    container = ((raw.get("data") or {}).get(key) or {}) if isinstance(raw, dict) else {}
+    inner = container.get("data") if isinstance(container, dict) else None
+    rows = inner.get("data") if isinstance(inner, dict) else None
+    if not isinstance(rows, list) or not rows:
+        return None
+    date_raw = str(inner.get("date") or "")
+    date_str = (
+        f"{date_raw[:4]}-{date_raw[4:6]}-{date_raw[6:]}" if len(date_raw) == 8 else ""
+    )
+    qt_holder = container.get("qt") if isinstance(container, dict) else None
+    qt_list = qt_holder.get(key) if isinstance(qt_holder, dict) else qt_holder
+    payload = {
+        "date": date_str,
+        "qt": qt_list if isinstance(qt_list, list) else [],
+        "rows": rows,
+    }
+    # 盘中分钟在变, 缓存只留 60 秒
+    _raw_cache[(symbol, tag)] = (now_ts + 60.0, payload)
+    return payload
+
+
 def _tencent_hk_days(symbol: str) -> dict[str, dict]:
     """腾讯港股最近 5 个交易日分钟分时 (day/query, 含历史日期)。
 
@@ -391,6 +431,86 @@ def parse_eastmoney_us_kline(rows: list, date_str: str, span_min: int) -> dict:
             continue
     pre_close = _eastmoney_last_close_before(rows, date_str)
     return _us_day_from_bars(bars, date_str, pre_close, "eastmoney_us")
+
+
+def parse_tencent_us_minute(payload: dict | None, date_str: str) -> dict:
+    """腾讯美股当日分钟分时 → day 结构 (仅常规时段 09:30 起)。
+
+    HHMM 为美东时间且是分钟结束边界; 累计量单位股 → 差分得分钟量(手)。
+    腾讯不提供分钟成交额, 用分钟价 × 分钟量近似 (误差 ~0.1%, 对均价线/VWAP 足够)。
+    """
+    if not payload or payload.get("date") != date_str:
+        return {"date": date_str, "pre_close": None, "bars": [], "source": ""}
+    start_et = _us_day_start_et(date_str)
+    day_date = date.fromisoformat(date_str)
+    bars: list[dict] = []
+    prev_price: float | None = None
+    prev_cum = 0.0
+    for row in payload.get("rows") or []:
+        try:
+            parts = str(row).split()
+            hhmm = parts[0]
+            if len(hhmm) != 4:
+                continue
+            p = float(parts[1])
+            cum_sh = float(parts[2])
+        except (ValueError, TypeError, IndexError):
+            continue
+        if p <= 0:
+            continue
+        hh, mm = int(hhmm[:2]), int(hhmm[2:])
+        if hh > 23 or mm > 59:
+            continue
+        dt_et = datetime.combine(day_date, dt_time(hh, mm)).replace(tzinfo=US_TZ)
+        rel_end = int((dt_et - start_et).total_seconds() // 60)
+        if rel_end <= 0 or rel_end > 1440:
+            continue
+        dv_sh = max(0.0, cum_sh - prev_cum)
+        prev_cum = max(prev_cum, cum_sh)
+        o = prev_price if prev_price is not None else p
+        bars.append({
+            "m": rel_end,
+            "o": o, "c": p, "h": max(o, p), "l": min(o, p),
+            "v": dv_sh / 100.0,
+            "amt": p * dv_sh,
+        })
+        prev_price = p
+    pre_close: float | None = None
+    qt = payload.get("qt") or []
+    if isinstance(qt, list) and len(qt) > 4:
+        try:
+            pc = float(qt[4])
+            if pc > 0:
+                pre_close = pc
+        except (TypeError, ValueError):
+            pre_close = None
+    return _us_day_from_bars(bars, date_str, pre_close, "tencent_us_minute")
+
+
+def _us_tencent_merged_day(symbol: str, date_str: str) -> dict | None:
+    """美股当日 day 结构: 本地实时落盘与腾讯分钟分时按分钟合并。
+
+    本地落盘覆盖全时段 (盘前/盘中/盘后) 但从标的被订阅的时刻才开始;
+    腾讯分时提供 09:30 开盘起的常规时段分钟, 用来补齐盘中新加标的的开盘前缀。
+    同一分钟两者都有时以本地实时落盘为准 (OHLC/量额更精确)。
+    """
+    local = _local_realtime_day(symbol, date_str)
+    ext: dict | None = None
+    try:
+        parsed = parse_tencent_us_minute(_tencent_us_minute(symbol), date_str)
+        if parsed.get("bars"):
+            ext = parsed
+    except Exception as e:  # noqa: BLE001
+        logger.debug("tencent us minute fetch failed for %s %s: %s", symbol, date_str, e)
+    if local and ext:
+        merged: dict[int, dict] = {int(b["m"]): b for b in ext["bars"]}
+        merged.update({int(b["m"]): b for b in local["bars"]})
+        pre_close = local.get("pre_close") or ext.get("pre_close")
+        return _us_day_from_bars(
+            list(merged.values()), date_str, pre_close,
+            "tencent_us_minute+free_realtime",
+        )
+    return local or ext
 
 
 def _local_realtime_day(symbol: str, date_str: str) -> dict | None:
@@ -796,36 +916,48 @@ def fetch_minute_bars(symbol: str, date_str: str, use_cache: bool = True) -> dic
     if use_cache:
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            if cached.get("date") == date_str and cached.get("bars"):
+            stale_us = _is_us_symbol(symbol) and "tencent_us_minute" not in str(
+                cached.get("source") or ""
+            )
+            if (
+                not stale_us
+                and cached.get("date") == date_str
+                and cached.get("bars")
+            ):
                 return cached
         except (OSError, json.JSONDecodeError, ValueError):
             pass
     # 来源链: A 股 腾讯1分 → 新浪5分 → 腾讯15分;
     # 港股 东财1分 → 5分 → 15分 → 腾讯当日分钟分时 → 腾讯5日分钟分时 (历史日兜底)
     if _is_us_symbol(symbol):
-        # 首选本地 free_realtime 真实落盘（全时段含夜盘/盘前/盘后）；
-        # 无本地数据时回退东财分钟线（仅常规时段）
-        sources = (
-            ("free_realtime", 1, 0),
-            ("eastmoney_us", 1, 1000),
-            ("eastmoney_us", 5, 1000),
-            ("eastmoney_us", 15, 1000),
-        )
-    elif _is_hk_symbol(symbol):
-        sources = (
-            ("eastmoney", 1, 1000),
-            ("eastmoney", 5, 1000),
-            ("eastmoney", 15, 1000),
-            ("tencent_hk_minute", 1, 1000),
-            ("tencent_hk_day", 1, 1000),
-        )
+        # 本地 free_realtime 真实落盘 (全时段) + 腾讯美股分钟分时 (09:30 起) 按分钟合并;
+        # 两者都无数据时回退东财分钟线 (仅常规时段)
+        day = _us_tencent_merged_day(symbol, date_str)
+        if day is None:
+            for source, span_min, datalen in (
+                ("eastmoney_us", 1, 1000),
+                ("eastmoney_us", 5, 1000),
+                ("eastmoney_us", 15, 1000),
+            ):
+                day = _day_from_source(symbol, date_str, source, span_min, datalen)
+                if day is not None:
+                    break
     else:
-        sources = (("tencent", 1, 800), ("sina", 5, 1000), ("tencent", 15, 800))
-    day: dict | None = None
-    for source, span_min, datalen in sources:
-        day = _day_from_source(symbol, date_str, source, span_min, datalen)
-        if day is not None:
-            break
+        if _is_hk_symbol(symbol):
+            sources = (
+                ("eastmoney", 1, 1000),
+                ("eastmoney", 5, 1000),
+                ("eastmoney", 15, 1000),
+                ("tencent_hk_minute", 1, 1000),
+                ("tencent_hk_day", 1, 1000),
+            )
+        else:
+            sources = (("tencent", 1, 800), ("sina", 5, 1000), ("tencent", 15, 800))
+        day = None
+        for source, span_min, datalen in sources:
+            day = _day_from_source(symbol, date_str, source, span_min, datalen)
+            if day is not None:
+                break
     if day is None:
         logger.warning("replay: %s %s 所有来源均无分钟K线数据", symbol, date_str)
         return None
