@@ -207,12 +207,21 @@ function intradayTooltipHtml(
   const time = useEastern && typeof row.ts_ms === 'number'
     ? `${bjTime} 北京 / ${etTimeLabelOfTs(row.ts_ms)} ET · ${usSessionLabelOfTs(row.ts_ms)}`
     : bjTime
+  // 现价相对日内均线（黄线）的百分比差距：正=价在均线上方（红），负=下方（绿）
+  const avgOk = showAvg && avg != null && Number.isFinite(avg) && avg > 0
+  const avgDevPct = avgOk ? ((row.close - (avg as number)) / (avg as number)) * 100 : null
+  const avgFlat = avgDevPct != null && Math.abs(avgDevPct) < 0.005
+  const avgDevColor = avgFlat ? '#A1A1AA' : (avgDevPct ?? 0) < 0 ? '#12B76A' : '#F04438'
+  const avgDevText = avgDevPct == null
+    ? ''
+    : `${avgDevPct > 0 ? '+' : ''}${avgDevPct.toFixed(2)}%`
   return (
     `<div style="min-width:150px;font-family:'JetBrains Mono',monospace;font-size:11px">` +
     `<div style="margin-bottom:4px;font-weight:600">${time}</div>` +
     line('价格', row.close.toFixed(priceDecimals), color) +
     line('涨跌幅', pctText, color) +
-    (showAvg && avg != null && Number.isFinite(avg) ? line('均价', avg.toFixed(priceDecimals), THEME.avgLine) : '') +
+    (avgOk ? line('均价', (avg as number).toFixed(priceDecimals), THEME.avgLine) : '') +
+    (avgDevPct != null ? line('均线偏离', avgDevText, avgDevColor) : '') +
     line('成交量', formatVolumeCN(row.volume)) +
     line('成交额', fmtAmt(row.amount)) +
     `</div>`

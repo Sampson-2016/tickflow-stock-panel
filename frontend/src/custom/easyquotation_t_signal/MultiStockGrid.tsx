@@ -13,7 +13,8 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { api } from '@/lib/api'
-import { StockIntradayChart } from '@/components/StockIntradayChart'
+import { StockIntradayChart, aggregateTicksToMinuteRows } from '@/components/StockIntradayChart'
+import { computeIntradayAverage } from '@/lib/intraday-chart'
 import { StockDailyKChart } from '@/components/StockDailyKChart'
 import type { IntradayTradeMark } from '@/components/EChartsIntraday'
 import { marketOf } from '@/lib/tradingSessions'
@@ -132,6 +133,27 @@ function GridCell({
     : null
   const priceDecimals = hasQuote && price < 10 ? 3 : 2
 
+  // 当前日内均价（黄线，与分时图同口径：按分钟聚合后的累计成交额/累计成交量），
+  // 只取最新交易日，避免多日窗口把前一日的累计量额混进来
+  const avgPrice = useMemo(() => {
+    if (!rows.length) return null
+    const lastDate = String(rows[rows.length - 1]?.trade_date ?? '')
+    const dayRows = lastDate
+      ? rows.filter((r) => String(r.trade_date ?? '') === lastDate)
+      : rows
+    const minuteRows = aggregateTicksToMinuteRows(dayRows, { skipInitialCumulative: market === 'US' })
+    const avg = computeIntradayAverage(minuteRows)
+    const v = avg.length ? avg[avg.length - 1] : null
+    return v != null && Number.isFinite(v) && v > 0 ? v : null
+  }, [rows, market])
+  // 现价相对当日均价的偏离（正=价在均价上方，红；负=下方，绿）
+  const avgDevPct = avgPrice != null && hasQuote
+    ? ((price - avgPrice) / avgPrice) * 100
+    : null
+  const avgDevText = avgDevPct == null
+    ? ''
+    : `${avgDevPct > 0 ? '+' : ''}${avgDevPct.toFixed(2)}%`
+
   // 点击信号定位到本格时：若本格正处于「日K」，自动切回分时以展示高亮竖线
   useEffect(() => {
     if (!focusSignal) return
@@ -171,7 +193,6 @@ function GridCell({
         // 点击信号的定位反馈：目标格整圈高亮（跨页自动翻页后一眼找到）
         focusSignal && !isDropTarget && 'border-accent/70 ring-2 ring-accent/60',
       )}
-      title="按住标题栏拖到其他格子交换位置，双击查看单股详情"
     >
       {/* 标头（整条标题栏可拖动交换；分时/日K 按钮单独响应点击） */}
       <div
@@ -179,6 +200,7 @@ function GridCell({
           'flex items-center gap-1 h-7 shrink-0 px-1.5 border-b border-border/60 bg-elevated/40 select-none touch-none',
           isDragSource ? 'cursor-grabbing' : 'cursor-grab',
         )}
+        title="按住标题栏拖到其他格子交换位置，双击查看单股详情"
         onPointerDown={onHeaderPointerDown}
         onPointerMove={onHeaderPointerMove}
         onPointerUp={onHeaderPointerUp}
@@ -205,9 +227,27 @@ function GridCell({
           >
             {price.toFixed(priceDecimals)}
             {pct != null && (
-              <span className="ml-1 text-[10px]">
+              <span className="ml-1.5 text-[10px]">
                 {pct >= 0 ? '+' : ''}
                 {pct.toFixed(2)}%
+              </span>
+            )}
+          </span>
+        )}
+        {avgPrice != null && (
+          <span
+            className="shrink-0 ml-1.5 font-mono text-[10px] text-muted whitespace-nowrap"
+            title={
+              `当前日内均价（分时黄线）${avgPrice.toFixed(priceDecimals)}` +
+              (avgDevPct == null ? '' : `，现价偏离 ${avgDevText}`)
+            }
+          >
+            <span className="opacity-70">均价</span>{' '}
+            <span className="text-secondary">{avgPrice.toFixed(priceDecimals)}</span>
+            {avgDevPct != null && (
+              <span className={cn('ml-1.5', Math.abs(avgDevPct) < 0.005 ? 'text-muted' : avgDevPct > 0 ? 'text-bull' : 'text-bear')}>
+                {avgDevPct > 0 ? '+' : ''}
+                {avgDevPct.toFixed(2)}%
               </span>
             )}
           </span>
