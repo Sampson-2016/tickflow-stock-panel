@@ -412,6 +412,60 @@ class TestScoreAndGate:
         deeper.gate_level = 2
         assert len(p2._score_and_gate([deeper], cfg, now_ms=now_ms + 95_000)) == 1
 
+    @pytest.mark.parametrize(("symbol", "caps", "last"), [
+        ("600519.SH", (3, 6, 8), 14),
+        ("00700.HK", (3, 7, 10), 15),
+        ("NVDA.US", (4, 9, 12), 15),
+    ])
+    @pytest.mark.parametrize("month", [1, 7])
+    def test_market_budget_release(self, fresh_module, symbol, caps, last, month):
+        mod = fresh_module
+        tz = mod.US_TZ if symbol.endswith(".US") else mod.CN_TZ
+
+        def limits(hour, minute):
+            ts = int(datetime(2026, month, 8, hour, minute, tzinfo=tz).timestamp() * 1000)
+            return mod.signal_budget(symbol, ts, -1)
+
+        assert limits(10, 29) == (caps[0], caps[2], "10:30")
+        assert limits(10, 30) == (caps[1], caps[2], f"{last}:00")
+        assert limits(last - 1, 59)[0] == caps[1]
+        assert limits(last, 0) == (caps[2], caps[2], None)
+
+    def test_dynamic_budget_carry_and_same_batch(self, fresh_module, monkeypatch):
+        mod, poller = self._poller(fresh_module, monkeypatch)
+        cfg = {**mod.DEFAULT_CONFIG, "min_symbol_interval_sec": 0}
+        key = "2026-12-21|600519.SH"
+        poller._mock.symbol_day_budget[key] = 2
+
+        def fire(hour, minute):
+            ts = int(datetime(2026, 12, 21, hour, minute, tzinfo=mod.CN_TZ).timestamp() * 1000)
+            candidates = [_sig(mod, side=side, ts_ms=ts, source="mock") for side in ("buy", "sell")]
+            return poller._score_and_gate(candidates, cfg, now_ms=ts, source="mock")
+
+        assert len(fire(10, 10)) == 1
+        assert not fire(10, 20)
+        assert poller._mock.symbol_day_budget[key] == 3
+        assert poller._real.symbol_day_budget == {}
+        poller._mock.symbol_day_budget[key] = 1
+        ts = int(datetime(2026, 12, 21, 13, 5, tzinfo=mod.CN_TZ).timestamp() * 1000)
+        assert mod.signal_budget("600519.SH", ts, -1)[0] - poller._mock.symbol_day_budget[key] == 5
+        assert mod.signal_budget("600519.SH", ts, 2) == (2, 2, None)
+        assert mod.signal_budget("600519.SH", ts, 0) == (0, 0, None)
+        with pytest.raises(ValueError):
+            mod.save_config({"max_daily_signals_per_symbol": -2})
+
+    def test_budget_api_uses_mock_clock_and_override(self, fresh_module, monkeypatch):
+        mod = fresh_module
+        symbols = ["600519.SH", "00700.HK"]
+        monkeypatch.setattr(mod.POLLER.positions(), "list_enabled_symbols", lambda: symbols)
+        mod.save_config({"symbol_overrides": {"00700.HK": {"max_daily_signals_per_symbol": 5}}})
+        runtime = mod.POLLER._mock
+        runtime.last_mock_now_ms = int(datetime(2026, 12, 21, 13, 0, tzinfo=mod.CN_TZ).timestamp() * 1000)
+        runtime.symbol_day_budget["2026-12-21|600519.SH"] = 1
+        budgets = mod.get_recent(today=1, source="mock")["budgets"]
+        assert budgets["600519.SH"] == {"used": 1, "cap": 6, "total": 8, "next_at": "14:00"}
+        assert budgets["00700.HK"] == {"used": 0, "cap": 5, "total": 5, "next_at": None}
+
     def test_budget_blocked_candidate_keeps_active_state(
         self, fresh_module, monkeypatch
     ):
@@ -694,7 +748,7 @@ class TestPushRollback:
     def test_push_fail_restores_gate(self, fresh_module, monkeypatch):
         """推送失败 → 闸门快照回滚, 条件仍成立时下一轮重新放行。"""
         mod = fresh_module
-        mod.save_config({"cooldown_seconds": 0, "strategies": ["price_change"]})
+        mod.save_config({"cooldown_seconds": 0, "strategies": ["price_change"], "auto_push_to_feishu": True})
         monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
         poller = mod.POLLER
         monkeypatch.setattr(poller._positions, "list_enabled_symbols", lambda: ["600519.SH"])
@@ -993,7 +1047,7 @@ class TestContextSkipForMock:
             "volume": 20000.0, "amount": 20000.0 * 100 * 9.8,
             "bid1_volume": 1000.0, "ask1_volume": 400.0,  # 失衡度 0.6 = 阈值 → buy 候选 60 分
         }}
-        cfg = dict(mod.DEFAULT_CONFIG)
+        cfg = {**mod.DEFAULT_CONFIG, "strategies": [mod.KIND_BIG_ORDER]}
         cfg["big_order_imbalance_threshold"] = 0.6
         # context=True: 负买卖流压 buy 候选 → <60
         with_ctx = ev.evaluate(dict(quotes), cfg, base_ts + 21 * 60_000, context=True)
@@ -1325,7 +1379,7 @@ class TestSymbolSessionTime:
         """美股盘前/夜盘累计量额是上一交易日遗留值, 不能当当日 VWAP 判定方向。"""
         from app.custom import easyquotation_t_signal as mod
 
-        cfg = {**mod.DEFAULT_CONFIG, "symbol_overrides": {}}
+        cfg = {**mod.DEFAULT_CONFIG, "strategies": [mod.KIND_VWAP_REVERT]}
         quote = {
             "name": "英伟达",
             "now": 140.24,
@@ -1343,8 +1397,8 @@ class TestSymbolSessionTime:
         reg_sigs = mod.SignalEvaluator().evaluate({"NVDA.US": quote}, cfg, now_ms=reg_ms, context=False)
         assert any(s.kind == mod.KIND_VWAP_REVERT and s.side == "sell" for s in reg_sigs)
 
-    def test_hk_default_strategies_emit_grid_and_vwap_revert(self):
-        """港股默认配置应评估网格/VWAP 等共用策略, 仍跳过盘口与量比。"""
+    def test_hk_opt_in_grid_and_vwap_revert(self):
+        """港股显式开启后应评估网格/VWAP 等共用策略, 仍跳过盘口与量比。"""
         from app.custom import easyquotation_t_signal as mod
 
         ev = mod.SignalEvaluator()
@@ -1361,8 +1415,10 @@ class TestSymbolSessionTime:
             "bid1_volume": 900.0,
             "ask1_volume": 100.0,
         }}
-        sigs = ev.evaluate(quotes, {**mod.DEFAULT_CONFIG, "symbol_overrides": {}},
-                           now_ms=now_ms, context=False)
+        cfg = {**mod.DEFAULT_CONFIG, "strategies": [
+            mod.KIND_GRID, mod.KIND_VWAP_REVERT, mod.KIND_VOLUME, mod.KIND_BIG_ORDER,
+        ]}
+        sigs = ev.evaluate(quotes, cfg, now_ms=now_ms, context=False)
         kinds = {s.kind for s in sigs if s.symbol == "02513.HK"}
         assert mod.KIND_GRID in kinds
         assert mod.KIND_VWAP_REVERT in kinds
@@ -1475,7 +1531,7 @@ class TestVwapEscalation:
             "name": "X", "now": 9.55, "close": 10.0,
             "volume": 20000.0, "amount": 20000.0 * 100 * 10.0,  # vwap=10.0, dev -4.5%
         }}
-        cfg = dict(mod.DEFAULT_CONFIG)
+        cfg = {**mod.DEFAULT_CONFIG, "strategies": [mod.KIND_VWAP_REVERT]}
         sigs = ev.evaluate(dict(quotes), cfg, base_ts + 31 * 60_000, context=False)
         vwap = [s for s in sigs if s.kind == "vwap_revert" and s.side == "buy"]
         assert vwap, "极端深跌必须产生候选 (阈值封顶生效)"
@@ -1758,11 +1814,7 @@ class TestExtraStrategies:
             assert kind in mod.STRATEGY_KINDS
             assert kind in mod.KIND_LABELS
             assert kind in mod.KIND_SEVERITY
-        # 默认启用回归/网格/量价背离类; 开盘区间/日内高低点仍需手动勾选
-        for kind in (mod.KIND_GRID, mod.KIND_BOLL_REVERT, mod.KIND_VOL_DIVERGENCE):
-            assert kind in mod.DEFAULT_CONFIG["strategies"]
-        for kind in (mod.KIND_ORB, mod.KIND_DAY_EXTREME):
-            assert kind not in mod.DEFAULT_CONFIG["strategies"]
+        assert mod.DEFAULT_CONFIG["strategies"] == ["vwap_z", "vwap_pullback"]
         cfg = mod.save_config({"strategies": list(mod.STRATEGY_KINDS)})
         assert len(cfg["strategies"]) == len(mod.STRATEGY_KINDS)
 
@@ -2497,10 +2549,10 @@ class TestSymbolOverrides:
         assert mod.load_config() == mod.DEFAULT_CONFIG
         # 内存中的默认值未被污染
         assert mod.DEFAULT_CONFIG["symbol_overrides"] == {}
-        assert mod.DEFAULT_CONFIG["strategies"] == [
-            "vwap_revert", "boll_revert", "grid",
-            "rsi_extreme", "volume_divergence", "big_order_imbalance",
-        ]
+        assert mod.DEFAULT_CONFIG["strategies"] == ["vwap_z", "vwap_pullback"]
+        assert cfg["min_symbol_interval_sec"] == 300
+        assert cfg["max_daily_signals_per_symbol"] == -1
+        assert cfg["auto_push_to_feishu"] is False
 
 
 # ── 日线定调: 行情性质与盘中方向偏置 ──────────────────────────

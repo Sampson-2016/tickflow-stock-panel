@@ -3489,6 +3489,7 @@ export const api = {  health: () => request<{ status: string; version: string; m
         daily_regime?: string
         daily_hint?: string
       }>
+      budgets?: Record<string, { used: number; cap: number; total: number; next_at: string | null }>
       count: number
     }>(`/api/custom/t-signal/recent?${params.toString()}`)
   },

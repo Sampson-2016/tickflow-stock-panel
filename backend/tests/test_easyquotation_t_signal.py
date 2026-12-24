@@ -53,7 +53,7 @@ def _quote(symbol: str, **fields) -> dict:
 
 
 def _legacy_cfg(mod) -> dict:
-    """默认策略已切换为回归/网格类; 旧三件套单测显式启用各自策略。"""
+    """默认策略为双 VWAP; 旧三件套单测显式启用各自策略。"""
     return {
         **mod.DEFAULT_CONFIG,
         "strategies": [
@@ -74,22 +74,15 @@ class TestConfig:
     def test_default_config_has_all_keys(self, fresh_module):
         cfg = fresh_module.load_config()
         assert set(cfg.keys()) == fresh_module.CONFIG_KEYS
-        assert cfg["auto_push_to_feishu"] is True
+        assert cfg["auto_push_to_feishu"] is False
         assert cfg["trading_hours_only"] is True
         assert cfg["price_change_pct_threshold"] == 3.0
         assert cfg["volume_ratio_threshold"] == 5.0
         assert cfg["big_order_imbalance_threshold"] == 0.5
         assert cfg["cooldown_seconds"] == 90
-        assert cfg["min_symbol_interval_sec"] == 180
-        assert cfg["max_daily_signals_per_symbol"] == 10
-        assert cfg["strategies"] == [
-            "vwap_revert",
-            "boll_revert",
-            "grid",
-            "rsi_extreme",
-            "volume_divergence",
-            "big_order_imbalance",
-        ]
+        assert cfg["min_symbol_interval_sec"] == 300
+        assert cfg["max_daily_signals_per_symbol"] == -1
+        assert cfg["strategies"] == ["vwap_z", "vwap_pullback"]
 
     def test_save_config_persists_to_disk(self, fresh_module, tmp_data_dir):
         fresh_module.save_config({"auto_push_to_feishu": False, "interval_sec": 5})
@@ -403,6 +396,7 @@ class TestOnRealtimeDf:
         mod.save_config({
             "cooldown_seconds": 0,
             "min_symbol_interval_sec": 0,
+            "auto_push_to_feishu": True,
             "strategies": ["price_change"],
         })
         monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
@@ -868,7 +862,7 @@ class TestConfigPersistence:
         path.write_text("not valid json {{{", encoding="utf-8")
         cfg = fresh_module.load_config()
         # 不抛异常, 返回默认值
-        assert cfg["auto_push_to_feishu"] is True
+        assert cfg["auto_push_to_feishu"] is False
 
     def test_partial_config_merges_with_defaults(self, fresh_module, tmp_data_dir):
         path = tmp_data_dir / "user_data" / "t_signal_config.json"

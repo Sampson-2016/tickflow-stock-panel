@@ -100,17 +100,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "big_order_imbalance_threshold": 0.5,
     "cooldown_seconds": 90,
     "trading_hours_only": True,
-    "auto_push_to_feishu": True,
+    "auto_push_to_feishu": False,
     # 策略选项: 盘中实时计算哪些信号算法 (空列表 = 全部禁用, 只攒分时不推信号)
-    # 默认启用回归/网格类核心策略; 涨跌幅/量比/突破类可在配置页按需勾选。
-    "strategies": [
-        "vwap_revert",
-        "boll_revert",
-        "grid",
-        "rsi_extreme",
-        "volume_divergence",
-        "big_order_imbalance",
-    ],
+    # 震荡回归与趋势回踩分别确认，避免同类指标重复触发。
+    "strategies": list(vw.KINDS),
     # 共振打分阈值: 聚合总分 (最高分 + 0.35×其余) 达到才推送; 0 = 不过滤 (全推候选)
     "signal_score_threshold": 60,
     # regime 过滤: 趋势日抑制回归类 / 震荡日抑制顺势类
@@ -119,11 +112,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "session_weight": True,
     # 同标的跨方向最小间隔 (秒): 买入/卖出信号互不共用闸门 key,
     # 没有全局间隔时震荡行情会几分钟内买卖来回打脸; 0 = 关闭。
-    # 默认 180s: 控制信号频率, 避免同一标的反复刷单
-    "min_symbol_interval_sec": 180,
-    # 每标的每日信号预算: 做T成本 (佣金+印花税+滑点) ~0.25% round trip,
-    # 默认 10 条/天, 避免噪音信号过多; 0 = 不限
-    "max_daily_signals_per_symbol": 10,
+    "min_symbol_interval_sec": 300,
+    # -1 按市场分时释放，0 不限，正整数沿用固定日上限。
+    "max_daily_signals_per_symbol": -1,
     # 单标的覆盖: {"588330.SH": {"price_change_pct_threshold": 1.5, ...}}
     # 仅覆盖 PER_SYMBOL_CONFIG_KEYS 中的键, 生效优先级 单标的 > 全局
     "symbol_overrides": {},
@@ -437,11 +428,11 @@ def _validate_config_fields(values: dict[str, Any], prefix: str = "") -> None:
         v = values["signal_score_threshold"]
         if not _is_number(v) or not 0 <= v <= 100:
             raise ValueError(f"{name('signal_score_threshold')} 必须是 0..100 的数字")
-    for k, hi in (("min_symbol_interval_sec", 3600), ("max_daily_signals_per_symbol", 1000)):
+    for k, lo, hi in (("min_symbol_interval_sec", 0, 3600), ("max_daily_signals_per_symbol", -1, 1000)):
         if k in values:
             v = values[k]
-            if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= hi:
-                raise ValueError(f"{name(k)} 必须是 0..{hi} 的整数")
+            if not isinstance(v, int) or isinstance(v, bool) or not lo <= v <= hi:
+                raise ValueError(f"{name(k)} 必须是 {lo}..{hi} 的整数")
     if "strategies" in values:
         strategies = values["strategies"]
         if not isinstance(strategies, list) or any(s not in STRATEGY_KINDS for s in strategies):
@@ -464,6 +455,31 @@ def _validate_symbol_overrides(raw: Any) -> dict[str, dict[str, Any]]:
         if clean:
             out[key] = clean
     return out
+
+
+# 每个市场开盘首小时、中段、收盘前一小时分别新增的额度。
+_MARKET_BUDGET = {"cn": (3, 3, 2), "hk": (3, 4, 3), "us": (4, 5, 3)}
+
+
+def signal_budget(symbol: str, ts_ms: int, configured: int) -> tuple[int, int, str | None]:
+    """返回截至当前的累计上限、全天上限和下次释放时间（交易所当地）。"""
+    if configured != -1:
+        return configured, configured, None
+    market = market_of(symbol)
+    early, middle, late = _MARKET_BUDGET[market]
+    total = early + middle + late
+    sessions = vw.sessions(symbol)
+    middle_start = sessions[0][0] + 60
+    late_start = sessions[-1][1] - 60
+    dt = vw.local(symbol, ts_ms)
+    minute = dt.hour * 60 + dt.minute
+    # 美东凌晨四点前仍属于上一交易日，不重新发放早盘额度。
+    if market == "us" and dt.date() != trade_date_of_ms(ts_ms, symbol):
+        minute += 1440
+    for boundary, cap in ((middle_start, early), (late_start, early + middle)):
+        if minute < boundary:
+            return cap, total, f"{boundary // 60:02d}:{boundary % 60:02d}"
+    return total, total, None
 
 
 def resolve_symbol_config(cfg: dict[str, Any], symbol: str) -> dict[str, Any]:
@@ -3104,6 +3120,25 @@ class TSignalPoller:
     def _runtime(self, source: str) -> _TSignalRuntime:
         return self._real if source == "real" else self._mock
 
+    def budget_status(self, source: str) -> dict[str, dict[str, Any]]:
+        """与放行逻辑共用计数，不从截断或筛选后的信号列表反推。"""
+        runtime = self._runtime(source)
+        now_ms = runtime.last_mock_now_ms if source == "mock" else int(time.time() * 1000)
+        if not now_ms:
+            return {}
+        cfg = load_config()
+        counts = runtime.symbol_day_budget.copy()
+        result = {}
+        for symbol in self._positions.list_enabled_symbols():
+            setting = resolve_symbol_config(cfg, symbol)["max_daily_signals_per_symbol"]
+            cap, total, next_at = signal_budget(symbol, now_ms, setting)
+            day = trade_date_of_ms(now_ms, symbol)
+            result[symbol] = {
+                "used": counts.get(f"{day}|{symbol}", 0),
+                "cap": cap, "total": total, "next_at": next_at,
+            }
+        return result
+
     def _restore_real_runtime_state(self) -> None:
         """启动时恢复今日闸门/冷却状态 (仅 real; mock 虚拟时钟状态不落盘)。"""
         try:
@@ -3537,7 +3572,6 @@ class TSignalPoller:
             day = str(trade_date_of_ms(ref_ms, s.symbol))
             scfg = scfg_for(s.symbol)
             min_interval = max(0, int(scfg.get("min_symbol_interval_sec") or 0))
-            budget = int(scfg.get("max_daily_signals_per_symbol") or 0)
             key = (s.symbol, s.kind, s.side)
             # 同/反向波段滞回: 同向需再顺向走出一个波段; 反向需顺新方向
             # 走出足够幅度, 或新信号分数明显更高; 同一轮/跨日不约束。
@@ -3573,8 +3607,6 @@ class TSignalPoller:
                 # 虚拟时间回退到上一轮更早时刻时不视为冷却中 (跨日/重放)
                 if last is not None and now_t >= last and now_t - last < min_interval:
                     continue
-            if budget > 0 and symbol_day_budget.get(f"{day}|{s.symbol}", 0) >= budget:
-                continue
             gated.append(s)
 
         # 只要候选仍成立就计入 seen (即使被间隔/预算暂时拦截), 避免条件
@@ -3588,6 +3620,10 @@ class TSignalPoller:
         for s in gated:
             day = str(trade_date_of_ms(ref_ms, s.symbol))
             scfg = scfg_for(s.symbol)
+            # 逐条放行前取最新计数，同一批次的买卖候选不能共用最后一条额度。
+            cap, _, _ = signal_budget(s.symbol, ref_ms, scfg.get("max_daily_signals_per_symbol", -1))
+            if cap and symbol_day_budget.get(f"{day}|{s.symbol}", 0) >= cap:
+                continue
             cooldown = int(scfg.get("cooldown_seconds", 60))
             threshold = float(scfg.get("price_change_pct_threshold") or 0.0)
             key = (s.symbol, s.kind, s.side)
@@ -3843,6 +3879,8 @@ def get_recent(
         # 按每条信号所属市场的交易日过滤（美股 ET 04:00 日界）：
         # 北京自然日会把美东前一交易日盘中(北京次日凌晨)的信号错算成今日
         items = [it for it in items if _signal_in_today(it)]
+    if today and not symbol and source in ("real", "mock"):
+        return {"items": items, "count": len(items), "budgets": POLLER.budget_status(source)}
     return {"items": items, "count": len(items)}
 
 

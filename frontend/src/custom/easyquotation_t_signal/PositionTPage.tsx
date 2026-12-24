@@ -235,9 +235,9 @@ const toDraft = (c: TSignalConfig): ConfigDraft => ({
   big_order_imbalance_threshold: String(Math.round(c.big_order_imbalance_threshold * 100)),
   cooldown_seconds: String(c.cooldown_seconds),
   signal_score_threshold: String(c.signal_score_threshold ?? 60),
-  min_symbol_interval_sec: String(c.min_symbol_interval_sec ?? 180),
-  max_daily_signals_per_symbol: String(c.max_daily_signals_per_symbol ?? 10),
-  auto_push_to_feishu: c.auto_push_to_feishu !== false,
+  min_symbol_interval_sec: String(c.min_symbol_interval_sec ?? 300),
+  max_daily_signals_per_symbol: String(c.max_daily_signals_per_symbol ?? -1),
+  auto_push_to_feishu: c.auto_push_to_feishu === true,
   strategies: [...(c.strategies ?? [])],
 })
 
@@ -284,6 +284,30 @@ const STRATEGY_OPTIONS: Array<{ key: string; label: string; desc: string }> = [
   { key: 'volume_divergence', label: '量价背离', desc: '创新高/新低但量能萎缩，反转倾向' },
 ]
 
+function BudgetField({ value, disabled, onChange }: {
+  value: string
+  disabled?: boolean
+  onChange: (value: string) => void
+}) {
+  const mode = value === '-1' ? 'dynamic' : value === '0' ? 'unlimited' : 'fixed'
+  const style = 'mt-1 w-full min-w-0 bg-elevated border border-border rounded-btn px-2 py-1.5 text-sm text-foreground disabled:opacity-50'
+  return (
+    <div className="flex gap-2">
+      <select aria-label="日信号预算模式" className={style} disabled={disabled} value={mode}
+        onChange={(e) => onChange(e.target.value === 'dynamic' ? '-1' : e.target.value === 'unlimited' ? '0' : '8')}>
+        <option value="dynamic">按市场分时释放</option>
+        <option value="fixed">固定每日上限</option>
+        <option value="unlimited">不限</option>
+      </select>
+      {mode === 'fixed' && (
+        <input aria-label="固定每日信号上限" type="number" min="1" max="1000" step="1"
+          className={style} disabled={disabled} value={value}
+          onChange={(e) => onChange(e.target.value)} />
+      )}
+    </div>
+  )
+}
+
 function ConfigCard({ config, onDone }: { config: TSignalConfig; onDone?: () => void }) {
   const qc = useQueryClient()
   const [draft, setDraft] = useState<ConfigDraft>(() => toDraft(config))
@@ -294,6 +318,7 @@ function ConfigCard({ config, onDone }: { config: TSignalConfig; onDone?: () => 
     onSuccess: (next) => {
       setError(null)
       qc.setQueryData(configKey(), next)
+      void qc.invalidateQueries({ queryKey: [...QK, 'signals', 'recent'] })
       onDone?.()
     },
     onError: (e) => setError(e instanceof Error ? e.message : '保存失败'),
@@ -304,6 +329,7 @@ function ConfigCard({ config, onDone }: { config: TSignalConfig; onDone?: () => 
       setError(null)
       setDraft(toDraft(next))
       qc.setQueryData(configKey(), next)
+      void qc.invalidateQueries({ queryKey: [...QK, 'signals', 'recent'] })
       onDone?.()
     },
     onError: (e) => setError(e instanceof Error ? e.message : '恢复默认失败'),
@@ -314,6 +340,10 @@ function ConfigCard({ config, onDone }: { config: TSignalConfig; onDone?: () => 
     resetMutation.mutate()
   }
   const save = () => {
+    if (!draft.max_daily_signals_per_symbol) {
+      setError('请输入每日信号上限')
+      return
+    }
     mutation.mutate({
       price_change_pct_threshold: Number(draft.price_change_pct_threshold),
       volume_ratio_threshold: Number(draft.volume_ratio_threshold),
@@ -438,16 +468,18 @@ function ConfigCard({ config, onDone }: { config: TSignalConfig; onDone?: () => 
             className="mt-1 w-full bg-elevated border border-border rounded-btn px-2 py-1.5 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-accent"
           />
         </label>
-        <label className="block">
-          <span className="text-xs text-muted">日信号预算 (每标的/天, 0=不限)</span>
-          <input
-            type="number" step="1" min="0" max="200"
-            value={draft.max_daily_signals_per_symbol}
-            onChange={(e) => setDraft({ ...draft, max_daily_signals_per_symbol: e.target.value })}
-            className="mt-1 w-full bg-elevated border border-border rounded-btn px-2 py-1.5 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-accent"
-          />
-        </label>
+        <div>
+          <span className="text-xs text-muted">日信号预算（每标的）</span>
+          <BudgetField value={draft.max_daily_signals_per_symbol}
+            onChange={(value) => setDraft({ ...draft, max_daily_signals_per_symbol: value })} />
+        </div>
       </div>
+      {draft.max_daily_signals_per_symbol === '-1' && (
+        <p className="mt-2 text-xs leading-5 text-muted">
+          早盘 / 中盘 / 尾盘新增额度：A 股 3 / 3 / 2，港股 3 / 4 / 3，美股 4 / 5 / 3。
+          当地 10:30 释放中盘额度，A 股 14:00、港美股 15:00 释放尾盘额度。未用额度当日顺延。
+        </p>
+      )}
       {error && <p className="mt-2 text-xs text-warn flex items-center gap-1.5"><AlertTriangle className="h-3.5 w-3.5" /> {error}</p>}
       <div className="mt-3 flex items-center justify-end gap-2">
         <button
@@ -549,6 +581,7 @@ function SymbolConfigDialog({
     onSuccess: (next) => {
       setError(null)
       qc.setQueryData(configKey(), next)
+      void qc.invalidateQueries({ queryKey: [...QK, 'signals', 'recent'] })
       onClose()
     },
     onError: (e) => setError(e instanceof Error ? e.message : '保存失败'),
@@ -561,7 +594,7 @@ function SymbolConfigDialog({
       const st = fields[f.key]
       if (!st.on) continue
       const raw = Number(st.value)
-      if (!Number.isFinite(raw)) {
+      if (!st.value || !Number.isFinite(raw)) {
         setError(`${f.label} 请输入有效数字`)
         return
       }
@@ -689,24 +722,31 @@ function SymbolConfigDialog({
                     }
                   />
                   <span className="min-w-0 flex-1">{f.label}</span>
-                  <span className="text-[10px] text-muted shrink-0">全局 {globalDisplay(config, f.key)}</span>
+                  <span className="text-[10px] text-muted shrink-0">全局 {f.key === 'max_daily_signals_per_symbol' && config[f.key] === -1 ? '分时释放' : globalDisplay(config, f.key)}</span>
                 </label>
-                <input
-                  type="number"
-                  step={f.step}
-                  min={f.min}
-                  max={f.max}
-                  disabled={!st.on}
-                  value={st.value}
-                  placeholder={globalDisplay(config, f.key)}
-                  onChange={(e) =>
-                    setFields((prev) => ({
-                      ...prev,
-                      [f.key]: { ...prev[f.key], value: e.target.value },
-                    }))
-                  }
-                  className="mt-1 w-full bg-elevated border border-border rounded-btn px-2 py-1.5 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-accent disabled:opacity-50"
-                />
+                {f.key === 'max_daily_signals_per_symbol' ? (
+                  <BudgetField value={st.value} disabled={!st.on}
+                    onChange={(value) => setFields((prev) => ({
+                      ...prev, [f.key]: { ...prev[f.key], value },
+                    }))} />
+                ) : (
+                  <input
+                    type="number"
+                    step={f.step}
+                    min={f.min}
+                    max={f.max}
+                    disabled={!st.on}
+                    value={st.value}
+                    placeholder={globalDisplay(config, f.key)}
+                    onChange={(e) =>
+                      setFields((prev) => ({
+                        ...prev,
+                        [f.key]: { ...prev[f.key], value: e.target.value },
+                      }))
+                    }
+                    className="mt-1 w-full bg-elevated border border-border rounded-btn px-2 py-1.5 text-sm text-foreground focus:outline-none focus:ring-1 focus:ring-accent disabled:opacity-50"
+                  />
+                )}
               </div>
             )
           })}
@@ -1416,17 +1456,16 @@ export function PositionTPage() {
     )
   }, [visibleTodaySignals, signalFilter])
 
-  const budgetFullOptions = useMemo(() => {
-    if (!config) return []
-    return signalFilterOptions.filter((o) => {
-      if (signalFilter !== 'all' && o.symbol !== signalFilter) return false
-      const override = config.symbol_overrides?.[o.symbol]?.max_daily_signals_per_symbol
-      const limit = typeof override === 'number'
-        ? override
-        : config.max_daily_signals_per_symbol
-      return typeof limit === 'number' && limit > 0 && o.count >= limit
-    })
-  }, [config, signalFilterOptions, signalFilter])
+  const budgets = signalsQ.data?.budgets
+  const selectedBudget = budgets?.[signalFilter === 'all' ? selectedSymbol : signalFilter]
+  const budgetNotices = signalFilterOptions.flatMap((o) => {
+    if (signalFilter !== 'all' && o.symbol !== signalFilter) return []
+    const b = budgets?.[o.symbol]
+    if (!b?.cap || b.used < b.cap) return []
+    return [b.used >= b.total
+      ? `${o.label} 今日额度已用完（${b.used}/${b.total}）`
+      : `${o.label} 当前额度已用完（${b.used}/${b.cap}），当地 ${b.next_at} 释放下一批`]
+  })
 
   // 持仓列表加载完成后再校验持久化的筛选标的，避免加载瞬间把上次筛选冲回「全部」
   useEffect(() => {
@@ -1924,10 +1963,16 @@ export function PositionTPage() {
                       })}
                     </div>
                   )}
-                  {budgetFullOptions.length > 0 && (
-                    <div className="px-3 py-1.5 border-b border-border bg-warn/10 text-[10px] leading-relaxed text-warn flex-shrink-0">
-                      {budgetFullOptions.map((o) => o.label).join('、')}
-                      {' '}今日信号已达日预算上限，后续不再触发；可在「信号配置」调高「日信号预算」或设为 0（不限）。
+                  {selectedBudget && selectedBudget.cap > selectedBudget.used && (
+                    <div className="px-3 py-1.5 border-b border-border text-[11px] text-muted">
+                      {signalFilter === 'all' ? selectedSymbol : signalFilter} · 当前剩余 {selectedBudget.cap - selectedBudget.used} 条
+                      {' · '}今日已用 {selectedBudget.used}/{selectedBudget.total}
+                      {selectedBudget.next_at && ` · 当地 ${selectedBudget.next_at} 追加额度`}
+                    </div>
+                  )}
+                  {budgetNotices.length > 0 && (
+                    <div className="max-h-20 overflow-y-auto px-3 py-1.5 border-b border-border bg-warn/10 text-[11px] leading-relaxed text-warn flex-shrink-0">
+                      {budgetNotices.join('；')}
                     </div>
                   )}
                   {/* 策略胜率 chips（近 5 天，+15 分钟方向命中；damped=已自动降权） */}
