@@ -1,4 +1,4 @@
-// 持仓 T API 类型 re-export — 二开模块通过 lib/api.ts 复用项目统一入口。
+// 分时决策 API 类型 re-export — 二开模块通过 lib/api.ts 复用项目统一入口。
 import { api } from '@/lib/api'
 
 export type TSignalConfig = Awaited<ReturnType<typeof api.tSignalGetConfig>>

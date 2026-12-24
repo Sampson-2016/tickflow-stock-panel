@@ -3399,7 +3399,7 @@ export const api = {  health: () => request<{ status: string; version: string; m
       body: JSON.stringify({ strategy_id: strategyId, code, name: meta?.name ?? '', description: meta?.description ?? '' }),
     }),
 
-  // ===== EasyQuotation 持仓 T 操作信号 (二开模块, L2 扩展) =====
+  // ===== EasyQuotation 分时决策操作信号 (二开模块, L2 扩展) =====
   tSignalStatus: () =>
     request<{
       running: boolean

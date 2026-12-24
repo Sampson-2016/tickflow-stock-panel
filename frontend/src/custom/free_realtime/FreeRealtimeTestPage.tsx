@@ -229,7 +229,7 @@ export function FreeRealtimeTestPage() {
       <header>
         <h1 className="text-xl font-semibold">工具测试</h1>
         <p className="text-sm text-muted-foreground">
-          Mock 与真实循环均从「持仓T 已启用 / 自选股已启用 / 超买超卖已启用」三个模块自动拉取标的，无需在此重复配置。
+          Mock 与真实循环均从「分时决策 / 自选股 / 超买超卖」已启用的标的三个模块自动拉取标的，无需在此重复配置。
         </p>
       </header>
 
@@ -240,7 +240,7 @@ export function FreeRealtimeTestPage() {
         </p>
         {collectedSymbols.length === 0 ? (
           <p className="text-warn text-sm">
-            当前无已启用标的 — 请在「持仓T / 自选股 / 超买超卖」模块中开启至少一只。
+            当前无已启用标的 — 请在「分时决策 / 自选股 / 超买超卖」模块中开启至少一只。
           </p>
         ) : (
           <div className="flex flex-wrap gap-1.5">
@@ -363,7 +363,7 @@ export function FreeRealtimeTestPage() {
                 切换模式/日期需先停止 mock；盘口买卖失衡策略在回放模式下不产生信号（真实分钟线无盘口）。
               </p>
               <p className="mt-1 text-xs text-muted-foreground/70">
-                真实分钟 K 线按「标的 + 日期」缓存在本地；「重置回放(保留缓存)」只清理回放产生的分时引用及持仓T/超买超卖信号，下次启动优先复用缓存，仅在缺失时重新抓取。
+                真实分钟 K 线按「标的 + 日期」缓存在本地；「重置回放(保留缓存)」只清理回放产生的分时引用及分时决策/超买超卖信号，下次启动优先复用缓存，仅在缺失时重新抓取。
               </p>
             </div>
           )}
@@ -439,7 +439,7 @@ export function FreeRealtimeTestPage() {
               title={
                 status?.mock_running
                   ? '请先停止 mock'
-                  : '清空 mock 分时引用、持仓T/超买超卖信号与闸门；保留已抓取的真实分钟K线缓存'
+                  : '清空 mock 分时引用、分时决策/超买超卖信号与闸门；保留已抓取的真实分钟K线缓存'
               }
             >
               <RefreshCcw className="size-4" /> 重置回放(保留缓存)

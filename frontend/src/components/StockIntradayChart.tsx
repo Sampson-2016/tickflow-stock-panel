@@ -31,6 +31,8 @@ interface Props {
    * - undefined：默认走 klineMinute 落库分钟K（原有逻辑）。
    */
   intradayKind?: 'mock' | 'real'
+  /** 紧凑模式（多股同列格子用）：隐藏模拟数据徽标与图表内头部信息条，高度全给画布 */
+  compact?: boolean
 }
 
 /** 把 RealtimeStore 的 tick 行（last_price + ts_ms）按分钟聚合成 MinuteKlineRow。
@@ -192,6 +194,7 @@ export function StockIntradayChart({
   tradeMarks,
   refetchIntervalMs,
   intradayKind,
+  compact = false,
 }: Props) {
   const qc = useQueryClient()
   const [minuteDismissed, setMinuteDismissed] = useState(false)
@@ -286,7 +289,7 @@ export function StockIntradayChart({
     })()
     return (
       <div className={className} style={{ height, flexShrink: 0 }}>
-        {isMock && (
+        {isMock && !compact && (
           <div className="mb-1 inline-flex items-center gap-1 rounded bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
             <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
             模拟数据（按频率生成）
@@ -304,7 +307,7 @@ export function StockIntradayChart({
         {tickRows.length > 0 && (
           <EChartsIntraday
             data={tickRows}
-            height={isMock ? height - 22 : height}
+            height={compact ? height : (isMock ? height - 22 : height)}
             prevClose={tickPrevClose}
             // 表头日期用后端实际返回的数据日期 (mock 回放日 ≠ 今日时,
             // /intraday 已回退到回放日, 响应 date 字段才是真实口径)
@@ -317,6 +320,7 @@ export function StockIntradayChart({
             priceLines={priceLines}
             tradeMarks={tradeMarks}
             tickMode
+            compact={compact}
           />
         )}
       </div>
@@ -393,6 +397,7 @@ export function StockIntradayChart({
           onPriceDoubleClick={onPriceDoubleClick}
           currentPrice={currentPrice}
           priceLines={priceLines}
+          compact={compact}
         />
       )}
     </div>

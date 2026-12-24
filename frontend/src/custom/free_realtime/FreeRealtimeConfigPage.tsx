@@ -45,11 +45,11 @@ function SharedSymbolsSection() {
     <section className="rounded-card border border-border bg-base/30 p-4">
       <h2 className="mb-2 text-lg font-medium">标的来源（共享）</h2>
       <p className="mb-3 text-sm text-muted">
-        调度器与测试页循环每轮实际拉取的标的，来自「持仓T / 自选股 / 超买超卖」三个模块已启用标的的合集。
+        调度器与测试页循环每轮实际拉取的标的，来自「分时决策 / 自选股 / 超买超卖」三个模块已启用标的的合集。
       </p>
       {items.length === 0 ? (
         <p className="text-sm text-amber-500">
-          当前无已启用标的 — 请在「持仓T / 自选股 / 超买超卖」模块中开启至少一只。
+          当前无已启用标的 — 请在「分时决策 / 自选股 / 超买超卖」模块中开启至少一只。
         </p>
       ) : (
         <div className="flex flex-wrap gap-1.5">

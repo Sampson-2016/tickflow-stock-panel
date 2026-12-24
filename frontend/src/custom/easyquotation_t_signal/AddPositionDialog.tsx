@@ -8,7 +8,7 @@ interface Props {
   open: boolean
   onClose: () => void
   onAdded?: (item: PositionTItem) => void
-  /** 弹窗标题（默认「添加持仓 T 标的」） */
+  /** 弹窗标题（默认「添加监控标的」） */
   title?: string
   /**
    * 自定义添加实现（symbol, name）→ 成功后返回值传给 onAdded。
@@ -27,7 +27,7 @@ interface SearchHit {
 }
 
 /**
- * 添加持仓 T 标的弹窗 — 复用项目 instrumentSearch 体验。
+ * 添加监控标的弹窗 — 复用项目 instrumentSearch 体验。
  *
  * A 股 / ETF / 美股用搜索框（与自选添加一致）；港股用单独快捷输入（项目 search 端点
  * 默认 market=cn 不返回港股, 这是底层 API 的限制而非本模块选择)。
@@ -131,7 +131,7 @@ export function AddPositionDialog({ open, onClose, onAdded, title, onAdd, hideHk
       >
         <div className="flex items-center justify-between mb-3">
           <h3 className="text-sm font-medium text-foreground flex items-center gap-2">
-            <Plus className="h-4 w-4 text-accent" /> {title ?? '添加持仓 T 标的'}
+            <Plus className="h-4 w-4 text-accent" /> {title ?? '添加监控标的'}
           </h3>
           <button
             type="button"

@@ -12,7 +12,7 @@ const extension: FrontendExtension = {
     {
       id: 'position-t-nav',
       routeId: 'position-t',
-      label: '持仓 T',
+      label: '分时决策',
       icon: BellRing,
       order: 460,
     },

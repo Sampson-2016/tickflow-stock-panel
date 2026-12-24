@@ -237,7 +237,7 @@ export function IntradayTChart({ bars, signals, prevClose, height = 360, dataSta
         return (
           <span className="text-warn">
             后端已请求但未拉到数据 — 请检查代码是否正确 (A 股示例 300308.SZ / 港股示例 00700.HK)。
-            可在持仓 T 列表左侧状态点查看详情。
+            可在分时决策左侧列表的状态点查看详情。
           </span>
         )
       }

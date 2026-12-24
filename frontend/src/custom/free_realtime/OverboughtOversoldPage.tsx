@@ -74,7 +74,7 @@ export function OverboughtOversoldPage() {
   // 运行时 3s 高频；停止时 15s 低频仅用于感知启动
   const frTestStatusQ = useFreeRealtimeTestStatus()
 
-  // 候选标的列表（持仓T + 自选股）
+  // 候选标的列表（分时决策 + 自选股）
   const symbolsQ = useQuery({
     queryKey: symbolsKey(),
     queryFn: freeRealtimeApi.overboughtSymbols,
@@ -246,7 +246,7 @@ export function OverboughtOversoldPage() {
 
             {/* 列表 + 详情 */}
             <div className="grid grid-cols-1 lg:grid-cols-[320px_1fr] gap-3">
-              {/* 左侧标的列表 — 对齐持仓 T 列表样式 */}
+              {/* 左侧标的列表 — 对齐分时决策监控列表样式 */}
               <div className="rounded border border-border bg-elevated/30 flex flex-col min-h-[560px]">
                 <div className="p-2 border-b border-border space-y-2">
                   <div className="flex gap-1">
@@ -499,7 +499,7 @@ export function OverboughtOversoldPage() {
   )
 }
 
-// ── 列表行（对齐持仓 T 的 PositionRow 样式） ─────────────────────
+// ── 列表行（对齐分时决策 PositionRow 样式） ─────────────────────
 function SymbolRow({
   item,
   signal,

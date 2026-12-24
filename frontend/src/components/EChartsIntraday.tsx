@@ -101,6 +101,9 @@ interface Props {
   symbol?: string
   /** 标的中文名（用于 ST 识别等，可缺省） */
   name?: string
+  /** 紧凑模式（多股同列格子用）：隐藏顶部时段页签 / 竞价与 Y 轴按钮 / 两行信息条，
+   *  画布占满传入的 height，只保留图表本体（标头由格子自己渲染）。 */
+  compact?: boolean
 }
 
 const MARK_BUY = '#F04438'
@@ -993,6 +996,7 @@ export function EChartsIntraday({
   tradeMarks,
   symbol,
   name,
+  compact = false,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<ECharts | null>(null)
@@ -1018,8 +1022,20 @@ export function EChartsIntraday({
   const [yMode, setYMode] = useState<YMode>('adaptive')
   // 是否显示集合竞价段（9:15-9:29），默认开启，与测试页 mock 起点 09:15 对齐
   const [showCallAuction, setShowCallAuction] = useState(true)
-  // null = 自动：默认跟随当前美东时间所处时段（盘前/盘中/盘后/夜盘）；点击页签后固定为用户选择
-  const [usSessionChoice, setUsSessionChoice] = useState<UsSessionKey | null>(null)
+  // null = 自动：默认跟随当前美东时间所处时段（盘前/盘中/盘后/夜盘）；点击页签后固定为用户选择。
+  // 手动选择按「标的+北京自然日」持久化，刷新后仍停在原时段（隔日自动失效回到自动）
+  const usSessionChoiceKey = symbol
+    ? `tf.usSession.${symbol.toUpperCase()}.${cnTradeDateOfTs(Date.now())}`
+    : ''
+  const [usSessionChoice, setUsSessionChoice] = useState<UsSessionKey | null>(() => {
+    if (!usSessionChoiceKey) return null
+    try {
+      const v = localStorage.getItem(usSessionChoiceKey)
+      return US_SESSION_TABS.some((t) => t.key === v) ? (v as UsSessionKey) : null
+    } catch {
+      return null
+    }
+  })
   const ct = useChartTheme()
   // 市场交易时段轴: 港股 9:30-12:00/13:00-16:00, 美股按美东分时段, 其余按 A股 (含可选竞价段)
   const market = marketOf(symbol)
@@ -1065,6 +1081,53 @@ export function EChartsIntraday({
   const activeUsDate = market === 'US' && usSession !== 'all'
     ? usMeta.latest[usSession as Exclude<UsSessionKey, 'all'>]
     : undefined
+
+  // 美股：把单股分时当前实际展示的时段同步给外层（分时决策页据此过滤今日信号到当前时段）。
+  // 多股同列里每格各自有独立时段，compact 模式不广播，避免互相覆盖。
+  const usSessionNotifyRef = useRef('')
+  useEffect(() => {
+    if (market !== 'US' || compact || !symbol) return
+    const key = `${symbol}|${usSession}`
+    if (usSessionNotifyRef.current === key) return
+    usSessionNotifyRef.current = key
+    window.dispatchEvent(
+      new CustomEvent('tf-us-session-change', { detail: { symbol, session: usSession } }),
+    )
+  }, [market, compact, symbol, usSession])
+
+  // 点击的信号若不在当前展示的美股时段内（如盘前信号 vs 默认盘中，紧凑网格无时段页签），
+  // 自动切到信号所在时段（该时段非该交易日时回退全览），保证高亮竖线可见。
+  const highlightedMark = useMemo(
+    () => (market === 'US' ? tradeMarks?.find((m) => m.highlighted) : undefined),
+    [market, tradeMarks],
+  )
+  const highlightedMarkKey = highlightedMark
+    ? `${highlightedMark.ts_ms}-${highlightedMark.price}-${highlightedMark.side}`
+    : ''
+  const autoLocatedMarkRef = useRef('')
+  useEffect(() => {
+    if (market !== 'US' || !highlightedMark) {
+      if (!highlightedMark) autoLocatedMarkRef.current = ''
+      return
+    }
+    if (usMeta.days.length === 0) return
+    if (autoLocatedMarkRef.current === highlightedMarkKey) return
+    const b = usBucketOfTs(highlightedMark.ts_ms)
+    // 信号所属交易日不在已加载数据内时不处理（图上也画不出来）
+    if (!usMeta.days.includes(b.tradeDate)) {
+      autoLocatedMarkRef.current = highlightedMarkKey
+      return
+    }
+    autoLocatedMarkRef.current = highlightedMarkKey
+    const visible = usSession === 'all'
+      ? (!usDays || usDays.includes(b.tradeDate))
+      : (usSession === b.session && activeUsDate === b.tradeDate)
+    if (visible) return
+    const sessionKey = b.session as Exclude<UsSessionKey, 'all'>
+    setUsSessionChoice(usMeta.latest[sessionKey] === b.tradeDate ? sessionKey : 'all')
+    // 仅在点中新的信号（或数据首次就绪）时定位；之后用户手动切页签/轮询不抢回
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [highlightedMarkKey, market, usMeta])
 
   // 美股切到单个时段时只展示「最近一段」该时段数据；该时段完全没有数据时保持空图
   const displayData = useMemo(() => {
@@ -1321,8 +1384,12 @@ export function EChartsIntraday({
   // 头部区（时段页签/竞价与Y轴切换/两行 OHLC 信息）实际高度：
   // 画布高度 = 容器高度 - 头部高度，保证图表严格填满传入的 height，不溢出也不留白
   const headerRef = useRef<HTMLDivElement>(null)
-  const [headerHeight, setHeaderHeight] = useState(42 + (market === 'US' ? 24 : 0))
+  const [headerHeight, setHeaderHeight] = useState(compact ? 0 : 42 + (market === 'US' ? 24 : 0))
   useEffect(() => {
+    if (compact) {
+      setHeaderHeight(0)
+      return
+    }
     const el = headerRef.current
     if (!el) return
     const measure = () => {
@@ -1333,14 +1400,14 @@ export function EChartsIntraday({
     const ro = new ResizeObserver(measure)
     ro.observe(el)
     return () => ro.disconnect()
-  }, [market, showLimitLines])
+  }, [market, showLimitLines, compact])
   const showNoVolumeHint = tickMode && displayData.length > 0 && !hasDisplayVolume
 
   return (
     <div className="w-full">
       <div ref={headerRef}>
       {/* 美股时段切换: 全览 / 盘前 / 盘中 / 盘后 / 夜盘；默认选中当前时间对应时段，选中时段无数据时图表留空 */}
-      {market === 'US' && (
+      {!compact && market === 'US' && (
         <div className="flex items-center px-1 pb-1" style={{ height: usTabsHeight }}>
           <div className="inline-flex items-center rounded bg-elevated overflow-hidden">
             {US_SESSION_TABS.map((tab) => {
@@ -1351,7 +1418,16 @@ export function EChartsIntraday({
                 <button
                   key={tab.key}
                   type="button"
-                  onClick={() => setUsSessionChoice(tab.key)}
+                  onClick={() => {
+                    setUsSessionChoice(tab.key)
+                    if (usSessionChoiceKey) {
+                      try {
+                        localStorage.setItem(usSessionChoiceKey, tab.key)
+                      } catch {
+                        // ignore
+                      }
+                    }
+                  }}
                   title={latest ? `${tab.label} · ${latest}` : tab.label}
                   className={`px-2.5 py-0.5 text-[10px] font-mono cursor-pointer transition-colors border-l border-border/40 first:border-l-0 ${
                     usSession === tab.key
@@ -1370,7 +1446,7 @@ export function EChartsIntraday({
         </div>
       )}
       {/* 按钮行: 左侧「显示竞价」切换，右侧 Y 轴模式切换（美股无竞价/涨跌停，不展示） */}
-      {showLimitLines && market === 'CN' && <div className="flex items-center justify-between px-1 pb-0.5">
+      {!compact && showLimitLines && market === 'CN' && <div className="flex items-center justify-between px-1 pb-0.5">
         <button
           onClick={() => setShowCallAuction(v => !v)}
           className={`px-2.5 py-0.5 text-[10px] font-mono cursor-pointer transition-colors rounded border ${
@@ -1406,7 +1482,7 @@ export function EChartsIntraday({
           </button>
         </div>
       </div>}
-      <div style={{ backgroundColor: ct.infoBarBg }}>
+      {!compact && <div style={{ backgroundColor: ct.infoBarBg }}>
         {/* 第一行: 日期 + OHLC */}
         <div className="flex items-center gap-x-2 px-2 font-mono text-[11px] select-none flex-wrap" style={{ height: 20 }}>
           {!d && <span className="text-muted">—</span>}
@@ -1461,7 +1537,7 @@ export function EChartsIntraday({
             </>
           )}
         </div>
-      </div>
+      </div>}
       </div>
       <div className="relative">
         <div ref={containerRef} className="w-full" style={{ height: Math.max(80, height - headerHeight), cursor: 'crosshair' }} />

@@ -39,7 +39,7 @@ const BUILTIN_PAGES: NavEntry[] = CORE_NAV.map(n => ({
   visible: true,
 }))
 
-/** 扩展页面（持仓T / 超买超卖 / 人气榜 / 公众号监控 / 工具测试等） */
+/** 扩展页面（分时决策 / 超买超卖 / 人气榜 / 公众号监控 / 工具测试等） */
 function getExtensionPages(): NavEntry[] {
   try {
     return getFrontendExtensionNavigation().map(item => ({

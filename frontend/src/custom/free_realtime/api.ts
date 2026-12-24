@@ -66,7 +66,7 @@ export const SOURCE_LABELS: Record<string, string> = {
 }
 
 export const MODULE_LABELS = {
-  position_t: '持仓 T',
+  position_t: '分时决策',
   overbought_oversold: '超买超卖',
   watchlist: '自选股',
 } as const

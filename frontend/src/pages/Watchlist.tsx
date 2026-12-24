@@ -887,7 +887,7 @@ export function Watchlist() {
   // 批量分时数据 (有分钟K批量能力时, 列可见才拉)
   // 刷新策略: 仅当实时行情运行 且 用户在实时监控设置里开启 minute_intraday_refresh 时
   // 按用户设定的间隔轮询 (不接 SSE 高频, 避免每秒拉 TickFlow 触限流); 与 Screener / 设置卡片描述一致。
-  // 数据源视图: real 走分钟K批量; mock 走免费实时行情 mock 分时 (与持仓T/超买超卖页同口径)。
+  // 数据源视图: real 走分钟K批量; mock 走免费实时行情 mock 分时 (与分时决策/超买超卖页同口径)。
   // sessionStorage 持久化，刷新后保持原视图。
   const [dataSource, setDataSourceState] = useState<'real' | 'mock'>(() => {
     try {

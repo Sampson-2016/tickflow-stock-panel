@@ -377,6 +377,15 @@ export function Layout() {
     compact.addEventListener('change', syncSidebarWithViewport)
     return () => compact.removeEventListener('change', syncSidebarWithViewport)
   }, [])
+  // 页面临时需要收起/恢复左侧导航（如分时决策「多股同列」占满主区域）：
+  // 页面写 localStorage['tf-nav-collapsed'] 后派发 tf-nav-collapse，这里同步本地状态。
+  useEffect(() => {
+    const syncNavCollapsed = () => {
+      try { setNavCollapsed(localStorage.getItem('tf-nav-collapsed') === '1') } catch { /* ignore */ }
+    }
+    window.addEventListener('tf-nav-collapse', syncNavCollapsed)
+    return () => window.removeEventListener('tf-nav-collapse', syncNavCollapsed)
+  }, [])
   const openMobileNav = () => {
     setNavCollapsed(false)
     setMobileNavOpen(true)

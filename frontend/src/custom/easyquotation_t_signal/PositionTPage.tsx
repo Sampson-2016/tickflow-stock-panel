@@ -27,6 +27,7 @@ import {
   ChevronRight,
   GripHorizontal,
   GripVertical,
+  LayoutGrid,
   Plus,
   Settings2,
   Trash2,
@@ -34,6 +35,12 @@ import {
   XCircle,
 } from 'lucide-react'
 import { cn } from '@/lib/cn'
+import {
+  US_SESSION_TABS,
+  marketOf,
+  usSessionOfTs,
+  type UsSessionKey,
+} from '@/lib/tradingSessions'
 import { EmptyState } from '@/components/EmptyState'
 import { StockPanel } from '@/components/StockPanel'
 import {
@@ -43,6 +50,8 @@ import {
 } from '@/custom/free_realtime/hooks'
 import { AddPositionDialog } from './AddPositionDialog'
 import { CostHintDialog } from './CostHintDialog'
+import { MultiStockGrid } from './MultiStockGrid'
+import { buildTradeMarks, fetchRecentMarks, recentMarksKey } from './signalMarks'
 import {
   tSignalApi,
   type SymbolOverride,
@@ -59,6 +68,22 @@ const configKey = () => [...QK, 'config'] as const
 const positionsKey = () => [...QK, 'positions'] as const
 const signalsKey = (source: 'real' | 'mock') => [...QK, 'signals', 'recent', source] as const
 const dailyRegimeKey = (symbol: string) => [...QK, 'daily-regime', symbol] as const
+
+/** 读取 localStorage 里的 JSON 字符串数组（损坏/缺省返回 []） */
+function parseJsonStringArray(raw: string | null): string[] {
+  try {
+    const v = JSON.parse(raw || '[]')
+    return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []
+  } catch {
+    return []
+  }
+}
+
+/** 解析整数并夹在 [lo, hi]，非法时回退 fallback */
+function clampInt(raw: string | null, lo: number, hi: number, fallback: number): number {
+  const n = parseInt(raw ?? '', 10)
+  return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback
+}
 
 type PositionListData = Awaited<ReturnType<typeof tSignalApi.listPositions>>
 
@@ -226,7 +251,7 @@ const STRATEGY_OPTIONS: Array<{ key: string; label: string; desc: string }> = [
   { key: 'volume_divergence', label: '量价背离', desc: '创新高/新低但量能萎缩，反转倾向' },
 ]
 
-function ConfigCard({ config }: { config: TSignalConfig }) {
+function ConfigCard({ config, onDone }: { config: TSignalConfig; onDone?: () => void }) {
   const qc = useQueryClient()
   const [draft, setDraft] = useState<ConfigDraft>(() => toDraft(config))
   const [error, setError] = useState<string | null>(null)
@@ -236,6 +261,7 @@ function ConfigCard({ config }: { config: TSignalConfig }) {
     onSuccess: (next) => {
       setError(null)
       qc.setQueryData(configKey(), next)
+      onDone?.()
     },
     onError: (e) => setError(e instanceof Error ? e.message : '保存失败'),
   })
@@ -245,6 +271,7 @@ function ConfigCard({ config }: { config: TSignalConfig }) {
       setError(null)
       setDraft(toDraft(next))
       qc.setQueryData(configKey(), next)
+      onDone?.()
     },
     onError: (e) => setError(e instanceof Error ? e.message : '恢复默认失败'),
   })
@@ -275,7 +302,7 @@ function ConfigCard({ config }: { config: TSignalConfig }) {
     }))
   }
   return (
-    <div className="bg-surface border border-border rounded-card p-4">
+    <div className="p-4">
       <div className="flex items-center gap-2 mb-3">
         <Settings2 className="h-4 w-4 text-accent" />
         <h2 className="text-sm font-medium text-foreground">信号策略</h2>
@@ -398,7 +425,7 @@ function ConfigCard({ config }: { config: TSignalConfig }) {
           {resetMutation.isPending ? '恢复中...' : '恢复默认'}
         </button>
         <button
-          type="button" onClick={() => setDraft(toDraft(config))}
+          type="button" onClick={() => { setDraft(toDraft(config)); onDone?.() }}
           disabled={!dirty || pending}
           className="inline-flex items-center h-8 px-3 rounded-btn text-xs text-secondary hover:bg-elevated disabled:opacity-50"
         >
@@ -565,7 +592,7 @@ function SymbolConfigDialog({
                   {pushToFeishu ? '发送飞书消息' : '不发送飞书消息（仅页面显示）'}
                 </span>
                 <span className="block text-[11px] text-muted leading-relaxed">
-                  关闭后本标的信号仍正常生成、落库并显示在持仓 T 页面，只是不推送飞书群；勾选后以本标的设置为准。
+                  关闭后本标的信号仍正常生成、落库并显示在分时决策页面，只是不推送飞书群；勾选后以本标的设置为准。
                 </span>
               </span>
             </label>
@@ -832,20 +859,70 @@ export function PositionTPage() {
   // 单票配置弹窗目标标的 (null = 关闭)
   const [configSymbol, setConfigSymbol] = useState<string | null>(null)
   // 点击「今日信号」时展示该条完整判定依据（列表里 detail 被截断）
-  const [detailSignal, setDetailSignal] = useState<TSignalItem | null>(null)
+  // 用 sessionStorage 记住当前定位的信号：刷新同一标签页后浮窗与分时紫色高亮仍保留
+  const DETAIL_SIGNAL_KEY = 'positionT.detailSignal'
+  const [detailSignal, setDetailSignal] = useState<TSignalItem | null>(() => {
+    try {
+      const raw = sessionStorage.getItem(DETAIL_SIGNAL_KEY)
+      if (!raw) return null
+      const v = JSON.parse(raw) as TSignalItem
+      return v && typeof v.symbol === 'string' && typeof v.ts_ms === 'number' ? v : null
+    } catch {
+      return null
+    }
+  })
+  useEffect(() => {
+    try {
+      if (detailSignal) sessionStorage.setItem(DETAIL_SIGNAL_KEY, JSON.stringify(detailSignal))
+      else sessionStorage.removeItem(DETAIL_SIGNAL_KEY)
+    } catch {
+      // ignore
+    }
+  }, [detailSignal])
   // 信号详情浮窗位置（默认更靠左上角，避免遮挡持仓列表；可拖动并限制在视口内）
   const [detailPos, setDetailPos] = useState({ x: 8, y: 8 })
   const detailCardRef = useRef<HTMLDivElement>(null)
   const detailDragRef = useRef<{ startX: number; startY: number; originX: number; originY: number } | null>(null)
-  // 今日信号按股票筛选（'all' = 全部）
-  const [signalFilter, setSignalFilter] = useState<string>('all')
+  // 今日信号按股票筛选（'all' = 全部）；持久化，刷新后保持上次筛选的标的
+  const SIGNAL_FILTER_KEY = 'positionT.signalFilter'
+  const [signalFilter, setSignalFilterState] = useState<string>(() => {
+    try {
+      return localStorage.getItem(SIGNAL_FILTER_KEY) || 'all'
+    } catch {
+      return 'all'
+    }
+  })
+  const setSignalFilter = (v: string) => {
+    setSignalFilterState(v)
+    try {
+      if (v === 'all') localStorage.removeItem(SIGNAL_FILTER_KEY)
+      else localStorage.setItem(SIGNAL_FILTER_KEY, v)
+    } catch {
+      // ignore
+    }
+  }
+  // 单股分时图当前展示的美股时段（由 EChartsIntraday 同步），用于让「今日信号」跟随当前时段
+  const [usChartSession, setUsChartSession] = useState<{ symbol: string; session: UsSessionKey } | null>(null)
+  useEffect(() => {
+    const onSession = (evt: Event) => {
+      const d = (evt as CustomEvent<{ symbol?: string; session?: UsSessionKey }>).detail
+      if (!d?.symbol || !d.session) return
+      setUsChartSession((prev) =>
+        prev && prev.symbol.toUpperCase() === d.symbol!.toUpperCase() && prev.session === d.session
+          ? prev
+          : { symbol: d.symbol!, session: d.session! },
+      )
+    }
+    window.addEventListener('tf-us-session-change', onSession)
+    return () => window.removeEventListener('tf-us-session-change', onSession)
+  }, [])
   // 手机布局：列表/行情分页，避免纵向堆叠过长
   const [mobilePane, setMobilePane] = useState<'list' | 'chart'>('list')
   const [isNarrow, setIsNarrow] = useState(() => (
     typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches
   ))
-  // 配置区折叠状态：默认折叠，让列表+详情占主屏
-  const [configCollapsed, setConfigCollapsed] = useState(true)
+  // 信号配置弹层：默认收起，点击右上角「信号配置」打开；保存/还原后自动收起
+  const [configOpen, setConfigOpen] = useState(false)
   // 分时专注模式：做 T 更关注分时，默认只显示分时图（占满右栏）；
   // 打开开关后恢复「左日K + 右分时」并排。偏好持久化到 localStorage。
   const [showDailyK, setShowDailyK] = useState(() => {
@@ -855,6 +932,45 @@ export function PositionTPage() {
       return false
     }
   })
+  // ── 多股同列 ──
+  // 布局（列×行，可选 1..5 行列，按截图式网格选择器自由指定）、是否处于多股同列视图、
+  // 勾选置顶（首页优先显示）与拖拽交换后的显示顺序，全部持久化到 localStorage
+  const [gridMode, setGridMode] = useState(() => {
+    try { return localStorage.getItem('positionT.gridMode') === '1' } catch { return false }
+  })
+  const [gridCols, setGridCols] = useState(() => {
+    try { return clampInt(localStorage.getItem('positionT.gridCols'), 1, 5, 2) } catch { return 2 }
+  })
+  const [gridRows, setGridRows] = useState(() => {
+    try { return clampInt(localStorage.getItem('positionT.gridRows'), 1, 5, 2) } catch { return 2 }
+  })
+  const [gridPinned, setGridPinned] = useState<string[]>(() => {
+    try { return parseJsonStringArray(localStorage.getItem('positionT.gridPinned')) } catch { return [] }
+  })
+  const [gridOrder, setGridOrder] = useState<string[]>(() => {
+    try { return parseJsonStringArray(localStorage.getItem('positionT.gridOrder')) } catch { return [] }
+  })
+  const [gridPickerOpen, setGridPickerOpen] = useState(false)
+  const [gridHover, setGridHover] = useState<{ cols: number; rows: number } | null>(null)
+  // 宽屏（lg 起才启用多股同列；窄屏仍为单股详情）
+  const [isWide, setIsWide] = useState(() => (
+    typeof window !== 'undefined' && window.matchMedia('(min-width: 1024px)').matches
+  ))
+  useEffect(() => {
+    try { localStorage.setItem('positionT.gridMode', gridMode ? '1' : '0') } catch { /* ignore */ }
+  }, [gridMode])
+  useEffect(() => {
+    try { localStorage.setItem('positionT.gridCols', String(gridCols)) } catch { /* ignore */ }
+  }, [gridCols])
+  useEffect(() => {
+    try { localStorage.setItem('positionT.gridRows', String(gridRows)) } catch { /* ignore */ }
+  }, [gridRows])
+  useEffect(() => {
+    try { localStorage.setItem('positionT.gridPinned', JSON.stringify(gridPinned)) } catch { /* ignore */ }
+  }, [gridPinned])
+  useEffect(() => {
+    try { localStorage.setItem('positionT.gridOrder', JSON.stringify(gridOrder)) } catch { /* ignore */ }
+  }, [gridOrder])
   // 数据源视图：real 真实行情 / mock 测试页虚拟行情
   // 用 sessionStorage 持久化：刷新页面后保持在原视图（同一标签页内有效）
   const [dataSource, setDataSource] = useState<'real' | 'mock'>(() => {
@@ -956,32 +1072,16 @@ export function PositionTPage() {
   // 单时段展示「最近一段」，需要包含上一交易日的信号；具体落在哪一天由
   // EChartsIntraday 按图表当前展示的交易日过滤，不会把昨日点位画到今天。
   const chartSignalsQ = useQuery({
-    queryKey: [...signalsKey(activeSource), 'chart-marks', selectedSymbol],
-    queryFn: () => tSignalApi.recent(300, selectedSymbol, false, activeSource),
-    enabled: !!selectedSymbol,
+    // 与多股同列共享同一份「最近信号」缓存（key/入参一致），避免各拉一遍
+    queryKey: recentMarksKey(activeSource),
+    queryFn: () => fetchRecentMarks(activeSource),
+    enabled: !!selectedSymbol || gridMode,
     refetchInterval: intradayRefetchMs || 8000,
   })
   const chartSignals = chartSignalsQ.data?.items ?? todaySignals
   // 选中标的的 B/S 标记（有方向的信号才上图标；价格取信号触发时点的现价）
   const tradeMarks = useMemo(
-    () =>
-      selectedSymbol
-        ? chartSignals
-            .filter((s) => s.symbol === selectedSymbol && s.price > 0)
-            .map((s) => ({
-              ts_ms: s.ts_ms,
-              side: (s.side === 'sell' ? 'sell' : 'buy') as 'buy' | 'sell',
-              price: s.price,
-              // 与后端 HIGH_CONFIDENCE_SCORE / pushworthy 口径一致: 高分或共振为主信号
-              high: (s.score ?? 0) >= 75 || (s.kinds?.length ?? 0) >= 2,
-              highlighted: !!detailSignal
-                && detailSignal.symbol === s.symbol
-                && detailSignal.ts_ms === s.ts_ms
-                && detailSignal.kind === s.kind
-                && detailSignal.side === s.side
-                && detailSignal.price === s.price,
-            }))
-        : undefined,
+    () => buildTradeMarks(chartSignals, selectedSymbol || undefined, detailSignal),
     [chartSignals, selectedSymbol, detailSignal],
   )
   const detailSideMeta = detailSignal ? signalSideMeta(detailSignal.side) : null
@@ -1002,9 +1102,124 @@ export function PositionTPage() {
     reorderPositions.mutate(arrayMove(ids, oldIdx, newIdx))
   }
 
+  // ── 多股同列：显示顺序 / 勾选置顶 / 交换 / 布局切换 ──
+  const gridActive = gridMode && isWide
+  const gridCapacity = gridCols * gridRows
+  // 有效顺序：以 gridOrder（勾选置顶与拖拽交换写入的显式顺序）为准，
+  // 已移除的标的过滤掉、新加入的按列表顺序追加。
+  // 注意：不能每次按「已勾选按列表顺序」重排，否则勾选置顶后拖拽交换会被覆盖（看起来拖不动）。
+  const effectiveGridOrder = useMemo(() => {
+    const posOrder = positions.map((p) => p.symbol)
+    const pool = new Set(posOrder)
+    const ordered = gridOrder.filter((sym) => pool.has(sym))
+    const seen = new Set(ordered)
+    for (const sym of posOrder) {
+      if (!seen.has(sym)) ordered.push(sym)
+    }
+    return ordered
+  }, [positions, gridOrder])
+  const gridPinnedActive = useMemo(
+    () => gridPinned.filter((sym) => positions.some((p) => p.symbol === sym)),
+    [gridPinned, positions],
+  )
+  const gridItems = useMemo(
+    () => effectiveGridOrder.map((sym) => ({
+      symbol: sym,
+      name: positions.find((p) => p.symbol === sym)?.name ?? '',
+    })),
+    [effectiveGridOrder, positions],
+  )
+  // 按新的勾选集合重建顺序：已勾选保留当前（含拖拽后）顺序，
+  // 新勾选的按列表顺序插到置顶区末尾，未勾选的保留当前相对顺序
+  const applyGridPins = (nextPins: string[]) => {
+    const posOrder = positions.map((p) => p.symbol)
+    const pinSet = new Set(nextPins)
+    const prevPinned = new Set(gridPinned)
+    const keptPinned = effectiveGridOrder.filter((sym) => pinSet.has(sym) && prevPinned.has(sym))
+    const newlyPinned = posOrder.filter((sym) => pinSet.has(sym) && !prevPinned.has(sym))
+    const rest = effectiveGridOrder.filter((sym) => !pinSet.has(sym))
+    setGridPinned(nextPins)
+    setGridOrder([...keptPinned, ...newlyPinned, ...rest])
+  }
+  const handleToggleGridPin = (symbol: string) => {
+    const cur = gridPinned.filter((sym) => positions.some((p) => p.symbol === sym))
+    if (cur.includes(symbol)) {
+      applyGridPins(cur.filter((sym) => sym !== symbol))
+    } else if (cur.length < gridCapacity) {
+      applyGridPins([...cur, symbol])
+    }
+  }
+  // 拖拽 = 交换：只互换这两个位置，其余格子不动
+  const handleSwapGrid = (a: string, b: string) => {
+    const arr = [...effectiveGridOrder]
+    const i = arr.indexOf(a)
+    const j = arr.indexOf(b)
+    if (i < 0 || j < 0 || i === j) return
+    ;[arr[i], arr[j]] = [arr[j], arr[i]]
+    setGridOrder(arr)
+  }
+  const handleResetGridOrder = () => {
+    setGridPinned([])
+    setGridOrder([])
+  }
+  // 网格选择器预览（悬停优先）
+  const gridPreview = gridHover ?? { cols: gridCols, rows: gridRows }
+
+  // 多股同列占满主区域时收起最左侧的应用导航（退出/卸载时恢复原状态）
+  useEffect(() => {
+    if (!gridActive) return
+    let prevNav: string | null = null
+    try {
+      prevNav = localStorage.getItem('tf-nav-collapsed')
+      localStorage.setItem('tf-nav-collapsed', '1')
+    } catch { /* ignore */ }
+    window.dispatchEvent(new Event('tf-nav-collapse'))
+    return () => {
+      try {
+        localStorage.setItem('tf-nav-collapsed', prevNav ?? '0')
+      } catch { /* ignore */ }
+      window.dispatchEvent(new Event('tf-nav-collapse'))
+    }
+  }, [gridActive])
+
+  // ── 美股「今日信号」跟随当前时段 ──
+  // 当前关注标的（筛选了单票就取该票，否则取右侧正在看的标的）为美股时：
+  // 优先跟随单股分时当前选中的时段（盘前/盘中/盘后/夜盘/全览，由 EChartsIntraday 广播），
+  // 否则按当前美东时间自动取所处时段；多股同列无单一时段，回退自动时段。
+  const usAutoSession = usSessionOfTs(Date.now())
+  const subjectUsSymbol = signalFilter !== 'all' ? signalFilter : selectedSymbol
+  const subjectUsSession: UsSessionKey | null =
+    subjectUsSymbol && marketOf(subjectUsSymbol) === 'US'
+      ? (!gridActive && usChartSession && usChartSession.symbol.toUpperCase() === subjectUsSymbol.toUpperCase()
+          ? usChartSession.session
+          : usAutoSession)
+      : null
+  const usSessionLabel = subjectUsSession
+    ? (US_SESSION_TABS.find((t) => t.key === subjectUsSession)?.label ?? '全览')
+    : ''
+  const usSessionFiltering = !!subjectUsSession && subjectUsSession !== 'all'
+
+  const visibleTodaySignals = useMemo(() => {
+    const hasUs = todaySignals.some((s) => marketOf(s.symbol) === 'US')
+    if (!hasUs) return todaySignals
+    const subjectUpper = (subjectUsSymbol ?? '').toUpperCase()
+    return todaySignals.filter((s) => {
+      if (marketOf(s.symbol) !== 'US') return true
+      let session: UsSessionKey
+      if (usSessionFiltering && s.symbol.toUpperCase() === subjectUpper) {
+        session = subjectUsSession as UsSessionKey
+      } else if (!gridActive && usChartSession && usChartSession.symbol.toUpperCase() === s.symbol.toUpperCase()) {
+        session = usChartSession.session
+      } else {
+        session = usAutoSession
+      }
+      return session === 'all' || usSessionOfTs(s.ts_ms) === session
+    })
+  }, [todaySignals, subjectUsSymbol, subjectUsSession, usSessionFiltering, usChartSession, gridActive])
+
   const signalFilterOptions = useMemo(() => {
     const counts = new Map<string, number>()
-    for (const s of todaySignals) {
+    for (const s of visibleTodaySignals) {
       counts.set(s.symbol, (counts.get(s.symbol) ?? 0) + 1)
     }
     const seen = new Set<string>()
@@ -1014,22 +1229,22 @@ export function PositionTPage() {
       seen.add(p.symbol)
       options.push({ symbol: p.symbol, label: p.name || p.symbol, count: counts.get(p.symbol) ?? 0 })
     }
-    for (const s of todaySignals) {
+    for (const s of visibleTodaySignals) {
       if (seen.has(s.symbol)) continue
       seen.add(s.symbol)
       options.push({ symbol: s.symbol, label: s.name || s.symbol, count: counts.get(s.symbol) ?? 0 })
     }
     return options
-  }, [positions, todaySignals])
+  }, [positions, visibleTodaySignals])
 
   const filteredSignals = useMemo(() => {
     const rows = signalFilter === 'all'
-      ? todaySignals
-      : todaySignals.filter((s) => s.symbol === signalFilter)
+      ? visibleTodaySignals
+      : visibleTodaySignals.filter((s) => s.symbol === signalFilter)
     return [...rows].sort(
       (a, b) => b.ts_ms - a.ts_ms || (b.score ?? 0) - (a.score ?? 0),
     )
-  }, [todaySignals, signalFilter])
+  }, [visibleTodaySignals, signalFilter])
 
   const budgetFullOptions = useMemo(() => {
     if (!config) return []
@@ -1043,11 +1258,13 @@ export function PositionTPage() {
     })
   }, [config, signalFilterOptions, signalFilter])
 
+  // 持仓列表加载完成后再校验持久化的筛选标的，避免加载瞬间把上次筛选冲回「全部」
   useEffect(() => {
+    if (!positionsQ.isSuccess) return
     if (signalFilter !== 'all' && !signalFilterOptions.some((o) => o.symbol === signalFilter)) {
       setSignalFilter('all')
     }
-  }, [signalFilter, signalFilterOptions])
+  }, [positionsQ.isSuccess, signalFilter, signalFilterOptions])
 
   // mock 循环停止后自动切回真实数据源，避免停在无数据的 mock 视图。
   // 注意：必须等测试页状态真正加载（isSuccess）后再判断，否则刷新瞬间
@@ -1065,11 +1282,29 @@ export function PositionTPage() {
     }
   }, [selectedSymbol, positions])
 
-  // 默认选中: 优先「监控中」的第一个标的, 没有则取「已暂停」的第一个 ——
+  // 记住上次查看的个股：URL 没有 ?symbol= 时（手动访问 /position-t）也能恢复
+  useEffect(() => {
+    if (!selectedSymbol) return
+    try {
+      localStorage.setItem('positionT.lastSymbol', selectedSymbol)
+    } catch {
+      // ignore
+    }
+  }, [selectedSymbol])
+
+  // 默认选中: 优先恢复上次查看的标的，其次「监控中」的第一个，最后「已暂停」的第一个 ——
   // 进入页面即有详情可看, 不必手动点选 (用户清空 ?symbol= 后重新自动选回)
   useEffect(() => {
     if (!selectedSymbol && positions.length > 0) {
-      const preferred = positions.find((p) => p.enabled) ?? positions[0]
+      let saved = ''
+      try {
+        saved = localStorage.getItem('positionT.lastSymbol') || ''
+      } catch {
+        saved = ''
+      }
+      const preferred = positions.find((p) => p.symbol === saved)
+        ?? positions.find((p) => p.enabled)
+        ?? positions[0]
       setSelectedSymbol(preferred.symbol)
     }
   }, [selectedSymbol, positions])
@@ -1078,6 +1313,15 @@ export function PositionTPage() {
     const mq = window.matchMedia('(max-width: 767px)')
     const onChange = (event: MediaQueryListEvent) => setIsNarrow(event.matches)
     setIsNarrow(mq.matches)
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+
+  // 宽屏监听：跨过 lg 断点时切换是否可用多股同列
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 1024px)')
+    const onChange = (event: MediaQueryListEvent) => setIsWide(event.matches)
+    setIsWide(mq.matches)
     mq.addEventListener('change', onChange)
     return () => mq.removeEventListener('change', onChange)
   }, [])
@@ -1107,6 +1351,64 @@ export function PositionTPage() {
       window.removeEventListener('resize', clampToViewport)
     }
   }, [detailSignal, isNarrow])
+
+  // 多股同列点击信号：若详情浮窗当前位置挡住了目标格子，自动挪到不遮挡的角落；
+  // 不挡时保持用户拖动后的位置（跨页定位等 DOM 更新完成后测量）
+  useEffect(() => {
+    if (!detailSignal || isNarrow || !gridActive) return
+    let cancelled = false
+    const timer = window.setTimeout(() => {
+      if (cancelled) return
+      let target: Element | null = null
+      try {
+        target = document.querySelector(`[data-grid-symbol="${window.CSS.escape(detailSignal.symbol)}"]`)
+      } catch {
+        target = null
+      }
+      if (!target) return
+      const r = target.getBoundingClientRect()
+      const vw = window.innerWidth
+      const vh = window.innerHeight
+      const card = detailCardRef.current
+      const cw = card?.offsetWidth || 320
+      const ch = Math.min(card?.offsetHeight || 320, vh - 16)
+      const gap = 8
+      const overlapArea = (x: number, y: number) => {
+        const ox = Math.max(0, Math.min(x + cw, r.right) - Math.max(x, r.left))
+        const oy = Math.max(0, Math.min(y + ch, r.bottom) - Math.max(y, r.top))
+        return ox * oy
+      }
+      setDetailPos((prev) => {
+        if (overlapArea(prev.x, prev.y) === 0) return prev
+        const maxX = Math.max(gap, vw - cw - gap)
+        const maxY = Math.max(gap, vh - ch - gap)
+        const candidates = [
+          { x: gap, y: gap },
+          { x: maxX, y: gap },
+          { x: gap, y: maxY },
+          { x: maxX, y: maxY },
+        ]
+        let best = candidates[0]
+        let bestArea = Infinity
+        for (const c of candidates) {
+          const area = overlapArea(c.x, c.y)
+          if (area < bestArea) {
+            bestArea = area
+            best = c
+          }
+        }
+        if (bestArea > 0 || (best.x === prev.x && best.y === prev.y)) {
+          // 四角都遮挡时选重叠最小处；仍有改善则采用
+          return overlapArea(prev.x, prev.y) > bestArea ? best : prev
+        }
+        return best
+      })
+    }, 90)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [detailSignal, isNarrow, gridActive, gridCols, gridRows])
 
   const startDetailDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     if (isNarrow || e.button !== 0) return
@@ -1145,8 +1447,107 @@ export function PositionTPage() {
       <header className="px-3 py-3 md:px-6 md:py-4 border-b border-border bg-surface/50">
         <div className="flex items-center gap-2 flex-wrap">
           <BellRing className="h-5 w-5 text-accent shrink-0" />
-          <h1 className="text-base md:text-lg font-medium text-foreground">持仓 T</h1>
+          <h1 className="text-base md:text-lg font-medium text-foreground">分时决策</h1>
+          {status && (
+            <span className="text-[11px] text-muted whitespace-nowrap hidden sm:inline">
+              今日信号 {todaySignals.length} · 启用 {status.enabled_position_count}/{status.position_count}
+              {status.last_fetch_error ? ' · 上轮失败' : ''}
+            </span>
+          )}
           <div className="ml-auto flex items-center gap-1.5 md:gap-2">
+            {isWide && (
+              <div className="relative flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => { setGridPickerOpen(false); setGridMode(false) }}
+                  className={cn(
+                    'h-7 px-2 rounded-btn border text-[11px] transition-colors',
+                    !gridMode
+                      ? 'bg-accent text-white border-accent'
+                      : 'bg-elevated border-border text-secondary hover:text-foreground',
+                  )}
+                  title="单股详情（日K + 分时）"
+                >
+                  单股
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setGridPickerOpen((v) => !v)}
+                  className={cn(
+                    'inline-flex items-center gap-1 h-7 px-2 rounded-btn border text-[11px] transition-colors',
+                    gridMode
+                      ? 'bg-accent text-white border-accent'
+                      : 'bg-elevated border-border text-secondary hover:text-foreground',
+                  )}
+                  title="多股同列：点击选择显示的行列数"
+                >
+                  <LayoutGrid className="h-3.5 w-3.5" />
+                  {gridMode ? `多股 ${gridRows}行×${gridCols}列` : '多股同列'}
+                  <ChevronDown className="h-3 w-3" />
+                </button>
+                {gridPickerOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-40"
+                      onClick={() => { setGridPickerOpen(false); setGridHover(null) }}
+                      aria-hidden="true"
+                    />
+                    <div className="absolute right-0 top-full mt-1 z-50 w-[232px] rounded-card border border-border bg-surface p-3 shadow-2xl">
+                      {/* 类似同花顺「分时同列」的行列选择器：悬停预览，点击确定 列×行 */}
+                      <div className="grid grid-cols-5 gap-1" onMouseLeave={() => setGridHover(null)}>
+                        {Array.from({ length: 5 }).map((_, r) =>
+                          Array.from({ length: 5 }).map((__, c) => {
+                            const on = r < gridPreview.rows && c < gridPreview.cols
+                            return (
+                              <button
+                                key={`${r}-${c}`}
+                                type="button"
+                                onMouseEnter={() => setGridHover({ rows: r + 1, cols: c + 1 })}
+                                onClick={() => {
+                                  setGridCols(c + 1)
+                                  setGridRows(r + 1)
+                                  setGridMode(true)
+                                  setGridPickerOpen(false)
+                                  setGridHover(null)
+                                }}
+                                className={cn(
+                                  'h-5 w-full rounded-sm border transition-colors',
+                                  on
+                                    ? 'bg-accent/30 border-accent/60'
+                                    : 'bg-elevated border-border/60 hover:bg-elevated/70',
+                                )}
+                                title={`${r + 1} 行 × ${c + 1} 列`}
+                                aria-label={`${r + 1} 行 ${c + 1} 列`}
+                              />
+                            )
+                          }),
+                        )}
+                      </div>
+                      <div className="mt-2 text-center text-xs text-muted">
+                        显示：
+                        <span className="font-medium text-accent">
+                          {gridPreview.rows}行 × {gridPreview.cols}列
+                        </span>
+                      </div>
+                      <div className="mt-1 text-center text-[10px] text-muted">
+                        点击选择显示的行列数（最多 5 行 × 5 列）
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setGridMode(false)
+                          setGridPickerOpen(false)
+                          setGridHover(null)
+                        }}
+                        className="mt-2 w-full h-7 rounded-btn border border-border bg-elevated text-[11px] text-secondary hover:text-foreground"
+                      >
+                        切回单股详情
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
             <button
               type="button"
               onClick={() => setCostOpen(true)}
@@ -1174,12 +1575,22 @@ export function PositionTPage() {
                 ))}
               </div>
             )}
+            <button
+              type="button"
+              onClick={() => setConfigOpen(true)}
+              disabled={!config}
+              className={cn(
+                'inline-flex items-center gap-1 h-7 px-2.5 rounded-btn border text-[11px] transition-colors',
+                configOpen
+                  ? 'bg-accent text-white border-accent'
+                  : 'bg-elevated border-border text-secondary hover:text-foreground hover:bg-elevated/70',
+              )}
+              title="信号配置：阈值与策略（保存/还原后自动收起）"
+            >
+              <Settings2 className="h-3.5 w-3.5" /> 信号配置
+            </button>
           </div>
         </div>
-        <p className="hidden md:block mt-1 text-xs text-secondary">
-          主动维护「要做 T 的持仓」列表 — 行情拉取由「分时行情配置」（数据页）统一调度（间隔/时段/开关），命中规则即落库并显示，飞书推送按全局/单票配置发送。
-          单票详情页可看当日分时图与历史信号点位。
-        </p>
       </header>
 
       <div className="flex-1 min-h-0 overflow-hidden px-3 py-3 md:px-6 md:py-4 flex flex-col gap-3 md:gap-4">
@@ -1189,36 +1600,6 @@ export function PositionTPage() {
           <EmptyState icon={XCircle} title="加载失败" hint={statusQ.error?.message ?? configQ.error?.message ?? '未知错误'} />
         ) : (
           <>
-            {/* 可折叠配置区：折叠后只显示状态条。
-                行情拉取已由「分时行情配置」统一收口（间隔/时段/模块开关），
-                此处仅保留阈值与策略配置，不再有全局启停。 */}
-            <div className="bg-surface border border-border rounded-card overflow-hidden shrink-0">
-              <button
-                type="button"
-                onClick={() => setConfigCollapsed((v) => !v)}
-                className="w-full flex items-center justify-between gap-2 px-3 md:px-4 py-2.5 hover:bg-elevated/50"
-              >
-                <div className="flex items-center gap-2 md:gap-3 min-w-0">
-                  <BellRing className="h-4 w-4 text-accent shrink-0" />
-                  <span className="text-xs md:text-sm font-medium text-foreground whitespace-nowrap">
-                    <span className="hidden sm:inline">信号配置 · </span>今日信号 {todaySignals.length}
-                  </span>
-                  <span className="text-[10px] md:text-[11px] text-muted shrink-0 whitespace-nowrap">
-                    {status.enabled_position_count}/{status.position_count} 启用
-                    {status.last_fetch_error ? ' · 上轮失败' : ''}
-                  </span>
-                </div>
-                <ChevronDown
-                  className={`h-4 w-4 text-muted shrink-0 transition-transform ${configCollapsed ? '' : 'rotate-180'}`}
-                />
-              </button>
-              {!configCollapsed && (
-                <div className="border-t border-border max-h-[45vh] overflow-y-auto">
-                  <ConfigCard config={config} />
-                </div>
-              )}
-            </div>
-
             {/* 手机端列表/行情切换；桌面端双栏同时展示 */}
             <div className="lg:hidden flex rounded-btn border border-border bg-surface p-1 gap-1 shrink-0">
               <button
@@ -1244,15 +1625,15 @@ export function PositionTPage() {
             </div>
 
             {/* 列表 + 详情：右侧整体复用 StockPanel（日K+分时）。
-                左列 = 持仓T列表(上半) + 今日信号(下半)，各占一半高度、各自滚动；右列 = 详情占满剩余宽度 */}
+                左列 = 监控标的(上半) + 今日信号(下半)，各占一半高度、各自滚动；右列 = 详情占满剩余宽度 */}
             <div className="grid grid-cols-1 lg:grid-cols-[300px_1fr] gap-4 flex-1 min-h-0">
               {/* 左列容器 */}
               <div className={cn('flex-col gap-3 min-h-0', mobilePane === 'chart' ? 'hidden lg:flex' : 'flex')}>
-                {/* 持仓 T 列表（上半）：最多展示 3 行，超出滚动，避免占半屏留白 */}
+                {/* 监控标的（上半）：最多展示 3 行，超出滚动，避免占半屏留白 */}
                 <div className="bg-surface border border-border rounded-card flex flex-col overflow-hidden shrink-0">
                   <div className="flex items-center justify-between px-4 py-2 border-b border-border">
                     <h2 className="text-sm font-medium text-foreground">
-                      持仓 T 列表 ({positions.length})
+                      监控标的 ({positions.length})
                     </h2>
                     <button
                       type="button"
@@ -1265,7 +1646,7 @@ export function PositionTPage() {
                   {positions.length === 0 ? (
                     <EmptyState
                       icon={Bell}
-                      title="持仓 T 列表为空"
+                      title="监控列表为空"
                       hint="点击「添加」输入项目 symbol (300308.SZ / 00700.HK), 添加后启用即可开始日内监控。"
                     />
                   ) : (
@@ -1293,6 +1674,7 @@ export function PositionTPage() {
                                 setSelectedSymbol(p.symbol)
                                 setSignalFilter(p.symbol)
                                 setMobilePane('chart')
+                                setGridMode(false)
                               }}
                               onToggleEnabled={() => toggleEnabled.mutate({ symbol: p.symbol, enabled: !p.enabled })}
                               onOpenConfig={() => setConfigSymbol(p.symbol)}
@@ -1312,9 +1694,17 @@ export function PositionTPage() {
                       <BellRing className="h-3.5 w-3.5 text-accent" />
                       今日信号 (
                       {signalFilter === 'all'
-                        ? todaySignals.length
-                        : `${filteredSignals.length}/${todaySignals.length}`}
+                        ? visibleTodaySignals.length
+                        : `${filteredSignals.length}/${visibleTodaySignals.length}`}
                       )
+                      {subjectUsSession && (
+                        <span
+                          className="inline-flex items-center rounded-full border border-border bg-elevated px-1.5 py-0.5 text-[10px] font-normal text-muted"
+                          title="美股信号按当前分时图时段筛选；切换分时图顶部时段可查看其他时段"
+                        >
+                          美股 · {usSessionLabel}
+                        </span>
+                      )}
                     </h2>
                   </div>
                   {signalFilterOptions.length > 0 && (
@@ -1329,7 +1719,7 @@ export function PositionTPage() {
                         }`}
                       >
                         全部
-                        <span className="font-mono opacity-70">{todaySignals.length}</span>
+                        <span className="font-mono opacity-70">{visibleTodaySignals.length}</span>
                       </button>
                       {signalFilterOptions.map((o) => {
                         const active = signalFilter === o.symbol
@@ -1391,7 +1781,15 @@ export function PositionTPage() {
                   <div className="flex-1 min-h-0 overflow-auto">
                     {filteredSignals.length === 0 ? (
                       <div className="px-3 py-4 text-xs text-muted">
-                        {todaySignals.length === 0 ? '今日暂无信号' : '该标的今日暂无信号'}
+                        {todaySignals.length === 0
+                          ? '今日暂无信号'
+                          : usSessionFiltering
+                              && (signalFilter === 'all'
+                                ? todaySignals
+                                : todaySignals.filter((s) => s.symbol === signalFilter)
+                              ).some((s) => usSessionOfTs(s.ts_ms) !== subjectUsSession)
+                            ? `当前时段（${usSessionLabel}）暂无信号，可在分时图切换时段查看当日其他时段信号`
+                            : '该标的今日暂无信号'}
                       </div>
                     ) : (
                       filteredSignals.map((s, i) => {
@@ -1408,7 +1806,8 @@ export function PositionTPage() {
                               setSelectedSymbol(s.symbol)
                               setSignalFilter(s.symbol)
                               setMobilePane('chart')
-                              setDetailSignal(s)
+                              // 每次点击都新建对象：重复点击同一条信号也能重新触发定位/高亮
+                              setDetailSignal({ ...s })
                             }}
                             className={`w-full text-left px-3 py-2 border-b border-l-2 border-line/30 last:border-b-0 flex items-start gap-2 text-xs ${sideMeta.row}`}
                           >
@@ -1465,7 +1864,29 @@ export function PositionTPage() {
               {/* 单票详情：直接复用 StockPanel（日K+分时）。
                   intradayKind 走 free_realtime 模块的 /api/free-realtime/intraday（real/mock 视图跟随页头切换），
                   而不是 /api/kline/minute（后者会回退 TickFlow 免费服务，但免费服务不支持分钟K，会失败）。 */}
-              {selectedSymbol ? (
+              {gridActive ? (
+                <div className={cn(
+                  'min-w-0 min-h-0 flex-col gap-2 overflow-hidden',
+                  mobilePane === 'list' ? 'hidden lg:flex' : 'flex',
+                )}>
+                  <MultiStockGrid
+                    layout={{ cols: gridCols, rows: gridRows }}
+                    items={gridItems}
+                    pinned={gridPinnedActive}
+                    onTogglePin={handleToggleGridPin}
+                    onResetOrder={handleResetGridOrder}
+                    onSwap={handleSwapGrid}
+                    onOpenSingle={(sym) => {
+                      setSelectedSymbol(sym)
+                      setSignalFilter(sym)
+                      setGridMode(false)
+                    }}
+                    intradayKind={activeSource}
+                    refetchIntervalMs={intradayRefetchMs}
+                    activeSignal={detailSignal}
+                  />
+                </div>
+              ) : selectedSymbol ? (
                 <div className={cn(
                   'min-w-0 min-h-0 flex-col gap-2 overflow-hidden',
                   mobilePane === 'list' ? 'hidden lg:flex' : 'flex',
@@ -1581,7 +2002,9 @@ export function PositionTPage() {
                 <BellRing className="h-4 w-4 text-accent" /> 信号详情
                 <span className="inline-flex items-center gap-1 text-[10px] font-normal text-muted">
                   <span className="inline-block w-2 h-2 rounded-full bg-[#8B5CF6]" />
-                  分时图已标出
+                  {gridActive && detailSignal && !gridItems.some((it) => it.symbol === detailSignal.symbol)
+                    ? '该股不在多股同列中'
+                    : '分时图已标出'}
                 </span>
               </h3>
               <button
@@ -1704,6 +2127,35 @@ export function PositionTPage() {
 
       <AddPositionDialog open={addOpen} onClose={() => setAddOpen(false)} />
       {costOpen && <CostHintDialog onClose={() => setCostOpen(false)} />}
+
+      {/* 信号配置弹层：内容与原先折叠面板一致；保存/还原后自动收起 */}
+      {configOpen && config && (
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/50"
+          onClick={() => setConfigOpen(false)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[85vh] flex flex-col rounded-card border border-border bg-surface shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2 px-4 py-3 border-b border-border shrink-0">
+              <Settings2 className="h-4 w-4 text-accent" />
+              <h2 className="text-sm font-medium text-foreground">信号配置</h2>
+              <button
+                type="button"
+                onClick={() => setConfigOpen(false)}
+                className="ml-auto inline-flex items-center justify-center h-7 w-7 rounded-btn text-muted hover:text-foreground hover:bg-elevated"
+                title="关闭"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="overflow-y-auto">
+              <ConfigCard config={config} onDone={() => setConfigOpen(false)} />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
