@@ -146,3 +146,27 @@ def test_cache_returns_same_result_across_calls():
     r2 = search_instruments(req, q="payh", limit=20, asset_types="stock")["results"]
     assert r1 == r2
     assert [r["symbol"] for r in r1] == ["000001.SZ"]
+
+
+def test_full_us_symbol_fallback_when_instruments_missing():
+    """维表未同步美股时, 完整代码 NVDA.US 仍能兜底命中。"""
+    rows = _search("nvda.us")
+    assert rows == [{"symbol": "NVDA.US", "name": "", "code": "NVDA", "asset_type": "stock"}]
+
+
+def test_full_hk_symbol_fallback_when_instruments_missing():
+    rows = _search("00700.HK")
+    assert [r["symbol"] for r in rows] == ["00700.HK"]
+
+
+def test_full_symbol_not_duplicated_when_in_instruments():
+    stocks = pl.concat([
+        STOCKS,
+        pl.DataFrame({
+            "symbol": ["NVDA.US"], "code": ["NVDA"], "name": ["英伟达"],
+        }),
+    ])
+    repo = _FakeRepo({"stock": stocks})
+    rows = search_instruments(_request(repo), q="NVDA.US", limit=20, asset_types="stock,etf")["results"]
+    assert [r["symbol"] for r in rows] == ["NVDA.US"]
+    assert rows[0]["name"] == "英伟达"

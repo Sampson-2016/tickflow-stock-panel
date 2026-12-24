@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from datetime import date, timedelta
 from functools import lru_cache
 from typing import Optional
@@ -18,6 +19,8 @@ from app.services import kline_sync
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/kline", tags=["kline"])
+
+_FULL_MARKET_SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9.*_-]{0,24}\.(US|HK)$")
 
 
 def _minute_allowed(capset) -> bool:
@@ -162,6 +165,16 @@ def search_instruments(
             else (collected[0] if collected else df.head(0))
         )
     rows = matched.select(["symbol", "name", "code", "asset_type"]).to_dicts()
+    # 港美股维表可能尚未同步（例如远端 instruments 仍是旧 A 股文件）：
+    # 用户输入完整代码（NVDA.US / 00700.HK）时兜底返回，避免搜索为空无法添加。
+    if (
+        "stock" in types
+        and len(rows) < limit
+        and _FULL_MARKET_SYMBOL_RE.match(keyword)
+        and not any(str(r.get("symbol", "")).upper() == keyword for r in rows)
+    ):
+        code = keyword.rsplit(".", 1)[0]
+        rows.append({"symbol": keyword, "name": "", "code": code, "asset_type": "stock"})
     return {"results": rows}
 
 

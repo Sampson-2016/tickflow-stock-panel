@@ -87,39 +87,79 @@ def _fetch_instruments_via_provider() -> list[dict] | None:
     return rows
 
 
+def _fetch_tickflow_instruments(markets: list[str]) -> list[dict]:
+    """通过 TickFlow 拉取指定市场的标的维表；无权限或请求失败时返回空。"""
+    from app.markets import get_market
+
+    try:
+        tf = get_client()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("tickflow client unavailable for instruments: %s", e)
+        return []
+    rows: list[dict] = []
+    for market in markets:
+        for ex in get_market(market).exchanges:
+            try:
+                items = tf.exchanges.get_instruments(ex, instrument_type="stock")
+                if items:
+                    rows.extend(_flatten_instruments(items))
+                    logger.info("instruments %s (%s): %d stocks", ex, market, len(items))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("get_instruments(%s) failed: %s", ex, e)
+    return rows
+
+
 def sync_instruments(data_dir: Path, markets: list[str] | None = None) -> int:
     """全量同步标的维表 → data/instruments/instruments.parquet。
 
     markets: 指定同步哪些市场（cn/hk/us），缺省同步全部市场。
     返回写入的行数。
     """
-    from app.markets import ALL_MARKETS, get_market
+    from app.markets import ALL_MARKETS
 
     if markets is None:
         markets = list(ALL_MARKETS)
 
-    all_rows = _fetch_instruments_via_provider()
-    if all_rows is None:
-        # 未命中非 tickflow provider → 走 tickflow 直连
-        tf = get_client()
-        all_rows = []
-        for market in markets:
-            for ex in get_market(market).exchanges:
-                try:
-                    items = tf.exchanges.get_instruments(ex, instrument_type="stock")
-                    if items:
-                        all_rows.extend(_flatten_instruments(items))
-                        logger.info("instruments %s (%s): %d stocks", ex, market, len(items))
-                except Exception as e:
-                    logger.warning("get_instruments(%s) failed: %s", ex, e)
+    out = data_dir / "instruments" / "instruments.parquet"
+    provider_rows = _fetch_instruments_via_provider()
+    frames: list[pl.DataFrame] = []
 
-    if not all_rows:
+    if provider_rows is None:
+        tf_rows = _fetch_tickflow_instruments(markets)
+        if tf_rows:
+            frames.append(pl.DataFrame(tf_rows))
+    else:
+        if not provider_rows:
+            logger.warning("instruments provider returned no rows; keeping existing file")
+            return 0
+        provider_df = pl.DataFrame(provider_rows)
+        frames.append(provider_df)
+        covered = set(provider_df["market"].to_list()) if "market" in provider_df.columns else {"cn"}
+        missing = [m for m in markets if m not in covered]
+        if missing:
+            # 自定义数据源(如 stock-sdk)可能只覆盖 A 股: 缺失市场先尝试 TickFlow,
+            # 不可用时保留旧维表中该市场的行, 避免把已同步的港美股覆盖掉。
+            tf_rows = _fetch_tickflow_instruments(missing)
+            if tf_rows:
+                frames.append(pl.DataFrame(tf_rows))
+            elif out.exists():
+                try:
+                    existing = pl.read_parquet(out)
+                    if "market" in existing.columns:
+                        kept = existing.filter(pl.col("market").is_in(missing)).drop("as_of", strict=False)
+                        if not kept.is_empty():
+                            frames.append(kept)
+                            logger.info("instruments preserved for markets %s: %d rows", missing, kept.height)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("read existing instruments failed: %s", e)
+
+    if not frames:
         return 0
 
-    df = pl.DataFrame(all_rows)
+    df = frames[0] if len(frames) == 1 else pl.concat(frames, how="diagonal_relaxed")
+    df = df.unique(subset=["symbol"], keep="first")
     df = df.with_columns(pl.lit(date.today()).alias("as_of"))
 
-    out = data_dir / "instruments" / "instruments.parquet"
     out.parent.mkdir(parents=True, exist_ok=True)
     df.write_parquet(out)
 
