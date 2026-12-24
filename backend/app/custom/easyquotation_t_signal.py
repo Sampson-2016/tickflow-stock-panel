@@ -54,6 +54,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from collections import deque
@@ -84,7 +85,9 @@ from app.markets import (  # noqa: E402
     trade_date_of_ms,
 )
 from app.services.free_realtime import config as fr_config  # noqa: E402
+from app.services.free_realtime import intraday_vwap as vw  # noqa: E402
 from app.services.free_realtime.signal_gate import SignalGate  # noqa: E402
+from app.services.free_realtime.vwap_replay import Replay, replay  # noqa: E402
 
 # ================================================================
 # 配置
@@ -227,10 +230,12 @@ KIND_ORB = "opening_range_break"
 KIND_DAY_EXTREME = "day_extreme"
 KIND_VOL_DIVERGENCE = "volume_divergence"
 STRATEGY_KINDS = (
+    *vw.KINDS,
     KIND_PRICE, KIND_VOLUME, KIND_BIG_ORDER, KIND_VWAP_REVERT, KIND_RSI_EXTREME, KIND_RANGE_BREAK,
     KIND_GRID, KIND_BOLL_REVERT, KIND_ORB, KIND_DAY_EXTREME, KIND_VOL_DIVERGENCE,
 )
 KIND_LABELS = {
+    "vwap_z": "VWAP标准化回归", "vwap_pullback": "VWAP顺势回踩",
     KIND_PRICE: "涨跌幅阈值",
     KIND_VOLUME: "量比异动",
     KIND_BIG_ORDER: "买卖盘失衡",
@@ -244,6 +249,7 @@ KIND_LABELS = {
     KIND_VOL_DIVERGENCE: "量价背离",
 }
 KIND_SEVERITY = {
+    "vwap_z": "medium", "vwap_pullback": "medium",
     KIND_PRICE: "high",
     KIND_VOLUME: "medium",
     KIND_BIG_ORDER: "medium",
@@ -258,10 +264,11 @@ KIND_SEVERITY = {
 }
 # regime 过滤分组: 趋势日压回归类, 震荡日压顺势类 (见 SignalEvaluator._apply_context)
 MEAN_REVERT_KINDS = (
+    "vwap_z",
     KIND_VWAP_REVERT, KIND_RSI_EXTREME, KIND_BOLL_REVERT,
     KIND_GRID, KIND_DAY_EXTREME, KIND_VOL_DIVERGENCE,
 )
-TREND_FOLLOW_KINDS = (KIND_RANGE_BREAK, KIND_ORB)
+TREND_FOLLOW_KINDS = ("vwap_pullback", KIND_RANGE_BREAK, KIND_ORB)
 OPENING_GUARD_MINUTES = 30  # 开盘后前 30 分钟均值回归类需短线拐头确认 (到 10:00 止)
 # 同方向波段滞回: 同向重复提示需价格继续顺方向走出足够波段 (替代纯时间冷却)
 SWING_ATR_MULT = 0.8
@@ -534,10 +541,10 @@ def _clamp(v: float, lo: float = 0.0, hi: float = 100.0) -> float:
     return max(lo, min(hi, v))
 
 
-def _minute_of_day(ts_ms: int) -> int | None:
-    """时间戳 → 当日分钟序号 (0-1439, 本地时区, 与 bar 持久化/会话口径一致)。"""
+def _minute_of_day(ts_ms: int, symbol: str = "") -> int | None:
+    """时间戳 → 交易所当地分钟序号。"""
     try:
-        dt = datetime.fromtimestamp(ts_ms / 1000)
+        dt = vw.local(symbol, ts_ms)
     except (OSError, OverflowError, ValueError):
         return None
     return dt.hour * 60 + dt.minute
@@ -893,6 +900,7 @@ class SignalEvaluator:
         # 开盘前 30 分钟已确认拐头的方向集合: symbol -> {"buy","sell"};
         # 一旦确认过拐头, 该方向本时段后续候选不再反复过滤 (避免闸门被 sweep 后重报)
         self._opening_turn: dict[str, set[str]] = {}
+        self._vwap_minute: dict[str, int] = {}
         self._bar_store = bar_store
         self.daily_repo = daily_repo
 
@@ -915,7 +923,7 @@ class SignalEvaluator:
             if symbol and market_of(symbol) == "us":
                 dt = datetime.fromtimestamp(now_ms / 1000, tz=US_TZ) - timedelta(hours=4)
                 return dt.strftime("%Y-%m-%d")
-            return datetime.fromtimestamp(now_ms / 1000).strftime("%Y-%m-%d")
+            return datetime.fromtimestamp(now_ms / 1000, tz=CN_TZ).strftime("%Y-%m-%d")
         except (OSError, OverflowError, ValueError):
             return datetime.now().strftime("%Y-%m-%d")
 
@@ -927,6 +935,7 @@ class SignalEvaluator:
         self._price_history.clear()
         self._vol_history.clear()
         self._day_key.clear()
+        self._vwap_minute.clear()
         self._opening_turn.clear()
 
     def _push_price(self, symbol: str, price: float) -> deque[float]:
@@ -974,7 +983,7 @@ class SignalEvaluator:
             return None
         try:
             # 与持久化历史同口径: 本地时区分钟序号 (0-1439)
-            dt = datetime.fromtimestamp(int(last["ts_ms"]) / 1000)
+            dt = vw.local(symbol, int(last["ts_ms"]))
             minute = dt.hour * 60 + dt.minute
             bar_day = dt.strftime("%Y-%m-%d")
         except (OSError, OverflowError, ValueError):
@@ -1034,9 +1043,9 @@ class SignalEvaluator:
         return "range"
 
     @staticmethod
-    def _is_premarket(now_ms: int) -> bool:
+    def _is_premarket(now_ms: int, symbol: str = "") -> bool:
         """开盘前竞价时段 (9:00-9:30): 不产生盘中信号。"""
-        m = _minute_of_day(now_ms)
+        m = _minute_of_day(now_ms, symbol)
         if m is None:
             return False
         return 9 * 60 <= m < 9 * 60 + 30
@@ -1051,7 +1060,7 @@ class SignalEvaluator:
                 return False
             m = dt.hour * 60 + dt.minute
         else:
-            m = _minute_of_day(now_ms)
+            m = _minute_of_day(now_ms, symbol)
             if m is None:
                 return False
         open_m = 9 * 60 + 30
@@ -1234,7 +1243,7 @@ class SignalEvaluator:
             if symbol and market_of(symbol) == "us":
                 dt = datetime.fromtimestamp(now_ms / 1000, tz=US_TZ)
             else:
-                dt = datetime.fromtimestamp(now_ms / 1000)
+                dt = datetime.fromtimestamp(now_ms / 1000, tz=CN_TZ)
         except (OSError, OverflowError, ValueError):
             return 1.0
         m = dt.hour * 60 + dt.minute
@@ -1302,10 +1311,9 @@ class SignalEvaluator:
         传 False——合成行情下这些层只有噪声抑制效果, 会让测试页看不到信号。
         """
         signals: list[TSignal] = []
-        if self._is_premarket(now_ms):
-            return signals
-
         for symbol, raw in quotes.items():
+            if self._is_premarket(now_ms, symbol):
+                continue
             # 单标的覆盖优先于全局: 阈值/策略/语境开关均按标的各自解析
             scfg = resolve_symbol_config(cfg, symbol)
             price_th = float(scfg["price_change_pct_threshold"])
@@ -1329,7 +1337,26 @@ class SignalEvaluator:
                     symbol, raw, name, price_th, strategies, now_ms, sym_signals,
                     cfg=scfg, context=context,
                 )
-            # 其他市场直接跳过
+            else:
+                continue
+            minute = now_ms // vw.MINUTE
+            if (strategies.intersection(vw.KINDS) and self._vwap_minute.get(symbol) != minute
+                    and vw.slot(symbol, now_ms) is not None):
+                self._vwap_minute[symbol] = minute
+                bars = [b for b in self._bars(symbol) if b["ts_ms"] // vw.MINUTE < minute]
+                window = list(vw.points(symbol, bars))
+                cur = _safe_float(raw.get("now") or raw.get("price"))
+                prev = _safe_float(raw.get("close"))
+                decision = vw.decide(window)
+                if (decision and decision.kind in strategies and cur and cur > 0 and prev and prev > 0
+                        and vw.target_minute(symbol, window[-1].ts, 1) == minute):
+                    sym_signals.append(TSignal(
+                        kind=decision.kind, symbol=symbol, name=name, ts_ms=now_ms,
+                        price=cur, prev_close=prev, change_pct=(cur / prev - 1) * 100,
+                        detail=(f"{KIND_LABELS[decision.kind]} · 分钟均价 {window[-1].vwap:.3f} "
+                                f"Z {decision.z:.2f} ER {decision.er:.2f} 量比 {decision.rvol:.2f}"),
+                        side=decision.side, severity="medium", score=75,
+                    ))
             signals.extend(sym_signals)
 
         return signals
@@ -1658,7 +1685,7 @@ class SignalEvaluator:
     ) -> None:
         """日内网格 / 布林带回归 / 开盘区间突破 / 日内高低点 / 量价背离。"""
         bars: list[dict[str, Any]] | None = None
-        cur_min = _minute_of_day(now_ms)
+        cur_min = _minute_of_day(now_ms, symbol)
 
         def _bars_once() -> list[dict[str, Any]]:
             nonlocal bars
@@ -1754,7 +1781,7 @@ class SignalEvaluator:
         if KIND_ORB in strategies and cur_min is not None and cur_min >= self.ORB_END_MINUTE:
             orb_bars = []
             for b in _bars_once():
-                m = _minute_of_day(int(b.get("ts_ms") or 0))
+                m = _minute_of_day(int(b.get("ts_ms") or 0), symbol)
                 if m is not None and self.ORB_START_MINUTE <= m < self.ORB_END_MINUTE:
                     orb_bars.append(b)
             if len(orb_bars) >= self.ORB_MIN_BARS:
@@ -1849,7 +1876,7 @@ class SignalEvaluator:
                 v = _safe_float(b.get("v"))
                 if v is None or v <= 0:
                     continue
-                m = _minute_of_day(int(b.get("ts_ms") or 0))
+                m = _minute_of_day(int(b.get("ts_ms") or 0), symbol)
                 if cur_min is not None and m == cur_min:
                     continue
                 completed.append(b)
@@ -2130,16 +2157,14 @@ class OutcomeTracker:
 
     - 落库后 track(); 之后每轮 settle(): 找信号时刻 +5/+15/+30 分钟的分钟 bar
       收盘价, 计算前向收益; +15 分钟收益方向与 side 一致且幅度 >= HIT_PCT → hit。
-    - +15 分钟无 bar 且信号已超 MAX_AGE → 放弃标注 (hit=None), 释放内存。
+    - 只取精确目标分钟，15 分钟先发布统计，30 分钟更新同一条记录。
     - 结果持久化 user_data/t_signal_outcomes.jsonl, 重启后仍可统计。
     - weight(): 近期胜率 <35% 的 (标的,策略) 打分 ×0.3 自动降权, >60% ×1.15。
     """
 
     WINDOWS_MIN = (5, 15, 30)
     HIT_PCT = 0.3             # +15 分钟方向收益达到 ±0.3% 记 hit
-    MAX_AGE_MS = 45 * 60 * 1000   # 45 分钟仍未 settle 则放弃
     MAX_RECORDS = 2000
-    PRUNE_EVERY = 200
 
     def __init__(self, data_dir: Path) -> None:
         self._lock = threading.Lock()
@@ -2147,7 +2172,6 @@ class OutcomeTracker:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._pending: dict[tuple[int, str, str], dict[str, Any]] = {}
         self._records: deque[dict[str, Any]] = deque(maxlen=self.MAX_RECORDS)
-        self._write_count = 0
         self._load()
 
     def _load(self) -> None:
@@ -2162,6 +2186,10 @@ class OutcomeTracker:
                 continue
             if isinstance(rec, dict) and rec.get("settled"):
                 self._records.append(rec)
+                if rec.get("awaiting_30"):
+                    item = dict(rec)
+                    item.pop("r30", None)
+                    self.track(item)
 
     def track(self, rec: dict[str, Any]) -> None:
         """信号推送成功后登记, 等待前向收益标注。"""
@@ -2175,79 +2203,55 @@ class OutcomeTracker:
             if not self._pending:
                 return
             pending = dict(self._pending)
-        settled: list[dict[str, Any]] = []
+        updates = {}
+        minute = now_ms // vw.MINUTE
         for key, rec in pending.items():
-            sym = str(rec.get("symbol"))
-            sig_ts = int(rec.get("ts_ms") or 0)
-            sig_price = _safe_float(rec.get("price"))
-            if sig_price is None or sig_price <= 0:
-                self._pending.pop(key, None)
+            ts, sym, _ = key
+            price = _safe_float(rec.get("price"))
+            targets = {w: vw.target_minute(sym, ts, w) for w in self.WINDOWS_MIN}
+            # 完整分钟才可用。午休不消耗有效分钟，收盘前不足的窗口保持空值。
+            due = [w for w, target in targets.items() if target is not None and target < minute]
+            if not price or price <= 0 or all(target is None for target in targets.values()):
+                with self._lock:
+                    self._pending.pop(key, None)
                 continue
-            try:
-                bars = bar_store.list_today(sym)
-            except Exception:
-                bars = []
-            fwd: dict[str, float | None] = {}
-            for w in self.WINDOWS_MIN:
-                target = sig_ts + w * 60_000
-                bar = next((b for b in bars if b.get("ts_ms", 0) >= target and b.get("c")), None)
-                fwd[f"r{w}"] = round((float(bar["c"]) / sig_price - 1.0) * 100.0, 3) if bar else None
-            age = now_ms - sig_ts
-            if fwd["r15"] is None and age <= self.MAX_AGE_MS:
-                continue  # 还没走到 +15 分钟, 下一轮再试
-            rec = dict(rec)
-            rec.update(fwd)
-            r15 = fwd["r15"]
-            side = str(rec.get("side") or "")
-            if r15 is None:
-                rec["hit"] = None
-            elif side == "buy":
-                rec["hit"] = bool(r15 >= self.HIT_PCT)
-            elif side == "sell":
-                rec["hit"] = bool(r15 <= -self.HIT_PCT)
-            else:
-                rec["hit"] = None  # 无方向信号 (量比) 不参与胜率
-            rec["settled"] = True
-            settled.append(rec)
-            self._pending.pop(key, None)
-        if not settled:
-            return
-        with self._lock:
-            for rec in settled:
-                self._records.append(rec)
-            self._write_count += len(settled)
-            self._flush_locked(prune=(self._write_count >= self.PRUNE_EVERY))
-            if self._write_count >= self.PRUNE_EVERY:
-                self._write_count = 0
+            if not due or all(f"r{w}" in rec for w in due):
+                continue
+            bars = {b["ts_ms"] // vw.MINUTE: b.get("c") for b in bar_store.list_today(sym)}
+            item = dict(rec)
+            for w in due:
+                if f"r{w}" in item:
+                    continue
+                value = bars.get(targets[w])
+                item[f"r{w}"] = round((value / price - 1) * 100, 3) if value else None
+            done = all(target is None or target < minute for target in targets.values())
+            if 15 in due or done:
+                r15 = item.get("r15")
+                sign = {"buy": 1, "sell": -1}.get(item.get("side"))
+                item["hit"] = sign * r15 >= self.HIT_PCT if sign and r15 is not None else None
+                item["settled"] = True
+                item["awaiting_30"] = not done
+                updates[key] = {**dict.fromkeys(("r5", "r15", "r30")), **item}
+            with self._lock:
+                if done:
+                    self._pending.pop(key, None)
+                elif key in self._pending:
+                    self._pending[key] = item
+        if updates:
+            with self._lock:
+                for old in self._records:
+                    key = (old.get("ts_ms"), old.get("symbol"), old.get("kind"))
+                    if key in updates:
+                        old.update(updates.pop(key))
+                self._records.extend(updates.values())
+                self._flush_locked()
 
-    def _flush_locked(self, prune: bool) -> None:
-        """(调用方持锁) 重写结果文件 (量小, 2k 行以内); prune 时合并旧文件并裁剪。"""
+    def _flush_locked(self) -> None:
+        """内存已有有界全量记录，覆盖旧标签以免重复计入同一信号。"""
         try:
-            old_lines: list[str] = []
-            if prune:
-                try:
-                    old_lines = [
-                        ln for ln in self._path.read_text(encoding="utf-8").splitlines()
-                        if ln.strip()
-                    ][-self.MAX_RECORDS:]
-                except OSError:
-                    old_lines = []
-            existing_keys = set()
-            merged: list[str] = []
-            for ln in old_lines:
-                try:
-                    r = json.loads(ln)
-                except json.JSONDecodeError:
-                    continue
-                existing_keys.add((r.get("ts_ms"), r.get("symbol"), r.get("kind")))
-                merged.append(ln)
-            for rec in self._records:
-                key = (rec.get("ts_ms"), rec.get("symbol"), rec.get("kind"))
-                if key in existing_keys:
-                    continue
-                merged.append(json.dumps(rec, ensure_ascii=False))
-            tmp = self._path.with_suffix(self._path.suffix + ".tmp")
-            tmp.write_text("\n".join(merged[-self.MAX_RECORDS:]) + "\n", encoding="utf-8")
+            tmp = self._path.with_suffix(".jsonl.tmp")
+            tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in self._records),
+                           encoding="utf-8")
             os.replace(tmp, self._path)
         except OSError as e:
             logger.warning("t_signal_outcomes.jsonl flush failed: %s", e)
@@ -2299,24 +2303,27 @@ class OutcomeTracker:
         for rec in records:
             if int(rec.get("ts_ms") or 0) < cutoff:
                 continue
-            if rec.get("hit") is None:
+            if rec.get("hit") is None or rec.get("source") == "mock":
                 continue
             key = (str(rec.get("symbol")), str(rec.get("kind")))
             e = agg.setdefault(key, {
                 "symbol": key[0], "kind": key[1], "kind_label": KIND_LABELS.get(key[1], key[1]),
-                "n": 0, "wins": 0, "r15_sum": 0.0, "r15_n": 0,
+                "n": 0, "wins": 0, "r15_sum": 0.0, "r15_n": 0, "direction_sum": 0.0,
             })
             e["n"] += 1
             e["wins"] += 1 if rec["hit"] else 0
             if rec.get("r15") is not None:
                 e["r15_sum"] += float(rec["r15"])
+                e["direction_sum"] += float(rec["r15"]) * (-1 if rec.get("side") == "sell" else 1)
                 e["r15_n"] += 1
         out: list[dict[str, Any]] = []
         for e in agg.values():
             e["hit_rate"] = round(e["wins"] / e["n"], 3) if e["n"] else None
             e["avg_r15"] = round(e["r15_sum"] / e["r15_n"], 3) if e["r15_n"] else None
+            total = e.pop("direction_sum")
+            e["avg_direction_r15"] = round(total / e["r15_n"], 3) if e["r15_n"] else None
             e["damped"] = bool(
-                e["n"] >= 8 and e["hit_rate"] is not None and e["hit_rate"] < 0.35
+                e["kind"] not in vw.KINDS and e["n"] >= 8 and e["hit_rate"] is not None and e["hit_rate"] < 0.35
             )
             del e["r15_sum"], e["r15_n"]
             out.append(e)
@@ -2325,6 +2332,8 @@ class OutcomeTracker:
 
     def weight(self, symbol: str, kind: str, min_n: int = 8) -> float:
         """自适应打分权重: 胜率过低降权 (噪音策略静默化), 过高小幅加权。"""
+        if kind in vw.KINDS:
+            return 1.0  # 新策略只统计，不按短期命中率调整触发分数
         for st in self.stats(days=10):
             if st["symbol"] == symbol and st["kind"] == kind and st["n"] >= min_n:
                 if st["hit_rate"] is not None and st["hit_rate"] < 0.35:
@@ -2453,14 +2462,6 @@ class PositionTStore:
             raise ValueError("symbol 不能为空")
         if not is_supported_symbol(sym):
             raise ValueError(f"不支持的市场或格式: {sym} (本模块仅支持 A 股 / 港股 / 美股)")
-        if is_hk_stock(sym):
-            # 统一行情通道（free_realtime provider）暂无港股源，.HK 标的会一直
-            # 停在 data_status=failed；这里显式告警而非静默失败。
-            logger.warning(
-                "t-signal: %s 为港股，统一行情通道暂不支持港股行情，"
-                "该标的将无法产生信号（评估逻辑保留，待接入港股源后生效）",
-                sym,
-            )
         with self._lock:
             for e in self._entries:
                 if e.symbol == sym:
@@ -2669,7 +2670,7 @@ class IntradayKlineStore:
       - 不依赖项目 TickFlow 分钟 K (kline_minute parquet); 用户用免费行情时也能用。
       - 数据点由统一行情驱动链路写入 (on_realtime_df / _tick)；同一分钟合并
         为一根 OHLC bar (行情 volume 是全日累计量, 分钟量 = 相邻累计量差分)。
-      - 仅保留当日数据: 凌晨 0 点清空 (进程持续运行也能跨日); 进程重启后清空。
+      - 仅保留当日数据: 逐标的按交易日清空 (进程持续运行也能跨日); 进程重启后清空。
       - 可选跨日持久化 (data_dir 注入时启用): 每标的一天一个 JSONL
         (user_data/t_minute_bars/<symbol>.jsonl), 保留最近 8 个交易日,
         供真量比的「过去 5 日同时段分钟均量」查询; mock 虚拟行情不落盘。
@@ -2681,7 +2682,7 @@ class IntradayKlineStore:
     def __init__(self, data_dir: Path | None = None) -> None:
         self._lock = threading.Lock()
         self._bars: dict[str, deque[dict[str, Any]]] = {}
-        self._current_date = ""
+        self._dates: dict[str, str] = {}
         # 分钟量差分依赖上一笔累计量
         self._last_cum: dict[str, float] = {}
         # 持久化 (data_dir=None 时禁用, 兼容旧构造)
@@ -2711,15 +2712,14 @@ class IntradayKlineStore:
         # 交易日按行情 ts_ms 判定 (而非挂钟): mock 回放历史日期时与真实
         # 当日 bar 隔离, 不会把 21 号的内存 bar 混进 18 号回放的指标窗口
         try:
-            bar_day = datetime.fromtimestamp(int(ts_ms) / 1000).strftime("%Y-%m-%d")
+            bar_day = str(trade_date_of_ms(ts_ms, symbol))
         except (OSError, OverflowError, ValueError):
             bar_day = datetime.now().strftime("%Y-%m-%d")
         with self._lock:
-            if bar_day != self._current_date:
-                # 跨日: 清空, 重新开始
-                self._bars.clear()
-                self._last_cum.clear()
-                self._current_date = bar_day
+            if bar_day != self._dates.get(symbol):
+                self._bars.pop(symbol, None)
+                self._last_cum.pop(symbol, None)
+                self._dates[symbol] = bar_day
             dq = self._bars.setdefault(symbol, deque(maxlen=self.MAX_POINTS))
             minute = ts_ms // 60_000
             bar = dq[-1] if dq else None
@@ -2799,7 +2799,7 @@ class IntradayKlineStore:
             return None
         with self._lock:
             history = self._load_persist_locked(symbol)
-            cutoff = before_date or self._current_date
+            cutoff = before_date or self._dates.get(symbol)
             days_sorted = sorted(
                 d for d in history
                 if d and history[d] and (not cutoff or d < cutoff)
@@ -2819,9 +2819,9 @@ class IntradayKlineStore:
     def _persist_bar_locked(self, symbol: str, bar: dict[str, Any]) -> None:
         """(调用方持锁) 今日 bar 写入缓存并全量重写当日文件 (量小: ≤240 行/天)。"""
         assert self._persist_dir is not None
-        day = self._current_date
+        day = self._dates[symbol]
         try:
-            dt = datetime.fromtimestamp(int(bar["ts_ms"]) / 1000)
+            dt = vw.local(symbol, int(bar["ts_ms"]))
             minute_of_day = dt.hour * 60 + dt.minute
         except (OSError, OverflowError, ValueError):
             return
@@ -2866,7 +2866,7 @@ class IntradayKlineStore:
                 continue
             try:
                 ts = int(rec.get("ts_ms") or 0)
-                dt = datetime.fromtimestamp(ts / 1000)
+                dt = vw.local(symbol, ts)
                 minute = dt.hour * 60 + dt.minute
             except (OSError, OverflowError, ValueError):
                 continue
@@ -3005,7 +3005,10 @@ class _TSignalRuntime:
         if not isinstance(state, dict):
             return False
         day = str(state.get("day") or "")
-        if not day or day != datetime.now().strftime("%Y-%m-%d"):
+        symbols = state.get("last_symbol_fire") or {}
+        if not isinstance(symbols, dict) or not day:
+            return False
+        if not any(day == str(current_trade_date(str(sym))) for sym in symbols or [""]):
             return False
 
         def _dec(items: Any) -> dict[Any, Any]:
@@ -3405,7 +3408,7 @@ class TSignalPoller:
         for sym, raw in quotes.items():
             now_price = _safe_float(raw.get("now"))
             volume = _safe_float(raw.get("volume"))
-            if now_price is not None and not runtime.evaluator._is_premarket(now_ms):
+            if now_price is not None and not runtime.evaluator._is_premarket(now_ms, sym):
                 runtime.intraday.append(sym, now_ms, now_price, volume, persist=(source == "real"))
 
         # mock 链路跳过语境修正层 (regime/时段/买卖流为真实微观结构设计,
@@ -3456,7 +3459,6 @@ class TSignalPoller:
         # mock 回放加速时虚拟时间跳跃很快; 冷却/间隔/预算必须用传入的
         # 行情时间戳, 否则挂钟只走了几秒, 后续信号会被 90s/180s 冷却吞掉。
         ref_ms = int(now_ms) if now_ms is not None else int(time.time() * 1000)
-        day = datetime.fromtimestamp(ref_ms / 1000).strftime("%Y-%m-%d")
         scfg_cache: dict[str, dict[str, Any]] = {}
 
         def scfg_for(sym: str) -> dict[str, Any]:
@@ -3528,10 +3530,11 @@ class TSignalPoller:
         active_keys = set(gate.snapshot()["active"].keys())
         # 预算计数带日期前缀, 顺手清理过期日, 避免长期运行内存缓慢增长
         for bkey in list(symbol_day_budget):
-            if not bkey.startswith(day):
+            if not bkey.startswith(str(trade_date_of_ms(ref_ms, bkey.partition("|")[2]))):
                 symbol_day_budget.pop(bkey, None)
         gated: list[TSignal] = []
         for s in aggregated:
+            day = str(trade_date_of_ms(ref_ms, s.symbol))
             scfg = scfg_for(s.symbol)
             min_interval = max(0, int(scfg.get("min_symbol_interval_sec") or 0))
             budget = int(scfg.get("max_daily_signals_per_symbol") or 0)
@@ -3544,7 +3547,7 @@ class TSignalPoller:
                 and last_sig.side in ("buy", "sell")
                 and last_sig.ts_ms < s.ts_ms
                 and last_sig.price > 0
-                and self._day_str(last_sig.ts_ms) == day
+                and str(trade_date_of_ms(last_sig.ts_ms, s.symbol)) == day
             ):
                 move_pct = (s.price - last_sig.price) / last_sig.price * 100.0
                 if last_sig.side != s.side:
@@ -3583,6 +3586,7 @@ class TSignalPoller:
         snapshot = gate.snapshot()
         self._pending_rollback = (runtime, snapshot, 0)
         for s in gated:
+            day = str(trade_date_of_ms(ref_ms, s.symbol))
             scfg = scfg_for(s.symbol)
             cooldown = int(scfg.get("cooldown_seconds", 60))
             threshold = float(scfg.get("price_change_pct_threshold") or 0.0)
@@ -3606,7 +3610,8 @@ class TSignalPoller:
                 if source == "real":
                     self._persist_real_runtime_state()
                 self._store.append(s)
-                self._outcomes.track(s.to_dict())
+                if source == "real":
+                    self._outcomes.track(s.to_dict())
         # 本轮未出现的 (symbol, kind, side) 视为条件解除 → 静默复位
         gate.sweep(seen)
         if source == "real":
@@ -3634,13 +3639,6 @@ class TSignalPoller:
                     min(SWING_MIN_PCT_CAP, SWING_ATR_MULT * atr_pct),
                 )
         return SWING_FALLBACK_PCT
-
-    @staticmethod
-    def _day_str(ts_ms: int) -> str:
-        try:
-            return datetime.fromtimestamp(ts_ms / 1000).strftime("%Y-%m-%d")
-        except (OSError, OverflowError, ValueError):
-            return ""
 
     @staticmethod
     def _pushworthy(s: TSignal) -> bool:
@@ -3682,7 +3680,7 @@ class TSignalPoller:
             if runtime.last_symbol_fire.get(s.symbol) is not None:
                 runtime.last_symbol_fire.pop(s.symbol, None)
             # 回滚日期与放行时同一口径 (虚拟时间交易的预算 key 不能按挂钟回滚)
-            day = datetime.fromtimestamp(s.ts_ms / 1000).strftime("%Y-%m-%d")
+            day = str(trade_date_of_ms(s.ts_ms, s.symbol))
             bkey = f"{day}|{s.symbol}"
             if bkey in runtime.symbol_day_budget:
                 runtime.symbol_day_budget[bkey] -= 1
@@ -3975,6 +3973,19 @@ def get_position_daily_regime(symbol: str) -> dict[str, Any]:
     except ValueError:
         as_of = datetime.now().date()
     return daily_regime_for_symbol(sym, as_of, repo=_get_repo_from_app())
+
+
+@router.post("/positions/{symbol}/vwap-replay")
+def replay_position(symbol: str, payload: Replay) -> dict[str, Any]:
+    from app.services.free_realtime.scheduler import FreeRealtimeScheduler
+
+    sym = symbol.strip().upper()
+    if not re.fullmatch(r"(?:[0-9]{6}\.(?:SH|SZ|BJ)|[0-9]{5}\.HK|[A-Z][A-Z0-9.-]{0,14}\.US)", sym):
+        raise HTTPException(status_code=400, detail="无效的回测标的")
+    try:
+        return replay(FreeRealtimeScheduler.get_instance().store(), sym, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/positions/{symbol}/intraday")

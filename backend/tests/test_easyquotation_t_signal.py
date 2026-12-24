@@ -839,7 +839,9 @@ class TestFastAPIRoutes:
 class TestMissingDependency:
     def test_module_loads_and_routes_register(self, monkeypatch, tmp_data_dir):
         """easyquotation 依赖移除后, 模块仍能正常 import 且路由可注册。"""
-        # 重新 import 模块
+        # 同时恢复父包属性，避免后续清理测试与生产单例引用不同模块。
+        import app.custom
+        monkeypatch.delattr(app.custom, "easyquotation_t_signal", raising=False)
         if "app.custom.easyquotation_t_signal" in sys.modules:
             monkeypatch.delitem(sys.modules, "app.custom.easyquotation_t_signal")
         # 路由仍可注册

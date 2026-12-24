@@ -3466,7 +3466,7 @@ export const api = {  health: () => request<{ status: string; version: string; m
           | 'price_change'
           | 'volume_surge'
           | 'big_order_imbalance'
-          | 'vwap_revert'
+          | 'vwap_z' | 'vwap_pullback' | 'vwap_revert'
           | 'rsi_extreme'
           | 'range_break'
           | 'grid'
@@ -3520,12 +3520,13 @@ export const api = {  health: () => request<{ status: string; version: string; m
       days: number
       items: Array<{
         symbol: string
-        kind: 'price_change' | 'volume_surge' | 'big_order_imbalance' | 'vwap_revert' | 'rsi_extreme' | 'range_break'
+        kind: 'price_change' | 'volume_surge' | 'big_order_imbalance' | 'vwap_z' | 'vwap_pullback' | 'vwap_revert' | 'rsi_extreme' | 'range_break'
         kind_label: string
         n: number
         wins: number
         hit_rate: number | null
         avg_r15: number | null
+        avg_direction_r15?: number | null
         damped: boolean
       }>
       count: number
@@ -3625,6 +3626,24 @@ export const api = {  health: () => request<{ status: string; version: string; m
     }>('/api/custom/t-signal/grid-presets', {
       method: 'PUT', body: JSON.stringify(payload),
     }),
+  tSignalVwapReplay: (symbol: string, payload: {
+    strategy: string; asset: string; qty: number; inventory: number; hold: number
+    days: number; end?: string; slippage: number; lot: number; all_in: boolean; etf_limit: number
+  }) => request<{
+    symbol: string; currency: string; count: number; net: number; fees: number
+    wins: number; drawdown: number; expected: number | null
+    days: Array<{
+      date: string; bars: number; signals: number; blocked: number
+      unresolved: { time: string; side: string; price: number } | null
+      trades: Array<{
+        kind: 'vwap_z' | 'vwap_pullback'; side: string; signal: string
+        entry_time: string; exit_time: string; entry: number; exit: number
+        fees: number; net: number; pct: number
+      }>
+    }>
+  }>(`/api/custom/t-signal/positions/${encodeURIComponent(symbol)}/vwap-replay`, {
+    method: 'POST', body: JSON.stringify(payload),
+  }),
   tSignalIntraday: (symbol: string) =>
     request<{ symbol: string; bars: Array<{ ts_ms: number; price: number; volume: number | null }>; count: number }>(
       `/api/custom/t-signal/positions/${symbol}/intraday`,

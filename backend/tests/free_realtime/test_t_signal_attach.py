@@ -9,9 +9,18 @@ import time
 from datetime import date
 
 import polars as pl
+import pytest
 
 from app.custom import easyquotation_t_signal as ts_mod
 from app.data_providers.free_realtime.schemas import FREE_REALTIME_SCHEMA
+
+
+@pytest.fixture(autouse=True)
+def isolated_poller(tmp_path, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(ts_mod, "POLLER", ts_mod.TSignalPoller())
 
 
 def _row(symbol="600000.SH", last_price=10.0, ts_ms=None):

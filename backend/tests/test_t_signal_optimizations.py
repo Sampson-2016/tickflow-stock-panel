@@ -470,9 +470,9 @@ class TestOutcomeTracker:
     def test_settle_marks_hit_for_buy(self, fresh_module, tmp_data_dir):
         mod = fresh_module
         tracker = mod.OutcomeTracker(tmp_data_dir)
-        base = int(datetime.now().timestamp() * 1000) - 3600_000
+        base = int(datetime.now(mod.CN_TZ).replace(hour=11, minute=0).timestamp() * 1000) - 3600_000
         tracker.track(_sig(mod, kind="vwap_revert", side="buy", ts_ms=base, price=10.0).to_dict())
-        store = self._bars_at(mod, base, 16, 10.1)  # +16 分钟价 10.1 → +1%
+        store = self._bars_at(mod, base, 15, 10.1)  # +15 分钟价 10.1 → +1%
         tracker.settle(store, now_ms=base + 17 * 60_000)
         stats = tracker.stats(days=5)
         assert len(stats) == 1
@@ -487,9 +487,9 @@ class TestOutcomeTracker:
         """卖出信号 +15 分钟价格上涨 → miss。"""
         mod = fresh_module
         tracker = mod.OutcomeTracker(tmp_data_dir)
-        base = int(datetime.now().timestamp() * 1000) - 3600_000
+        base = int(datetime.now(mod.CN_TZ).replace(hour=11, minute=0).timestamp() * 1000) - 3600_000
         tracker.track(_sig(mod, kind="price_change", side="sell", ts_ms=base, price=10.0).to_dict())
-        store = self._bars_at(mod, base, 16, 10.05)
+        store = self._bars_at(mod, base, 15, 10.05)
         tracker.settle(store, now_ms=base + 17 * 60_000)
         st = tracker.stats(days=5)[0]
         assert st["n"] == 1 and st["wins"] == 0
@@ -498,16 +498,16 @@ class TestOutcomeTracker:
         """无方向信号 (量比) 不参与胜率。"""
         mod = fresh_module
         tracker = mod.OutcomeTracker(tmp_data_dir)
-        base = int(datetime.now().timestamp() * 1000) - 3600_000
+        base = int(datetime.now(mod.CN_TZ).replace(hour=11, minute=0).timestamp() * 1000) - 3600_000
         tracker.track(_sig(mod, kind="volume_surge", side="", ts_ms=base).to_dict())
-        store = self._bars_at(mod, base, 16, 10.5)
+        store = self._bars_at(mod, base, 15, 10.5)
         tracker.settle(store, now_ms=base + 17 * 60_000)
         assert tracker.stats(days=5) == []
 
     def test_pending_not_settled_before_15min(self, fresh_module, tmp_data_dir):
         mod = fresh_module
         tracker = mod.OutcomeTracker(tmp_data_dir)
-        base = int(datetime.now().timestamp() * 1000)
+        base = int(datetime.now(mod.CN_TZ).replace(hour=11, minute=0).timestamp() * 1000)
         tracker.track(_sig(mod, side="buy", ts_ms=base).to_dict())
         store = self._bars_at(mod, base, 5, 10.2)  # 只有 +5 分钟 bar
         tracker.settle(store, now_ms=base + 6 * 60_000)
@@ -517,11 +517,11 @@ class TestOutcomeTracker:
         """8 次全 miss → weight 0.3 (自动降权); 重启后仍生效 (持久化)。"""
         mod = fresh_module
         tracker = mod.OutcomeTracker(tmp_data_dir)
-        now = datetime.now()
+        now = datetime.now(mod.CN_TZ).replace(hour=11, minute=0)
         for i in range(8):
-            ts = int((now - timedelta(minutes=60 * (i + 1))).timestamp() * 1000)
+            ts = int((now - timedelta(minutes=5 * (i + 1))).timestamp() * 1000)
             tracker.track(_sig(mod, kind="vwap_revert", side="buy", ts_ms=ts).to_dict())
-            store = self._bars_at(mod, ts, 16, 9.9)  # 下跌 → buy 全 miss
+            store = self._bars_at(mod, ts, 15, 9.9)  # 下跌 → buy 全 miss
             tracker.settle(store, now_ms=ts + 17 * 60_000)
         assert tracker.weight("600519.SH", "vwap_revert") == 0.3
         # 持久化: 重建 tracker 后权重仍在
@@ -533,11 +533,11 @@ class TestOutcomeTracker:
     def test_high_hit_rate_boosts_weight(self, fresh_module, tmp_data_dir):
         mod = fresh_module
         tracker = mod.OutcomeTracker(tmp_data_dir)
-        now = datetime.now()
+        now = datetime.now(mod.CN_TZ).replace(hour=11, minute=0)
         for i in range(8):
-            ts = int((now - timedelta(minutes=60 * (i + 1))).timestamp() * 1000)
+            ts = int((now - timedelta(minutes=5 * (i + 1))).timestamp() * 1000)
             tracker.track(_sig(mod, kind="range_break", side="buy", ts_ms=ts).to_dict())
-            store = self._bars_at(mod, ts, 16, 10.5)  # 上涨 → buy 全 hit
+            store = self._bars_at(mod, ts, 15, 10.5)  # 上涨 → buy 全 hit
             tracker.settle(store, now_ms=ts + 17 * 60_000)
         assert tracker.weight("600519.SH", "range_break") == pytest.approx(1.15)
 

@@ -26,7 +26,7 @@ def client(app):
 
 
 @pytest.fixture(autouse=True)
-def _reset_test_state():
+def _reset_test_state(tmp_path, monkeypatch):
     """每个用例独立重置测试页全局状态。"""
     saved = dict(free_realtime_ext._test_state)
     free_realtime_ext._test_state["mock_running"] = False
@@ -34,12 +34,15 @@ def _reset_test_state():
     free_realtime_ext._test_state["tick_count"] = 0
     free_realtime_ext._test_state["mock_thread"] = None
     free_realtime_ext._test_state["real_thread"] = None
-    # 清理单例 store 中可能的 mock 残留
-    try:
-        from app.services.free_realtime.scheduler import FreeRealtimeScheduler
-        FreeRealtimeScheduler.get_instance().store().clear_kind("mock")
-    except Exception:
-        pass
+    from app.config import settings
+    from app.services.free_realtime.scheduler import FreeRealtimeScheduler
+    from app.services.free_realtime.store import RealtimeStore
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(FreeRealtimeScheduler.get_instance(), "_store", RealtimeStore(tmp_path))
+    from app.custom import easyquotation_t_signal
+
+    monkeypatch.setattr(easyquotation_t_signal, "POLLER", easyquotation_t_signal.TSignalPoller())
     yield
     free_realtime_ext._test_state.clear()
     free_realtime_ext._test_state.update(saved)

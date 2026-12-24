@@ -49,6 +49,7 @@ import {
   useMockSwitchHidden,
 } from '@/custom/free_realtime/hooks'
 import { AddPositionDialog } from './AddPositionDialog'
+import { ReplayDialog } from './ReplayDialog'
 import { CostHintDialog } from './CostHintDialog'
 import { MultiStockGrid, type GridPreset } from './MultiStockGrid'
 import { KospiStrip } from './KospiStrip'
@@ -271,10 +272,12 @@ const STRATEGY_OPTIONS: Array<{ key: string; label: string; desc: string }> = [
   { key: 'price_change', label: '涨跌幅阈值', desc: '现价相对昨收波动超阈值' },
   { key: 'volume_surge', label: '量比异动', desc: '即时成交额相对近期窗口放量' },
   { key: 'big_order_imbalance', label: '买卖盘失衡', desc: '买一/卖一挂单量失衡' },
+  { key: 'vwap_z', label: 'VWAP标准化回归', desc: '震荡市偏离超过 2σ 后收回，结合量比确认' },
+  { key: 'vwap_pullback', label: 'VWAP顺势回踩', desc: '趋势市缩量回踩均价后放量恢复方向' },
   { key: 'vwap_revert', label: 'VWAP均价回归', desc: '现价偏离当日均价过大，回归倾向做T' },
   { key: 'rsi_extreme', label: 'RSI极值反转', desc: '短周期RSI超买/超卖反转倾向' },
   { key: 'range_break', label: '分时区间突破', desc: '突破/跌破近期分时区间沿，顺势做T' },
-  { key: 'grid', label: '日内网格', desc: '以昨收为中枢，每偏离一档高抛/低吸' },
+  { key: 'grid', label: '日内网格', desc: '以当日均价为中枢，缺失时用昨收，每偏离一档高抛/低吸' },
   { key: 'boll_revert', label: '布林带回归', desc: '触及1分钟布林外轨，短线均值回归' },
   { key: 'opening_range_break', label: '开盘区间突破', desc: '突破/跌破9:30-10:00高低点区间' },
   { key: 'day_extreme', label: '日内高低点', desc: '逼近当日振幅上下沿，高抛低吸' },
@@ -885,6 +888,7 @@ export function PositionTPage() {
     setSearchParams(next, { replace: true })
   }
   const [addOpen, setAddOpen] = useState(false)
+  const [replayOpen, setReplayOpen] = useState(false)
   const [costOpen, setCostOpen] = useState(false)
   // 单票配置弹窗目标标的 (null = 关闭)
   const [configSymbol, setConfigSymbol] = useState<string | null>(null)
@@ -1716,6 +1720,15 @@ export function PositionTPage() {
             )}
             <button
               type="button"
+              disabled={!selectedSymbol}
+              onClick={() => setReplayOpen(true)}
+              className="h-7 px-2.5 rounded-btn border border-border bg-elevated text-[11px] text-secondary hover:text-foreground disabled:opacity-40 whitespace-nowrap"
+              title={selectedSymbol ? `回测 ${selectedSymbol} 的两套 VWAP 策略` : '请先选择标的'}
+            >
+              分时回测
+            </button>
+            <button
+              type="button"
               onClick={() => setCostOpen(true)}
               className="inline-flex items-center gap-1 h-7 px-2.5 rounded-btn border border-border bg-elevated text-[11px] text-secondary hover:text-foreground hover:bg-elevated/70"
               title="查看各市场做 T 成本并计算双边费用"
@@ -1926,7 +1939,7 @@ export function PositionTPage() {
                         .map((st) => (
                           <span
                             key={`${st.symbol}-${st.kind}`}
-                            title={`${st.symbol} · ${st.kind_label} · 近 5 天 ${st.n} 条有向信号 · 平均+15分钟收益 ${st.avg_r15 ?? '-'}%${st.damped ? ' · 已自动降权' : ''}`}
+                            title={`${st.symbol} · ${st.kind_label} · 近 5 天 ${st.n} 条有向信号 · 15 交易分钟平均方向收益（未扣费） ${st.avg_direction_r15 ?? '-'}%${st.damped ? ' · 已自动降权' : ''}`}
                             className={`shrink-0 inline-flex items-center gap-1 px-1.5 rounded text-[10px] ${
                               st.damped
                                 ? 'bg-muted/40 text-muted line-through'
@@ -2300,6 +2313,9 @@ export function PositionTPage() {
       )}
 
       <AddPositionDialog open={addOpen} onClose={() => setAddOpen(false)} />
+      {replayOpen && selectedSymbol && (
+        <ReplayDialog key={selectedSymbol} symbol={selectedSymbol} onClose={() => setReplayOpen(false)} />
+      )}
       {costOpen && <CostHintDialog onClose={() => setCostOpen(false)} />}
 
       {/* 信号配置弹层：内容与原先折叠面板一致；保存/还原后自动收起 */}

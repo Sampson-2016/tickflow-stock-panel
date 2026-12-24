@@ -2,7 +2,7 @@ import { useRef, useState } from 'react'
 import { Calculator, X } from 'lucide-react'
 import { Modal } from '@/components/Modal'
 
-type CostCurrency = 'CNY' | 'HKD'
+type CostCurrency = 'CNY' | 'HKD' | 'USD'
 
 interface CostItem {
   key: string
@@ -28,10 +28,10 @@ const COST_ITEMS: CostItem[] = [
     key: 'sz-a',
     label: '深市 A 股',
     currency: 'CNY',
-    buyRatePct: 0.01441,
-    sellRatePct: 0.06441,
+    buyRatePct: 0.01341,
+    sellRatePct: 0.06341,
     fixedRoundTrip: 0,
-    composition: '佣金0.016% · 过户0.002% · 经手0.00682% · 证管0.004% · 卖出印花0.05%',
+    composition: '佣金0.016% · 过户免收 · 经手0.00682% · 证管0.004% · 卖出印花0.05%',
   },
   {
     key: 'bse-a',
@@ -78,6 +78,11 @@ const COST_ITEMS: CostItem[] = [
     fixedRoundTrip: 1,
     composition: '佣金0.01% · 交易费0.0113% · 征费0.0054% · 会财局0.0003% · 交收费0.0084% · 系统费HK$0.5/边',
   },
+  {
+    key: 'us-stock', label: '美股', currency: 'USD',
+    buyRatePct: 0, sellRatePct: 0, fixedRoundTrip: 2,
+    composition: '按每次买卖各 1 美元估算',
+  },
 ]
 
 function breakEvenPct(buyRatePct: number, sellRatePct: number): number {
@@ -87,7 +92,7 @@ function breakEvenPct(buyRatePct: number, sellRatePct: number): number {
 }
 
 function formatMoney(value: number, currency: CostCurrency): string {
-  const prefix = currency === 'HKD' ? 'HK$' : '¥'
+  const prefix = currency === 'HKD' ? 'HK$' : currency === 'USD' ? 'US$' : '¥'
   return `${prefix}${value.toLocaleString('zh-CN', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
@@ -139,7 +144,7 @@ export function CostHintDialog({ onClose }: { onClose: () => void }) {
             className="w-full h-9 px-3 rounded-btn bg-surface border border-border text-sm text-foreground font-mono focus:outline-none focus:ring-1 focus:ring-accent"
           />
           <p className="mt-1.5 text-[11px] leading-relaxed text-muted">
-            A 股 / ETF / 可转债 / 北交所按人民币金额计算；港股通按港元金额计算。下方按买入总额给出双边费用。
+            A 股 / ETF / 可转债 / 北交所按人民币金额计算；港股通按港元、美股按美元计算。下方按买入总额给出双边费用。
           </p>
         </div>
 
@@ -154,10 +159,15 @@ export function CostHintDialog({ onClose }: { onClose: () => void }) {
             </thead>
             <tbody>
               {COST_ITEMS.map((item) => {
-                const be = breakEvenPct(item.buyRatePct, item.sellRatePct)
+                const stampRounding = item.key === 'hk-stock' && amountValid
+                  ? (Math.ceil(parsedAmount / 1000) - parsedAmount / 1000) * 2 : 0
+                const fixed = item.fixedRoundTrip + stampRounding
+                const be = fixed && !amountValid ? null : breakEvenPct(
+                  item.buyRatePct + (amountValid ? fixed / parsedAmount * 100 : 0), item.sellRatePct,
+                )
                 const roundTripPct = item.buyRatePct + item.sellRatePct
                 const amountCost = amountValid
-                  ? (parsedAmount * roundTripPct) / 100 + item.fixedRoundTrip
+                  ? (parsedAmount * roundTripPct) / 100 + fixed
                   : null
                 return (
                   <tr key={item.key} className="border-t border-border/70 align-top">
@@ -168,7 +178,7 @@ export function CostHintDialog({ onClose }: { onClose: () => void }) {
                       </div>
                       <div className="mt-0.5 text-[10px] leading-relaxed text-muted">{item.composition}</div>
                     </td>
-                    <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{be.toFixed(3)}%</td>
+                    <td className="px-3 py-2 text-right font-mono whitespace-nowrap">{be == null ? '—' : be.toFixed(3) + '%'}</td>
                     <td className="px-3 py-2 text-right whitespace-nowrap">
                       {amountCost == null ? (
                         <span className="text-muted">—</span>
@@ -186,7 +196,7 @@ export function CostHintDialog({ onClose }: { onClose: () => void }) {
         </div>
 
         <ul className="space-y-1 text-[11px] leading-relaxed text-muted">
-          <li>· 保本涨幅按比例费用计算；双边成本 = 买入总额 × 双边费率 + 港股通固定系统使用费。</li>
+          <li>· 按等额买卖估算，含固定费用，港股通股票印花税按每边向上取整估算。</li>
           <li>· 港股通另含双边各 0.5 港元交易系统使用费，未含人民币结算换汇点差。</li>
           <li>· 佣金按免最低费率计算；若券商佣金已包含规费，请以实际交割单为准。</li>
         </ul>

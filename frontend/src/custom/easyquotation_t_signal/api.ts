@@ -32,6 +32,7 @@ export const tSignalApi = {
   setPositionEnabled: api.tSignalSetPositionEnabled,
   getGridPresets: api.tSignalGetGridPresets,
   putGridPresets: api.tSignalPutGridPresets,
+  replay: api.tSignalVwapReplay,
   intraday: api.tSignalIntraday,
   kospiIntraday: api.tSignalKospiIntraday,
   dailyRegime: api.tSignalDailyRegime,
@@ -42,6 +43,8 @@ export const T_SIGNAL_KIND_LABELS: Record<TSignalKind, string> = {
   price_change: '涨跌幅阈值',
   volume_surge: '量比异动',
   big_order_imbalance: '买卖盘失衡',
+  vwap_z: 'VWAP标准化回归',
+  vwap_pullback: 'VWAP顺势回踩',
   vwap_revert: 'VWAP均价回归',
   rsi_extreme: 'RSI极值反转',
   range_break: '分时区间突破',
@@ -75,6 +78,8 @@ export const T_SIGNAL_VISUAL: Record<TSignalKind, SignalVisual> = {
     bgColor: 'bg-accent/10',
     hint: 'info',             // 实际方向 (买/卖) 在 detail 文案里, 这里仅做视觉
   },
+  vwap_z: { color: 'text-purple-500', bgColor: 'bg-purple-500/10', hint: 'info' },
+  vwap_pullback: { color: 'text-cyan-500', bgColor: 'bg-cyan-500/10', hint: 'info' },
   vwap_revert: {
     color: 'text-purple-500', // 均价回归紫
     bgColor: 'bg-purple-500/10',
