@@ -846,6 +846,15 @@ export function PositionTPage() {
   ))
   // 配置区折叠状态：默认折叠，让列表+详情占主屏
   const [configCollapsed, setConfigCollapsed] = useState(true)
+  // 分时专注模式：做 T 更关注分时，默认只显示分时图（占满右栏）；
+  // 打开开关后恢复「左日K + 右分时」并排。偏好持久化到 localStorage。
+  const [showDailyK, setShowDailyK] = useState(() => {
+    try {
+      return localStorage.getItem('positionT.showDailyK') === '1'
+    } catch {
+      return false
+    }
+  })
   // 数据源视图：real 真实行情 / mock 测试页虚拟行情
   // 用 sessionStorage 持久化：刷新页面后保持在原视图（同一标签页内有效）
   const [dataSource, setDataSource] = useState<'real' | 'mock'>(() => {
@@ -943,11 +952,21 @@ export function PositionTPage() {
   // 日期过滤完全由服务端 ?today=1 负责：mock 回放历史日期时服务端按
   // 回放交易日过滤，前端不能再按浏览器真实今天二次过滤（否则 18 号回放信号全被丢弃）。
   const todaySignals = useMemo(() => signalsQ.data?.items ?? [], [signalsQ.data])
+  // 分时图 B/S 标记单独取最近信号（不带 today=1）：美股全览轴展示最近多个交易日、
+  // 单时段展示「最近一段」，需要包含上一交易日的信号；具体落在哪一天由
+  // EChartsIntraday 按图表当前展示的交易日过滤，不会把昨日点位画到今天。
+  const chartSignalsQ = useQuery({
+    queryKey: [...signalsKey(activeSource), 'chart-marks', selectedSymbol],
+    queryFn: () => tSignalApi.recent(300, selectedSymbol, false, activeSource),
+    enabled: !!selectedSymbol,
+    refetchInterval: intradayRefetchMs || 8000,
+  })
+  const chartSignals = chartSignalsQ.data?.items ?? todaySignals
   // 选中标的的 B/S 标记（有方向的信号才上图标；价格取信号触发时点的现价）
   const tradeMarks = useMemo(
     () =>
       selectedSymbol
-        ? todaySignals
+        ? chartSignals
             .filter((s) => s.symbol === selectedSymbol && s.price > 0)
             .map((s) => ({
               ts_ms: s.ts_ms,
@@ -963,7 +982,7 @@ export function PositionTPage() {
                 && detailSignal.price === s.price,
             }))
         : undefined,
-    [todaySignals, selectedSymbol, detailSignal],
+    [chartSignals, selectedSymbol, detailSignal],
   )
   const detailSideMeta = detailSignal ? signalSideMeta(detailSignal.side) : null
   const status = statusQ.data
@@ -1451,12 +1470,49 @@ export function PositionTPage() {
                   'min-w-0 min-h-0 flex-col gap-2 overflow-hidden',
                   mobilePane === 'list' ? 'hidden lg:flex' : 'flex',
                 )}>
-                  <DailyRegimeBanner
-                    data={dailyRegimeQ.data}
-                    loading={dailyRegimeQ.isLoading}
-                    error={dailyRegimeQ.isError}
-                  />
-                  <div className="min-w-0 min-h-0 flex-1 overflow-y-auto">
+                  <div className="flex items-start gap-2 shrink-0">
+                    <div className="flex-1 min-w-0">
+                      <DailyRegimeBanner
+                        data={dailyRegimeQ.data}
+                        loading={dailyRegimeQ.isLoading}
+                        error={dailyRegimeQ.isError}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={showDailyK}
+                      onClick={() => {
+                        setShowDailyK((v) => {
+                          const next = !v
+                          try {
+                            localStorage.setItem('positionT.showDailyK', next ? '1' : '0')
+                          } catch {
+                            // ignore
+                          }
+                          return next
+                        })
+                      }}
+                      className="shrink-0 inline-flex items-center gap-1.5 rounded-btn border border-border bg-surface px-2 py-1 text-[11px] text-secondary hover:text-foreground hover:bg-elevated transition-colors"
+                      title={showDailyK
+                        ? '当前：左日K + 右分时（点击切换为仅分时图）'
+                        : '当前：仅分时图（点击恢复左日K + 右分时）'}
+                    >
+                      <span>显示日K</span>
+                      <span
+                        className={`relative inline-flex h-3.5 w-6 items-center rounded-full transition-colors ${
+                          showDailyK ? 'bg-accent' : 'bg-border'
+                        }`}
+                      >
+                        <span
+                          className={`absolute h-2.5 w-2.5 rounded-full bg-white transition-all ${
+                            showDailyK ? 'left-[13px]' : 'left-[2px]'
+                          }`}
+                        />
+                      </span>
+                    </button>
+                  </div>
+                  <div className="min-w-0 min-h-0 flex-1 flex flex-col overflow-y-auto">
                     <StockPanel
                       // key=标的: 切换标的时整体重挂载。StockPanel 内部用
                       // onDataChange(子 effect) + symbol变化重置(父 effect) 组合,
@@ -1466,9 +1522,11 @@ export function PositionTPage() {
                       key={selectedSymbol}
                       symbol={selectedSymbol}
                       showIntraday
+                      intradayOnly={!showDailyK}
                       intradayKind={activeSource}
                       height={isNarrow ? 360 : 560}
-                      className="min-w-0 min-h-0 overflow-y-auto"
+                      autoHeight
+                      className="min-w-0 min-h-[420px] flex-1"
                       refetchIntervalMs={intradayRefetchMs}
                       tradeMarks={tradeMarks}
                     />

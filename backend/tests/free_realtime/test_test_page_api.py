@@ -108,7 +108,7 @@ class TestMockConfig:
     def test_invalid_start_time_rejected(self, client):
         resp = client.put(
             "/api/free-realtime/test/mock/config",
-            json={"start_time": "08:00"},
+            json={"start_time": "12:34"},
         )
         assert resp.status_code == 400
 

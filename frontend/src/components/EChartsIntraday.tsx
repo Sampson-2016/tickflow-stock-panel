@@ -20,14 +20,19 @@ import { useChartTheme, type ChartTheme } from '@/lib/theme'
 import {
   beijingMinutesOfDay,
   categoryAxis,
+  cnTradeDateOfTs,
   compressMinute,
   decompressMinute,
   etMinutesOfTs,
   etTimeLabelOfTs,
   marketOf,
+  mmddOfDate,
   tickSpec,
-  usSessionContains,
+  usBucketOfTs,
+  usRelMinuteOfTs,
   usSessionLabelOfTs,
+  usSessionOfTs,
+  usTradeDateOfTs,
   US_SESSION_TABS,
   type Market,
   type MarketSpec,
@@ -94,6 +99,8 @@ interface Props {
   /** 标的代码（决定市场交易时段轴：A股/港股午休与收盘时间不同）。
    *  缺省按 A股处理（指数页等无 symbol 场景）。 */
   symbol?: string
+  /** 标的中文名（用于 ST 识别等，可缺省） */
+  name?: string
 }
 
 const MARK_BUY = '#F04438'
@@ -235,6 +242,19 @@ function getLimitPrices(prevClose: number, priceLimit?: PriceLimitInfo): {
   return { limitUp, limitDown, upPct, downPct }
 }
 
+/** 按 A股板块规则推断涨跌停幅度（与后端 app/price_limits.py 同口径）：
+ *  创业板/科创板 20%、北交所 30%、主板 10%；主板 ST 在 2026-07-06 前为 5%。 */
+function inferCnPriceLimit(symbol?: string, name?: string, date?: string): PriceLimitInfo | undefined {
+  const sym = String(symbol ?? '').trim().toUpperCase()
+  if (!/\.(SH|SZ|BJ)$/.test(sym)) return undefined
+  const code = sym.split('.')[0]
+  let rate = 0.10
+  if (sym.endsWith('.BJ')) rate = 0.30
+  else if (/^(300|301|688|689)/.test(code)) rate = 0.20
+  else if (date && date < '2026-07-06' && /ST/i.test(name ?? '')) rate = 0.05
+  return { rate, limit_up: null, limit_down: null, source: 'rule' }
+}
+
 /**
  * tick 模式：用压缩交易分钟 value 轴 + [x, value] 二元组数据。
  *
@@ -247,6 +267,9 @@ function getLimitPrices(prevClose: number, priceLimit?: PriceLimitInfo): {
  * 且同一套轴天然支持 A股/港股不同交易时段（见 tradingSessions.ts）。
  */
 function tickRowX(row: MinuteKlineRow, spec: MarketSpec): number {
+  if (spec.useEastern && typeof row.ts_ms === 'number' && Number.isFinite(row.ts_ms)) {
+    return tickTsX(row.ts_ms, spec)
+  }
   const minute = spec.useEastern && typeof row.ts_ms === 'number'
     ? etMinutesOfTs(row.ts_ms)
     : beijingMinutesOfDay(row.datetime)
@@ -254,9 +277,60 @@ function tickRowX(row: MinuteKlineRow, spec: MarketSpec): number {
 }
 
 function tickTsX(ts: number, spec: MarketSpec): number {
-  if (spec.useEastern) return compressMinute(etMinutesOfTs(ts), spec)
+  if (spec.useEastern) {
+    // 多日连续轴（全览）：每个交易日占 1440 个压缩分钟，按交易日索引拼接
+    if (spec.usDays && spec.usDays.length > 0) {
+      const idx = spec.usDays.indexOf(usTradeDateOfTs(ts))
+      if (idx < 0) return -1e9
+      return idx * 1440 + usRelMinuteOfTs(ts)
+    }
+    return compressMinute(etMinutesOfTs(ts), spec)
+  }
   const d = new Date(ts)
   return compressMinute(d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60, spec)
+}
+
+const NICE_PCT_STEPS = [0.02, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1, 1.5, 2, 2.5, 3, 4, 5, 10, 20]
+
+/**
+ * 自适应 Y 轴范围（A股/港股/美股统一，仿富途口径）：
+ * 以昨收为 0%，取所有价格点（开高低收/均价）实际涨跌幅与 0% 基准线的 min/max，
+ * 上下留 8% 余量后把边界吸附到「漂亮」的百分比刻度步长（0.05%/0.1%/0.2%/0.25%/0.5%/1%…），
+ * 使曲线尽量占满图高、左右轴刻度数字干净；昨收 0% 线始终包含在区间内。
+ */
+function computeAdaptivePctAxis(prevClose: number, values: Array<number | null | undefined>) {
+  if (!Number.isFinite(prevClose) || prevClose <= 0) return null
+  let lo = 0
+  let hi = 0
+  let any = false
+  for (const v of values) {
+    if (v == null || !Number.isFinite(v)) continue
+    any = true
+    const p = (v - prevClose) / prevClose * 100
+    if (p < lo) lo = p
+    if (p > hi) hi = p
+  }
+  if (!any) return null
+  // 极小波动时保底 0.2% 跨度，避免几个价位的跳动被放大成巨幅波动
+  if (hi - lo < 0.2) {
+    const mid = (lo + hi) / 2
+    lo = mid - 0.1
+    hi = mid + 0.1
+  }
+  const pad = Math.max((hi - lo) * 0.08, 0.02)
+  lo -= pad
+  hi += pad
+  const rough = (hi - lo) / 4
+  const step = NICE_PCT_STEPS.find((s) => s >= rough) ?? 25
+  lo = Math.floor(lo / step + 1e-9) * step
+  hi = Math.ceil(hi / step - 1e-9) * step
+  return {
+    lo,
+    hi,
+    step,
+    priceMin: prevClose * (1 + lo / 100),
+    priceMax: prevClose * (1 + hi / 100),
+  }
 }
 
 function buildTickOption(
@@ -265,16 +339,15 @@ function buildTickOption(
   avgPrices: number[],
   lineColor: string,
   areaColor: string,
-  _yMode: YMode,
+  yMode: YMode,
   ct: ChartTheme,
   spec: MarketSpec,
-  _priceLimit?: PriceLimitInfo,
-  _showLimitLines = true,
+  priceLimit?: PriceLimitInfo,
+  showLimitLines = true,
   showAvgLine = true,
   priceLines: Props['priceLines'] = [],
   tradeMarks: IntradayTradeMark[] = [],
   priceDecimals = 2,
-  usSession: UsSessionKey = 'all',
 ): EChartsOption {
   // 每个点映射到压缩交易分钟位置（午休/非交易段折叠到段边界；美股按美东时段）
   const xs = data.map((row) => tickRowX(row, spec))
@@ -288,30 +361,55 @@ function buildTickOption(
     volPairs.push([x, data[i].volume])
   }
 
-  // Y 轴范围: 有昨收时按「日内最小涨跌幅-1% ~ 最大涨跌幅+1%」(含 0% 昨收基准线),
-  // 左价格轴与右百分比轴共用同一刻度段, 网格线严格对齐; 无昨收回退到原自适应范围
-  const pctAxis = (() => {
-    if (!prevClose || prevClose <= 0 || !Number.isFinite(prevClose) || data.length === 0) return null
-    const pcts: number[] = [0] // 0% = 昨收基准线, 保证 markLine 可见
-    for (const row of data) {
-      if (Number.isFinite(row.close)) pcts.push((row.close - prevClose) / prevClose * 100)
-    }
-    for (const a of avgPrices) {
-      if (a != null && Number.isFinite(a)) pcts.push((a - prevClose) / prevClose * 100)
-    }
-    const lo = Math.min(...pcts) - 1
-    const hi = Math.max(...pcts) + 1
-    return {
-      lo,
-      hi,
-      priceMin: prevClose * (1 + lo / 100),
-      priceMax: prevClose * (1 + hi / 100),
-    }
-  })()
+  // Y 轴范围：A股/港股/美股统一走自适应（见 computeAdaptivePctAxis），
+  // 紧贴实际波动区间、曲线占满图高；左价格轴与右百分比轴共用同一刻度段, 网格线严格对齐;
+  // 无昨收回退到原自适应范围
+  const pctAxis = data.length > 0
+    ? computeAdaptivePctAxis(prevClose ?? NaN, [
+        ...data.flatMap((row) => [row.open, row.high, row.low, row.close]),
+        ...avgPrices,
+      ])
+    : null
 
   let yMinAdj: number
   let yMaxAdj: number
-  if (pctAxis) {
+  // 涨跌停 markLine（仅在 limit 模式下显示，与 buildOption 行为一致）
+  const markLineData = buildPriceMarkLines(prevClose, priceLines, ct.crosshair, ct.text, ct.tooltipBg)
+  // 右轴百分比刻度规格：自适应模式用吸附步长；涨跌停模式按涨跌停对称
+  let axisSpec = pctAxis
+  if (showLimitLines && yMode === 'limit' && isValidPrice(prevClose) && data.length > 0) {
+    const monitoredDiff = priceLines.reduce((largest, line) => (
+      Number.isFinite(line.value) && line.value > 0
+        ? Math.max(largest, Math.abs(line.value - prevClose))
+        : largest
+    ), 0) * 1.05
+    const { limitUp, limitDown } = getLimitPrices(prevClose, priceLimit)
+    const limitDiff = Math.max(limitUp - prevClose, prevClose - limitDown, monitoredDiff)
+    yMinAdj = prevClose - limitDiff
+    yMaxAdj = prevClose + limitDiff
+    const limPct = limitDiff / prevClose * 100
+    axisSpec = {
+      lo: -limPct,
+      hi: limPct,
+      step: limPct / 2,
+      priceMin: yMinAdj,
+      priceMax: yMaxAdj,
+    }
+    markLineData.push(
+      {
+        yAxis: limitUp,
+        lineStyle: { color: 'rgba(199,64,64,0.4)', type: 'dashed', width: 1 },
+        label: { show: false },
+        symbol: 'none',
+      },
+      {
+        yAxis: limitDown,
+        lineStyle: { color: 'rgba(45,155,101,0.4)', type: 'dashed', width: 1 },
+        label: { show: false },
+        symbol: 'none',
+      },
+    )
+  } else if (pctAxis) {
     yMinAdj = pctAxis.priceMin
     yMaxAdj = pctAxis.priceMax
   } else {
@@ -326,26 +424,39 @@ function buildTickOption(
     yMaxAdj = yMax + yPad
   }
 
-  // 涨跌停 markLine（仅在 limit 模式下显示，与 buildOption 行为一致）
-  const markLineData = buildPriceMarkLines(prevClose, priceLines, ct.crosshair, ct.text, ct.tooltipBg)
-
-  // 美股全览：用极淡底色区分盘前/盘中/盘后/夜盘；单时段视图不需要分段
-  const sessionMarkArea = spec.useEastern && usSession === 'all' ? {
-    silent: true,
-    label: {
-      show: true,
-      position: 'insideTop',
-      color: ct.text,
-      fontSize: 9,
-      opacity: 0.65,
-    },
-    data: [
-      [{ xAxis: 0, name: '盘前', itemStyle: { color: 'rgba(148,163,184,0.06)' } }, { xAxis: 330 }],
-      [{ xAxis: 330, name: '盘中', itemStyle: { color: 'rgba(59,130,246,0.05)' } }, { xAxis: 720 }],
-      [{ xAxis: 720, name: '盘后', itemStyle: { color: 'rgba(148,163,184,0.06)' } }, { xAxis: 960 }],
-      [{ xAxis: 960, name: '夜盘', itemStyle: { color: 'rgba(139,92,246,0.06)' } }, { xAxis: 1440 }],
-    ],
-  } : undefined
+  // 美股全览：用极淡底色区分盘前/盘中/盘后/夜盘（多日轴每天重复一段）；单时段视图不需要分段
+  const sessionMarkArea = (() => {
+    if (!spec.useEastern) return undefined
+    if ((spec.usSession ?? 'all') !== 'all') return undefined
+    const days = spec.usDays && spec.usDays.length > 0 ? spec.usDays.length : 1
+    const blocks: Array<[number, number, string, string]> = [
+      [0, 330, '盘前', 'rgba(148,163,184,0.06)'],
+      [330, 720, '盘中', 'rgba(59,130,246,0.05)'],
+      [720, 960, '盘后', 'rgba(148,163,184,0.06)'],
+      [960, 1440, '夜盘', 'rgba(139,92,246,0.06)'],
+    ]
+    const data: any[] = []
+    for (let i = 0; i < days; i++) {
+      const base = i * 1440
+      for (const [start, end, name, color] of blocks) {
+        data.push([
+          { xAxis: base + start, name, itemStyle: { color } },
+          { xAxis: base + end },
+        ])
+      }
+    }
+    return {
+      silent: true,
+      label: {
+        show: true,
+        position: 'insideTop' as const,
+        color: ct.text,
+        fontSize: 9,
+        opacity: 0.65,
+      },
+      data,
+    }
+  })()
 
   const series: any[] = [
     {
@@ -392,6 +503,8 @@ function buildTickOption(
   })
   // T 信号 B/S 标记: ts_ms → 压缩交易分钟定位
   series.push(...tradeMarkSeries(tradeMarks, (ts) => tickTsX(ts, spec)))
+  // 当前展示区间是否真有成交量（美股盘前/夜盘免费源累计量不变 → 分钟增量全 0）
+  const hasVolume = data.some((row) => Number(row.volume) > 0)
 
   return {
     backgroundColor: 'transparent',
@@ -498,8 +611,10 @@ function buildTickOption(
         type: 'value',
         min: yMinAdj,
         max: yMaxAdj,
-        // 有昨收时左右轴各分 5 段, 网格线严格对齐
-        interval: pctAxis ? (yMaxAdj - yMinAdj) / 5 : undefined,
+        // 有昨收时按刻度步长切分（A股 4 段 / 美股按吸附后的百分比步长）, 左右轴网格线严格对齐
+        interval: axisSpec
+          ? (yMaxAdj - yMinAdj) / Math.max(1, Math.round((axisSpec.hi - axisSpec.lo) / axisSpec.step))
+          : undefined,
         splitArea: { show: false },
         axisLine: { show: false },
         axisTick: { show: false },
@@ -525,6 +640,7 @@ function buildTickOption(
         type: 'value',
         gridIndex: 1,
         splitNumber: 2,
+        max: hasVolume ? undefined : 1,
         splitArea: { show: false },
         axisLine: { show: false },
         axisTick: { show: false },
@@ -534,6 +650,7 @@ function buildTickOption(
           label: { formatter: (params: any) => formatVolumeCN(params?.value) },
         },
         axisLabel: {
+          show: hasVolume,
           color: ct.text,
           fontSize: 10,
           fontFamily: 'JetBrains Mono, monospace',
@@ -543,13 +660,13 @@ function buildTickOption(
       // 右侧百分比轴: 与左侧价格轴同范围, 刻度即涨跌幅。
       // 注意必须追加在数组末尾(yAxisIndex 2): 成交量 series 固定引用 yAxisIndex 1,
       // 插在中间会把成交量轴挤到 2 导致 xAxis/yAxis grid 不一致, setOption 抛错
-      ...(pctAxis ? [{
+      ...(axisSpec ? [{
         type: 'value' as const,
         position: 'right' as const,
         gridIndex: 0,
-        min: pctAxis.lo,
-        max: pctAxis.hi,
-        interval: (pctAxis.hi - pctAxis.lo) / 5,
+        min: axisSpec.lo,
+        max: axisSpec.hi,
+        interval: axisSpec.step,
         splitArea: { show: false },
         axisLine: { show: false },
         axisTick: { show: false },
@@ -558,7 +675,9 @@ function buildTickOption(
           label: {
             formatter: (params: any) => {
               const v = params?.value
-              return typeof v === 'number' && Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}%` : ''
+              if (typeof v !== 'number' || !Number.isFinite(v)) return ''
+              if (Math.abs(v) < axisSpec.step * 0.25) return '0.00%'
+              return `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`
             },
           },
         },
@@ -566,7 +685,10 @@ function buildTickOption(
           color: ct.text,
           fontSize: 10,
           fontFamily: 'JetBrains Mono, monospace',
-          formatter: (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`,
+          formatter: (v: number) => {
+            if (Math.abs(v) < axisSpec.step * 0.25) return '0.00%'
+            return `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`
+          },
         },
       }] : []),
     ],
@@ -579,11 +701,12 @@ function buildTickOption(
   }
 }
 
-function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgPrices: number[], lineColor: string, areaColor: string, yMode: YMode, ct: ChartTheme, priceLimit?: PriceLimitInfo, showLimitLines = true, showAvgLine = true, priceLines: Props['priceLines'] = [], times: string[] = FULL_DAY_TIMES, tickMode: boolean = false, currentPrice?: number, tradeMarks?: IntradayTradeMark[], market: Market = 'CN', priceDecimals = 2, usSession: UsSessionKey = 'all'): EChartsOption {
+function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgPrices: number[], lineColor: string, areaColor: string, yMode: YMode, ct: ChartTheme, priceLimit?: PriceLimitInfo, showLimitLines = true, showAvgLine = true, priceLines: Props['priceLines'] = [], times: string[] = FULL_DAY_TIMES, tickMode: boolean = false, currentPrice?: number, tradeMarks?: IntradayTradeMark[], market: Market = 'CN', priceDecimals = 2, spec?: MarketSpec): EChartsOption {
   if (tickMode) {
     // 从 times 推断 showCallAuction：times[0] === "09:15" 表示含集合竞价段
     const showCallAuction = times.length > 0 && times[0] === '09:15'
-    return buildTickOption(data, prevClose, avgPrices, lineColor, areaColor, yMode, ct, tickSpec(market, showCallAuction, data[0]?.ts_ms, usSession), priceLimit, showLimitLines, showAvgLine, priceLines, tradeMarks, priceDecimals, usSession)
+    const useSpec = spec ?? tickSpec(market, showCallAuction, data[0]?.ts_ms, 'all')
+    return buildTickOption(data, prevClose, avgPrices, lineColor, areaColor, yMode, ct, useSpec, priceLimit, showLimitLines, showAvgLine, priceLines, tradeMarks, priceDecimals)
   }
   // 将数据映射到全天时间轴上的正确位置
   const timeIndexMap = new Map(times.map((t, i) => [t, i]))
@@ -612,32 +735,30 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
 
   let yMin: number | undefined
   let yMax: number | undefined
-  let maxDiff = 0
+  let yInterval: number | undefined
   if (isValidPrice(prevClose) && data.length > 0) {
-    const priceArrays = showAvgLine ? [closes, highs, lows, avgData] : [closes, highs, lows]
-    for (const arr of priceArrays) {
-      for (const v of arr) {
-        if (!isValidPrice(v)) continue
-        const diff = Math.abs(v - prevClose)
-        if (diff > maxDiff) maxDiff = diff
-      }
-    }
-
-    const monitoredDiff = priceLines.reduce((largest, line) => (
-      Number.isFinite(line.value) && line.value > 0
-        ? Math.max(largest, Math.abs(line.value - prevClose))
-        : largest
-    ), 0) * 1.05
+    const priceValues: Array<number | null | undefined> = [
+      ...closes,
+      ...highs,
+      ...lows,
+      ...(showAvgLine ? avgData : []),
+    ]
 
     if (showLimitLines && yMode === 'limit') {
+      const monitoredDiff = priceLines.reduce((largest, line) => (
+        Number.isFinite(line.value) && line.value > 0
+          ? Math.max(largest, Math.abs(line.value - prevClose))
+          : largest
+      ), 0) * 1.05
       const { limitUp, limitDown } = getLimitPrices(prevClose, priceLimit)
       const limitDiffUp = limitUp - prevClose
       const limitDiffDown = prevClose - limitDown
       const limitDiff = Math.max(limitDiffUp, limitDiffDown)
       // 涨跌停模式: Y 轴按实际涨跌停价
-      maxDiff = Math.max(limitDiff, monitoredDiff)
+      const maxDiff = Math.max(limitDiff, monitoredDiff)
       yMin = prevClose - maxDiff
       yMax = prevClose + maxDiff
+      yInterval = maxDiff
       // 加 markLine 标注涨停价和跌停价 (仅虚线, 不显示文字)
       markLineData.push(
         {
@@ -654,21 +775,13 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
         },
       )
     } else {
-      // 自适应模式: Y 轴按实际涨跌幅对称, 但不超出实际涨跌停范围
-      if (showLimitLines) {
-        const { limitUp, limitDown } = getLimitPrices(prevClose, priceLimit)
-        const limitDiff = Math.max(limitUp - prevClose, prevClose - limitDown)
-        maxDiff = Math.min(maxDiff, limitDiff)
+      // 自适应模式（A股/港股/美股统一）：紧贴实际波动区间，曲线占满图高
+      const adaptive = computeAdaptivePctAxis(prevClose, priceValues)
+      if (adaptive) {
+        yMin = adaptive.priceMin
+        yMax = adaptive.priceMax
+        yInterval = prevClose * adaptive.step / 100
       }
-      if (!showLimitLines && maxDiff > 0) {
-        maxDiff *= 1.1
-      }
-      // 至少保证一个可视范围 (防止数据平时 maxDiff=0)。指数不使用涨跌停范围，最小范围要更紧，否则低波动指数会被压成横线。
-      const minDiff = showLimitLines ? prevClose * 0.01 : prevClose * 0.001
-      if (maxDiff < minDiff) maxDiff = minDiff
-      maxDiff = Math.max(maxDiff, monitoredDiff)
-      yMin = prevClose - maxDiff
-      yMax = prevClose + maxDiff
     }
   }
 
@@ -751,7 +864,7 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
         type: 'value',
         min: yMin,
         max: yMax,
-        interval: maxDiff || undefined,
+        interval: yInterval,
         splitArea: { show: false },
         axisLine: { show: false },
         axisTick: { show: false },
@@ -786,7 +899,7 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
         gridIndex: 0,
         min: yMin,
         max: yMax,
-        interval: maxDiff || undefined,
+        interval: yInterval,
         splitArea: { show: false },
         axisLine: { show: false },
         axisTick: { show: false },
@@ -879,6 +992,7 @@ export function EChartsIntraday({
   tickMode = false,
   tradeMarks,
   symbol,
+  name,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null)
   const chartRef = useRef<ECharts | null>(null)
@@ -904,25 +1018,129 @@ export function EChartsIntraday({
   const [yMode, setYMode] = useState<YMode>('adaptive')
   // 是否显示集合竞价段（9:15-9:29），默认开启，与测试页 mock 起点 09:15 对齐
   const [showCallAuction, setShowCallAuction] = useState(true)
-  const [usSession, setUsSession] = useState<UsSessionKey>('all')
+  // null = 自动：默认跟随当前美东时间所处时段（盘前/盘中/盘后/夜盘）；点击页签后固定为用户选择
+  const [usSessionChoice, setUsSessionChoice] = useState<UsSessionKey | null>(null)
   const ct = useChartTheme()
   // 市场交易时段轴: 港股 9:30-12:00/13:00-16:00, 美股按美东分时段, 其余按 A股 (含可选竞价段)
   const market = marketOf(symbol)
-  // 美股切到单个时段时只展示该时段数据；无数据就保持空图，不回退到其他时段
-  const displayData = useMemo(
-    () => (market === 'US' && usSession !== 'all'
-      ? data.filter((row) => typeof row.ts_ms === 'number' && usSessionContains(row.ts_ms, usSession))
-      : data),
-    [data, market, usSession],
+  // 涨跌停幅度：优先用后端给的 priceLimit；tick 路径没有时按板块规则推断（10%/20%/30%）
+  const effectivePriceLimit = useMemo(
+    () => priceLimit ?? (market === 'CN' ? inferCnPriceLimit(symbol, name, date) : undefined),
+    [priceLimit, market, symbol, name, date],
   )
-  const displayMarks = useMemo(
-    () => (market === 'US' && usSession !== 'all'
-      ? (tradeMarks ?? []).filter((m) => usSessionContains(m.ts_ms, usSession))
-      : tradeMarks),
-    [tradeMarks, market, usSession],
+  // 涨跌停视角只对 A股 生效（港股无涨跌停）
+  const effectiveYMode: YMode = market === 'CN' ? yMode : 'adaptive'
+
+  // 美股：数据里出现过的交易日（升序）与每个时段最近一个有数据的交易日。
+  // 全览展示最近 N 个交易日连续轴；单时段展示「最近一段」（如盘前时段刚开始时
+  // 今天还没有数据，就展示上一个交易日的盘前，而不是空图）。
+  const usMeta = useMemo(() => {
+    const dates = new Set<string>()
+    const latest: Partial<Record<Exclude<UsSessionKey, 'all'>, string>> = {}
+    if (market !== 'US') return { days: [] as string[], latest }
+    for (const row of data) {
+      if (typeof row.ts_ms !== 'number' || !Number.isFinite(row.ts_ms)) continue
+      const b = usBucketOfTs(row.ts_ms)
+      dates.add(b.tradeDate)
+      const cur = latest[b.session]
+      if (!cur || b.tradeDate > cur) latest[b.session] = b.tradeDate
+    }
+    return { days: Array.from(dates).sort(), latest }
+  }, [data, market])
+  // 美股分时默认展示当前时间对应的时段；若该时段在已加载数据里完全没有记录
+  // （如周末/休市日）则回退到全览，避免一打开就是空图
+  const autoUsSession = usSessionOfTs(Date.now())
+  const usSession: UsSessionKey = market !== 'US'
+    ? 'all'
+    : (usSessionChoice ?? (
+        data.length > 0 && !usMeta.latest[autoUsSession as Exclude<UsSessionKey, 'all'>]
+          ? 'all'
+          : autoUsSession
+      ))
+  const usDays = useMemo(
+    () => (market === 'US' && usSession === 'all' && usMeta.days.length >= 2 ? usMeta.days : undefined),
+    [market, usSession, usMeta],
   )
+  const usDaysSet = useMemo(() => new Set(usMeta.days), [usMeta])
+  const activeUsDate = market === 'US' && usSession !== 'all'
+    ? usMeta.latest[usSession as Exclude<UsSessionKey, 'all'>]
+    : undefined
+
+  // 美股切到单个时段时只展示「最近一段」该时段数据；该时段完全没有数据时保持空图
+  const displayData = useMemo(() => {
+    if (market !== 'US') return data
+    if (usSession === 'all') {
+      if (!usDays) return data
+      return data.filter((row) => typeof row.ts_ms === 'number' && Number.isFinite(row.ts_ms) && usDaysSet.has(usTradeDateOfTs(row.ts_ms)))
+    }
+    if (!activeUsDate) return []
+    return data.filter((row) => {
+      if (typeof row.ts_ms !== 'number' || !Number.isFinite(row.ts_ms)) return false
+      const b = usBucketOfTs(row.ts_ms)
+      return b.session === usSession && b.tradeDate === activeUsDate
+    })
+  }, [data, market, usSession, usDays, usDaysSet, activeUsDate])
+  const displayMarks = useMemo(() => {
+    if (market !== 'US') {
+      // A股/港股单日分时：只保留与图表日期同交易日的标记，避免历史信号
+      // 在相同钟面位置被画到今天的分时上
+      if (!date || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return tradeMarks
+      return (tradeMarks ?? []).filter((m) => Number.isFinite(m.ts_ms) && cnTradeDateOfTs(m.ts_ms) === date)
+    }
+    return (tradeMarks ?? []).filter((m) => {
+      if (!Number.isFinite(m.ts_ms)) return false
+      if (usSession === 'all') {
+        return !usDays || usDaysSet.has(usTradeDateOfTs(m.ts_ms))
+      }
+      if (!activeUsDate) return false
+      const b = usBucketOfTs(m.ts_ms)
+      return b.session === usSession && b.tradeDate === activeUsDate
+    })
+  }, [tradeMarks, market, usSession, usDays, usDaysSet, activeUsDate, date])
   dataRef.current = displayData
-  const avgPrices = useMemo(() => computeIntradayAverage(displayData), [displayData])
+  // 展示区间内无成交量（如美股盘前/夜盘免费源累计量不变 → 分钟增量为 0）：
+  // 均价线改用快照价算术累计均值近似（仍是黄线，可观察相对盘前均价强弱），并在量区提示
+  const hasDisplayVolume = displayData.some((row) => Number(row.volume) > 0)
+  const effectiveShowAvg = showAvgLine
+  const avgPrices = useMemo(() => {
+    if (tickMode && displayData.length > 0 && !hasDisplayVolume) {
+      const out: number[] = []
+      let sum = 0
+      let cnt = 0
+      let segDate = ''
+      for (const row of displayData) {
+        const d = typeof row.ts_ms === 'number' && Number.isFinite(row.ts_ms) ? usTradeDateOfTs(row.ts_ms) : ''
+        if (cnt > 0 && d !== segDate) {
+          sum = 0
+          cnt = 0
+        }
+        segDate = d
+        sum += row.close
+        cnt += 1
+        out.push(sum / cnt)
+      }
+      return out
+    }
+    // 美股多日全览：均价线（日内累计成交额/成交量）按交易日分段重置，不能跨日累计
+    if (market === 'US' && usSession === 'all' && displayData.length > 0) {
+      const out: number[] = []
+      let seg: MinuteKlineRow[] = []
+      let segDate = ''
+      const flush = () => {
+        if (seg.length > 0) out.push(...computeIntradayAverage(seg))
+        seg = []
+      }
+      for (const row of displayData) {
+        const d = typeof row.ts_ms === 'number' && Number.isFinite(row.ts_ms) ? usTradeDateOfTs(row.ts_ms) : ''
+        if (seg.length > 0 && d !== segDate) flush()
+        segDate = d
+        seg.push(row)
+      }
+      flush()
+      return out
+    }
+    return computeIntradayAverage(displayData)
+  }, [displayData, market, usSession, tickMode, hasDisplayVolume])
   const priceDecimals = useMemo(() => inferPriceDecimals([
     ...data.flatMap((r) => [r.open, r.high, r.low, r.close]),
     prevClose,
@@ -940,6 +1158,17 @@ export function EChartsIntraday({
         : (showCallAuction ? FULL_DAY_TIMES_WITH_CALL : FULL_DAY_TIMES)),
     [market, showCallAuction],
   )
+  // 分时轴规格：tick 数据位置换算、刻度、十字光标标签共用同一份 spec（含多日/单时段信息）
+  const spec = useMemo(
+    () => tickSpec(
+      market,
+      times.length > 0 && times[0] === '09:15',
+      displayData[0]?.ts_ms ?? data[0]?.ts_ms ?? Date.now(),
+      usSession,
+      usDays,
+    ),
+    [market, times, displayData, data, usSession, usDays],
+  )
 
   // 分时线颜色：基于最新价 vs 昨收
   const lastClose = displayData.length > 0 ? displayData[displayData.length - 1].close : null
@@ -949,7 +1178,7 @@ export function EChartsIntraday({
   const areaFill = lineIsFlat ? 'rgba(180,180,190,0.40)' : lineIsUp ? 'rgba(199,64,64,0.40)' : 'rgba(34,197,94,0.40)'
 
   useEffect(() => {
-    setUsSession('all')
+    setUsSessionChoice(null)
   }, [symbol, date])
 
   useEffect(() => {
@@ -1042,7 +1271,6 @@ export function EChartsIntraday({
 
     if (displayData.length > 0) {
       // tick 模式 hover 用: 每行的压缩交易分钟位置（与 buildTickOption 同口径）
-      const spec = tickSpec(market, times[0] === '09:15', displayData[0]?.ts_ms, usSession)
       rowXsRef.current = displayData.map((row) => tickRowX(row, spec))
       // 构建全日索引 → 数据索引 的映射（基于当前 times 数组）
       const timeIndexMap = new Map(times.map((t, i) => [t, i]))
@@ -1056,13 +1284,13 @@ export function EChartsIntraday({
       }
       fullDayToDataIdx.current = mapping
 
-      chart.setOption(buildOption(displayData, prevClose, avgPrices, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, showAvgLine, priceLines, times, tickMode, currentPrice, displayMarks, market, priceDecimals, usSession), true)
+      chart.setOption(buildOption(displayData, prevClose, avgPrices, lineColor, areaFill, effectiveYMode, ct, effectivePriceLimit, showLimitLines, effectiveShowAvg, priceLines, times, tickMode, currentPrice, displayMarks, market, priceDecimals, spec), true)
     } else {
       rowXsRef.current = []
       fullDayToDataIdx.current = new Map()
       chart.clear()
     }
-  }, [displayData, displayMarks, prevClose, lineColor, areaFill, yMode, ct, priceLimit, showLimitLines, showAvgLine, priceLines, times, tickMode, currentPrice, market, priceDecimals, usSession])
+  }, [displayData, displayMarks, prevClose, lineColor, areaFill, effectiveYMode, ct, effectivePriceLimit, showLimitLines, effectiveShowAvg, priceLines, times, tickMode, currentPrice, market, priceDecimals, spec])
 
   useEffect(() => {
     return () => {
@@ -1090,32 +1318,59 @@ export function EChartsIntraday({
     ? (d.close - prevClose) / prevClose * 100
     : null
   const usTabsHeight = market === 'US' ? 24 : 0
+  // 头部区（时段页签/竞价与Y轴切换/两行 OHLC 信息）实际高度：
+  // 画布高度 = 容器高度 - 头部高度，保证图表严格填满传入的 height，不溢出也不留白
+  const headerRef = useRef<HTMLDivElement>(null)
+  const [headerHeight, setHeaderHeight] = useState(42 + (market === 'US' ? 24 : 0))
+  useEffect(() => {
+    const el = headerRef.current
+    if (!el) return
+    const measure = () => {
+      const h = el.offsetHeight
+      if (h > 0) setHeaderHeight((prev) => (prev === h ? prev : h))
+    }
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [market, showLimitLines])
+  const showNoVolumeHint = tickMode && displayData.length > 0 && !hasDisplayVolume
 
   return (
     <div className="w-full">
-      {/* 美股时段切换: 全览 / 盘前 / 盘中 / 盘后 / 夜盘；选中时段无数据时图表留空 */}
+      <div ref={headerRef}>
+      {/* 美股时段切换: 全览 / 盘前 / 盘中 / 盘后 / 夜盘；默认选中当前时间对应时段，选中时段无数据时图表留空 */}
       {market === 'US' && (
         <div className="flex items-center px-1 pb-1" style={{ height: usTabsHeight }}>
           <div className="inline-flex items-center rounded bg-elevated overflow-hidden">
-            {US_SESSION_TABS.map((tab) => (
-              <button
-                key={tab.key}
-                type="button"
-                onClick={() => setUsSession(tab.key)}
-                className={`px-2.5 py-0.5 text-[10px] font-mono cursor-pointer transition-colors border-l border-border/40 first:border-l-0 ${
-                  usSession === tab.key
-                    ? 'bg-accent/20 text-accent'
-                    : 'text-muted hover:text-secondary'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
+            {US_SESSION_TABS.map((tab) => {
+              const latest = tab.key === 'all'
+                ? undefined
+                : usMeta.latest[tab.key as Exclude<UsSessionKey, 'all'>]
+              return (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setUsSessionChoice(tab.key)}
+                  title={latest ? `${tab.label} · ${latest}` : tab.label}
+                  className={`px-2.5 py-0.5 text-[10px] font-mono cursor-pointer transition-colors border-l border-border/40 first:border-l-0 ${
+                    usSession === tab.key
+                      ? 'bg-accent/20 text-accent'
+                      : 'text-muted hover:text-secondary'
+                  }`}
+                >
+                  {tab.label}
+                  {latest && (
+                    <span className="ml-0.5 opacity-70">{mmddOfDate(latest)}</span>
+                  )}
+                </button>
+              )
+            })}
           </div>
         </div>
       )}
       {/* 按钮行: 左侧「显示竞价」切换，右侧 Y 轴模式切换（美股无竞价/涨跌停，不展示） */}
-      {showLimitLines && market !== 'US' && <div className="flex items-center justify-between px-1 pb-0.5">
+      {showLimitLines && market === 'CN' && <div className="flex items-center justify-between px-1 pb-0.5">
         <button
           onClick={() => setShowCallAuction(v => !v)}
           className={`px-2.5 py-0.5 text-[10px] font-mono cursor-pointer transition-colors rounded border ${
@@ -1157,7 +1412,11 @@ export function EChartsIntraday({
           {!d && <span className="text-muted">—</span>}
           {d && (
             <>
-              {date && <span className="text-muted">{date}</span>}
+              <span className="text-muted">
+                {market === 'US' && typeof d.ts_ms === 'number' && Number.isFinite(d.ts_ms)
+                  ? usTradeDateOfTs(d.ts_ms)
+                  : date}
+              </span>
               <span className="text-muted">北京</span>
               <span className="text-secondary">{formatMinuteTime(d.datetime)}</span>
               {market === 'US' && typeof d.ts_ms === 'number' && Number.isFinite(d.ts_ms) && (
@@ -1191,7 +1450,7 @@ export function EChartsIntraday({
                 <span style={{ display: 'inline-block', width: 14, height: 2, background: priceClr }} />
                 <span style={{ color: priceClr }}>{d.close.toFixed(priceDecimals)}</span>
               </span>
-              {showAvgLine && <span className="flex items-center gap-x-1">
+              {effectiveShowAvg && <span className="flex items-center gap-x-1">
                 <span style={{ display: 'inline-block', width: 14, height: 2, background: THEME.avgLine }} />
                 <span style={{ color: THEME.avgLine }}>{avg?.toFixed(priceDecimals)}</span>
               </span>}
@@ -1203,7 +1462,28 @@ export function EChartsIntraday({
           )}
         </div>
       </div>
-      <div ref={containerRef} className="w-full" style={{ height: Math.max(80, height - 42 - usTabsHeight), cursor: 'crosshair' }} />
+      </div>
+      <div className="relative">
+        <div ref={containerRef} className="w-full" style={{ height: Math.max(80, height - headerHeight), cursor: 'crosshair' }} />
+        {showNoVolumeHint && (
+          <div
+            className="pointer-events-none absolute flex items-center justify-center text-[11px] text-muted"
+            style={{ left: 60, right: 55, top: '69%', bottom: 20 }}
+          >
+            {market === 'US' ? '当前时段免费行情源未提供成交量' : '暂无成交量数据'}
+          </div>
+        )}
+        {market === 'US' && usSession !== 'all' && data.length > 0 && displayData.length === 0 && (
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1 text-xs text-muted">
+            <span>
+              {US_SESSION_TABS.find((t) => t.key === usSession)?.label}时段暂无数据
+            </span>
+            <span className="text-[10px] opacity-70">
+              已加载最近 {usMeta.days.slice(-3).map((d) => mmddOfDate(d)).join('、')} 行情；可切换到「全览」查看其他时段
+            </span>
+          </div>
+        )}
+      </div>
     </div>
   )
 }

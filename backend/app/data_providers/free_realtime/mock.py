@@ -45,8 +45,9 @@ _close_cache: dict[str, tuple] = {}
 _MOCK_SESSIONS: dict[str, tuple[tuple[dt_time, dt_time], ...]] = {
     "cn": ((dt_time(9, 15), dt_time(11, 30)), (dt_time(13, 0), dt_time(15, 0))),
     MARKET_HK: ((dt_time(9, 15), dt_time(12, 0)), (dt_time(13, 0), dt_time(16, 0))),
-    # 美股按美东本地时段定义; mock 时钟转成美东时间后自动处理夏令时/冬令时
-    MARKET_US: ((dt_time(9, 30), dt_time(16, 0)),),
+    # 美股全时段回放（盘前/盘中/盘后/夜盘 24h，美东 04:00 日界）：
+    # 具体起止由 _session_start_dt / _session_end_dt 的 US 分支按 ET 04:00 计算。
+    MARKET_US: ((dt_time(0, 0), dt_time(23, 59)),),
 }
 
 
@@ -59,20 +60,25 @@ def _market_tz(symbol: str):
 
 
 def _symbol_open_at(symbol: str, now: datetime) -> bool:
-    """按标的市场本地时间判断是否处于交易时段（美股自动换算美东）。"""
+    """按标的市场本地时间判断是否处于交易时段（美股全时段，自动换算美东）。"""
+    if market_of(str(symbol)) == MARKET_US:
+        return True
     local_t = now.astimezone(_market_tz(symbol)).time()
     return any(start <= local_t < end for start, end in _market_sessions(symbol))
 
 
 def _trade_date_of(symbol: str, now: datetime):
     """标的口径交易日：美股按美东 04:00 日界，其余按北京日期。"""
-    if market_of(str(symbol)) == MARKET_US:
-        et = now.astimezone(US_TZ)
-        return (et - timedelta(hours=4)).date()
-    return now.astimezone(CN_TZ).date()
+    from app.markets import trade_date_of_ms
+
+    return trade_date_of_ms(int(now.timestamp() * 1000), str(symbol))
 
 
 def _bar_minute_of(symbol: str, now: datetime) -> int:
+    """分钟刻度：美股返回相对 ET 04:00 日界的分钟 (0..1439)，其余为钟面分钟。"""
+    if market_of(str(symbol)) == MARKET_US:
+        et = now.astimezone(US_TZ)
+        return (et.hour * 60 + et.minute - 240) % 1440
     local = now.astimezone(_market_tz(symbol))
     return local.hour * 60 + local.minute
 
@@ -278,6 +284,15 @@ class MockProvider(FreeRealtimeProvider):
             from_dt = from_dt.replace(tzinfo=CN_TZ)
         per_symbol_ends: list[datetime] = []
         for sym in symbols:
+            if market_of(str(sym)) == MARKET_US:
+                # 美股全时段回放: 结束于下一个美东 04:00 日界（盘中/盘后/夜盘连播）
+                from app.markets import us_trade_date
+
+                aware = from_dt if from_dt.tzinfo is not None else from_dt.replace(tzinfo=CN_TZ)
+                td = us_trade_date(aware)
+                end_et = datetime.combine(td + timedelta(days=1), dt_time(4, 0), tzinfo=US_TZ)
+                per_symbol_ends.append(end_et.astimezone(aware.tzinfo))
+                continue
             tz = _market_tz(sym)
             local_date = from_dt.astimezone(tz).date()
             for delta in (0, 1, 2):
@@ -301,6 +316,15 @@ class MockProvider(FreeRealtimeProvider):
             return at_dt.replace(hour=9, minute=15, second=0, microsecond=0)
         starts: list[datetime] = []
         for sym in symbols:
+            if market_of(str(sym)) == MARKET_US:
+                # 美股全时段回放: 起点 = 所属交易日的 ET 04:00 日界
+                from app.markets import us_trade_date
+
+                aware = at_dt if at_dt.tzinfo is not None else at_dt.replace(tzinfo=CN_TZ)
+                td = us_trade_date(aware)
+                start_et = datetime.combine(td, dt_time(4, 0), tzinfo=US_TZ)
+                starts.append(start_et.astimezone(aware.tzinfo))
+                continue
             tz = _market_tz(sym)
             local_date = at_dt.astimezone(tz).date()
             day_starts = [
@@ -319,8 +343,40 @@ class MockProvider(FreeRealtimeProvider):
         return local.replace(year=day.year, month=day.month, day=day.day)
 
     def mock_session_start(self, symbols: list[str], at_dt: datetime) -> datetime:
-        """供 mock 循环计算回填起点（replay 模式日期对齐到 replay_date）。"""
-        return self._session_start_dt(self._with_replay_date(at_dt), symbols)
+        """供 mock 循环计算回填起点。
+
+        注意：at_dt 已由 _mock_loop 按 replay_date（美股含跨日对齐）构造好日期，
+        不能再做 _with_replay_date 替换，否则美股夜盘（北京 D+1 上午）会被拨回 D。
+        """
+        return self._session_start_dt(at_dt, symbols)
+
+    def align_replay_start(self, mock_start: datetime, symbols: list[str]) -> datetime:
+        """真实回放启动时，把美股起点对齐到回放交易日的时段锚点。
+
+        start_time 是北京钟面时间，受夏令时影响（16:00/17:00 = 美东 04:00 盘前、
+        08:00/09:00 = 美东 20:00 夜盘等）。这里以 replay_date 作为交易日在美东
+        构造 04:00 / 09:30 / 20:00 三个锚点，取北京钟面最接近 start_time 的那个，
+        保证虚拟时钟从该交易日的某个时段起点开始（夜盘锚点自然落在北京次日早晨）。
+        仅当批次全为美股生效；混合批次保持原样，避免挪动 A股/港股日期。
+        """
+        day = self._replay_day_date()
+        if day is None or not symbols:
+            return mock_start
+        if not all(market_of(str(s)) == MARKET_US for s in symbols):
+            return mock_start
+        aware = mock_start if mock_start.tzinfo is not None else mock_start.replace(tzinfo=CN_TZ)
+        bj = aware.astimezone(CN_TZ)
+        bj_min = bj.hour * 60 + bj.minute
+        candidates = [
+            datetime.combine(day, dt_time(h, m), tzinfo=US_TZ).astimezone(CN_TZ)
+            for h, m in ((4, 0), (9, 30), (20, 0))
+        ]
+
+        def _clock_diff(a: int, b: int) -> int:
+            d = abs(a - b) % 1440
+            return min(d, 1440 - d)
+
+        return min(candidates, key=lambda c: _clock_diff(c.hour * 60 + c.minute, bj_min))
 
     def _skip_lunch(self, symbols: list[str]) -> None:
         """时钟落在所有请求标的均休市的午休窗口时跳到 13:00。
@@ -342,13 +398,15 @@ class MockProvider(FreeRealtimeProvider):
         """当前虚拟时钟；None 表示使用真实时间。"""
         return self._mock_clock
 
-    def set_mock_clock(self, dt: datetime) -> None:
+    def set_mock_clock(self, dt: datetime, keep_date: bool = False) -> None:
         """外部强制设置虚拟时钟（用于回放控制）。
 
         真实回放模式下仅保留时刻部分, 日期统一重置到 replay_date ——
         _mock_loop 用「今日」计算起点, 不重置会让 tick 日期与回放交易日脱节。
+        keep_date=True 时保留 dt 自带日期（美股 24h 回放夜盘会跨到回放日次日，
+        主循环内部保存/恢复时钟时必须保留真实日期，不能重置回 replay_date）。
         """
-        day = self._replay_day_date()
+        day = None if keep_date else self._replay_day_date()
         if day is not None:
             dt = dt.replace(year=day.year, month=day.month, day=day.day)
         if dt.tzinfo is None:

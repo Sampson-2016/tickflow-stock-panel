@@ -23,6 +23,10 @@ export interface MarketSpec {
   usStart?: number
   /** 美股：刻度/十字光标标签相对美东的北京时间偏移（分钟） */
   labelOffsetMinutes?: number
+  /** 美股多日连续轴（全览）：升序交易日列表；提供时轴宽 = days.length × 1440 */
+  usDays?: string[]
+  /** 美股单时段轴：窗口对应的 session key */
+  usSession?: UsSessionKey
 }
 
 export type UsSessionKey = 'all' | 'pre' | 'regular' | 'after' | 'overnight'
@@ -128,6 +132,46 @@ export function etTimeLabelOfTs(tsMs: number): string {
   return fmt(etMinutesOfTs(tsMs))
 }
 
+const ET_DATE_PARTS_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+})
+const CN_DATE_PARTS_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+})
+
+function isoDateFromParts(tsMs: number, fmt: Intl.DateTimeFormat): string {
+  const parts = fmt.formatToParts(new Date(tsMs))
+  const y = parts.find((p) => p.type === 'year')?.value ?? '1970'
+  const m = parts.find((p) => p.type === 'month')?.value ?? '01'
+  const d = parts.find((p) => p.type === 'day')?.value ?? '01'
+  return `${y}-${m}-${d}`
+}
+
+/**
+ * epoch ms → 美股交易日 'YYYY-MM-DD'（美东 04:00 日界）。
+ * 与后端 app.markets.us_trade_date 同口径：ET-4h 后的日期。
+ * 不能直接用 ET 自然日 —— 北京 17:00 前的夜盘 + 次日盘前归属同一交易日。
+ */
+export function usTradeDateOfTs(tsMs: number): string {
+  return isoDateFromParts(tsMs - 4 * 3600 * 1000, ET_DATE_PARTS_FMT)
+}
+
+/** epoch ms → 北京自然日 'YYYY-MM-DD'（A股/港股交易日） */
+export function cnTradeDateOfTs(tsMs: number): string {
+  return isoDateFromParts(tsMs, CN_DATE_PARTS_FMT)
+}
+
+/** 按市场口径取交易日字符串 */
+export function tradeDateOfTs(tsMs: number, market: Market): string {
+  return market === 'US' ? usTradeDateOfTs(tsMs) : cnTradeDateOfTs(tsMs)
+}
+
+/** 'YYYY-MM-DD' → 'MM/DD'（轴刻度日期前缀） */
+export function mmddOfDate(d: string): string {
+  const m = d.match(/^\d{4}-(\d{2})-(\d{2})/)
+  return m ? `${m[1]}/${m[2]}` : d
+}
+
 function usSessionKeyOfMinutes(m: number): Exclude<UsSessionKey, 'all'> {
   if (m >= 240 && m < 570) return 'pre'
   if (m >= 570 && m <= 960) return 'regular'
@@ -150,11 +194,61 @@ export function usSessionContains(tsMs: number, session: UsSessionKey): boolean 
   return session === 'all' || usSessionOfTs(tsMs) === session
 }
 
-/** 美股分时轴：覆盖夜盘/盘前/盘中/盘后共 24 小时（或单独打开某个时段）。
- *  刻度双行显示：上排北京时间，下排美东时间（自动按当前日期处理夏令时/冬令时）。 */
-function usSpec(tsMs: number, session: UsSessionKey = 'all'): MarketSpec {
-  const def = US_SESSION_DEFS[session]
+/** 美股交易日内的相对分钟（0 = 美东 04:00 日界，0..1439）。 */
+export function usRelMinuteOfTs(tsMs: number): number {
+  return (etMinutesOfTs(tsMs) - 240 + 1440) % 1440
+}
+
+export interface UsBucket {
+  /** 所属美股交易日（ET 04:00 日界，'YYYY-MM-DD'） */
+  tradeDate: string
+  /** 所属时段（一个交易日的四个时段各出现一次，夜盘 20:00→次日 04:00 同属一个交易日） */
+  session: Exclude<UsSessionKey, 'all'>
+}
+
+/** epoch ms → (交易日, 时段)。全览多日轴与单时段「最近一段」过滤共用同一口径。 */
+export function usBucketOfTs(tsMs: number): UsBucket {
+  return {
+    tradeDate: usTradeDateOfTs(tsMs),
+    session: usSessionKeyOfMinutes(etMinutesOfTs(tsMs)),
+  }
+}
+
+/** 美股分时轴：
+ *  - 单日全览/单时段：覆盖 24h（或单独打开某个时段），刻度双行显示北京/美东时间；
+ *  - 多日全览（usDays 非空）：每一天占 1440 个压缩分钟，升序交易日连续拼接，
+ *    刻度首行在盘前起点带 MM/DD 日期前缀。
+ *  偏移量按 tsMs 当天计算，自动跟随夏令时/冬令时。 */
+function usSpec(tsMs: number, session: UsSessionKey = 'all', usDays?: string[]): MarketSpec {
   const offset = (tzMinutes(tsMs, CN_MINUTE_FMT) - tzMinutes(tsMs, ET_MINUTE_FMT) + 1440) % 1440
+  if (session === 'all' && usDays && usDays.length > 0) {
+    const n = usDays.length
+    const ticks: Record<number, string> = {}
+    for (let i = 0; i < n; i++) {
+      const base = i * 1440
+      const dateLabel = mmddOfDate(usDays[i])
+      // 每交易日 4 个关键刻度：盘前开(04:00) / 盘中开(09:30) / 盘中收(16:00) / 夜盘开(20:00)
+      const marks: Array<[number, boolean]> = [[0, true], [330, true], [720, false], [960, false]]
+      for (const [rel, withDate] of marks) {
+        const et = (240 + rel) % 1440
+        const bj = fmt((et + offset) % 1440)
+        ticks[base + rel] = `${withDate ? dateLabel + ' ' : ''}${bj}\n${fmt(et)} ET`
+      }
+    }
+    const endEt = 240
+    ticks[n * 1440] = `${fmt((endEt + offset) % 1440)}\n${fmt(endEt)} ET`
+    return {
+      segs: [[240, 1440], [0, 240]],
+      total: n * 1440,
+      ticks,
+      useEastern: true,
+      usStart: 240,
+      labelOffsetMinutes: offset,
+      usDays,
+      usSession: 'all',
+    }
+  }
+  const def = US_SESSION_DEFS[session]
   const ticks: Record<number, string> = {}
   for (const pos of def.tickPositions) {
     const et = (def.start + pos) % 1440
@@ -171,6 +265,7 @@ function usSpec(tsMs: number, session: UsSessionKey = 'all'): MarketSpec {
     useEastern: true,
     usStart: def.start,
     labelOffsetMinutes: offset,
+    usSession: session,
   }
 }
 
@@ -187,8 +282,9 @@ export function tickSpec(
   withCallAuction: boolean,
   tsMs?: number,
   usSession: UsSessionKey = 'all',
+  usDays?: string[],
 ): MarketSpec {
-  if (market === 'US') return usSpec(tsMs ?? Date.now(), usSession)
+  if (market === 'US') return usSpec(tsMs ?? Date.now(), usSession, usDays)
   if (market === 'CN' && withCallAuction) return CN_CALL
   if (market === 'HK') return HK
   return CN
@@ -227,6 +323,15 @@ export function compressMinute(minOfDay: number, spec: MarketSpec): number {
 export function decompressMinute(pos: number, spec: MarketSpec): string {
   const p = Math.max(0, Math.min(spec.total, pos))
   if (spec.useEastern) {
+    if (spec.usDays && spec.usDays.length > 0) {
+      const n = spec.usDays.length
+      let idx = Math.floor(p / 1440)
+      let rel = p - idx * 1440
+      if (idx >= n) { idx = n - 1; rel = 1439 }
+      const et = (240 + rel) % 1440
+      const bj = fmt((et + (spec.labelOffsetMinutes ?? 0)) % 1440)
+      return `${mmddOfDate(spec.usDays[idx])} ${bj} 北京 / ${fmt(et)} ET`
+    }
     const start = spec.usStart ?? 240
     const etAbs = (start + p) % 1440
     const bj = fmt((etAbs + (spec.labelOffsetMinutes ?? 0)) % 1440)

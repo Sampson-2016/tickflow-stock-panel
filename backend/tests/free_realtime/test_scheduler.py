@@ -11,6 +11,7 @@ from app.services.free_realtime.scheduler import (
     is_auction_now,
     is_capture_now,
     is_symbol_auction_now,
+    is_symbol_capture_now,
 )
 
 
@@ -77,6 +78,27 @@ class TestCaptureSession:
         assert is_capture_now(datetime(2026, 12, 28, 8, 0), ["NVDA.US"]) is False
         # 北京 12-28 09:00（周一）= 美东 12-27 20:00（周日夜盘开市）→ 抓
         assert is_capture_now(datetime(2026, 12, 28, 9, 0), ["NVDA.US"]) is True
+
+    def test_symbol_capture_filters_mixed_batch(self):
+        """混批时按 symbol 所属市场逐票判断，已收盘市场不再抓（不过期快照落盘）。"""
+        # 北京 2026-12-23 22:00 周三 = 美东 09:00 盘中：只有美股该抓
+        t = datetime(2026, 12, 23, 22, 0)
+        assert is_symbol_capture_now("NVDA.US", t) is True
+        assert is_symbol_capture_now("300308.SZ", t) is False
+        assert is_symbol_capture_now("02513.HK", t) is False
+        # 北京 2026-12-23 10:30 = A股上午盘、港股上午盘，美股也处夜盘（24x5）
+        t2 = datetime(2026, 12, 23, 10, 30)
+        assert is_symbol_capture_now("300308.SZ", t2) is True
+        assert is_symbol_capture_now("02513.HK", t2) is True
+        assert is_symbol_capture_now("NVDA.US", t2) is True
+        # 北京 2026-12-23 09:00 A股集合竞价前不抓（抓取从 09:15 开始）
+        t3 = datetime(2026, 12, 23, 9, 0)
+        assert is_symbol_capture_now("300308.SZ", t3) is False
+        assert is_symbol_capture_now("02513.HK", t3) is False
+        # 北京 2026-12-26 10:00 周六：A股/港股不抓（美股取决于美东周五盘后时刻，略）
+        t4 = datetime(2026, 12, 26, 10, 0)
+        assert is_symbol_capture_now("300308.SZ", t4) is False
+        assert is_symbol_capture_now("02513.HK", t4) is False
 
     def test_us_session_handles_dst(self):
         """夏令时美东 20:00 = 北京次日 08:00（冬令时是 09:00）。"""

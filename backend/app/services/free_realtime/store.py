@@ -211,6 +211,60 @@ class RealtimeStore:
                 best = d
         return best
 
+    def available_days(
+        self, symbol: str, kind: str = "real", limit: date | None = None
+    ) -> list[date]:
+        """该标的有数据的交易日（磁盘分区 + 内存窗口），升序。
+
+        limit: 只取 ≤ 该日期的分区（按市场交易日口径传入，美股为 ET 04:00 日界）。
+        """
+        days: set[date] = set()
+        root = _root(self._data_dir, kind)
+        if root.exists():
+            for sub in root.iterdir():
+                if not sub.is_dir():
+                    continue
+                try:
+                    d = date.fromisoformat(sub.name)
+                except ValueError:
+                    continue
+                if limit is not None and d > limit:
+                    continue
+                if (sub / f"{symbol}.parquet").exists() or (sub / f"{symbol}.parquet.tmp").exists():
+                    days.add(d)
+        with self._lock:
+            dq = self._buffers.get(kind, {}).get(symbol)
+            rows = list(dq) if dq else []
+        for r in rows:
+            try:
+                d = date.fromisoformat(str(r.get("trade_date")))
+            except ValueError:
+                continue
+            if limit is not None and d > limit:
+                continue
+            days.add(d)
+        return sorted(days)
+
+    def list_last_days(
+        self, symbol: str, n: int = 2, kind: str = "real", end: date | None = None
+    ) -> tuple[pl.DataFrame, list[date]]:
+        """取该标的最近 N 个有数据的交易日（按分区而非自然日回溯，跨周末也连续）。
+
+        返回 (合并后的 ticks, 实际命中的交易日升序列表)。
+        """
+        days = self.available_days(symbol, kind, limit=end)[-max(1, int(n)):]
+        parts: list[pl.DataFrame] = []
+        hit: list[date] = []
+        for d in days:
+            df = self.list_day(symbol, d, kind=kind)
+            if not df.is_empty():
+                parts.append(df)
+                hit.append(d)
+        if not parts:
+            return empty_realtime_df(), hit
+        merged = pl.concat(parts).unique(subset=["symbol", "ts_ms"], keep="last").sort("ts_ms")
+        return merged.select(FREE_REALTIME_COLUMNS), hit
+
     def list_recent_days(
         self, symbol: str, days: int = 1, kind: str = "real"
     ) -> pl.DataFrame:

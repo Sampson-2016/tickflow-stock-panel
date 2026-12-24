@@ -101,21 +101,34 @@ def _to_cn_tz(now: datetime) -> datetime:
 def _is_us_capture_now(now: datetime) -> bool:
     """美股 24x5 抓取时段（美东时间，含盘前/盘中/盘后/夜盘）。
 
-    - 周一至周四：全天（夜盘延续到次日 04:00）
-    - 周五：00:00-20:00（20:00 后周末休市）
-    - 周日：20:00-24:00（夜盘开市）
-    - 周六：不抓
+    与 app.markets.is_us_market_open 同一口径（周日 20:00 开市 → 周五 20:00 收市），
+    避免「评估闸门」与「抓取时段」各写一份规则产生分叉。
     """
-    aware = now if now.tzinfo is not None else now.replace(tzinfo=CN_TZ)
-    et = aware.astimezone(US_TZ)
-    wd, t = et.weekday(), et.time()
-    if wd == 6:
-        return t >= dt_time(20, 0)
-    if wd == 5:
+    from app.markets import is_us_market_open
+
+    return is_us_market_open(now)
+
+
+def is_symbol_capture_now(symbol: str, dt: datetime | None = None) -> bool:
+    """单个标的当前是否在其所属市场的抓取时段内。
+
+    混合批次不能按「任一市场开市」整批放行：美股开市（北京时间夜间）时
+    A股/港股已收盘，轮询到的只是上一交易日收盘快照，落盘会带错 trade_date、
+    并把过期累计成交量/额混进分时聚合。按 symbol 逐票判断再截取 batch。
+    """
+    now = dt or datetime.now(CN_TZ)
+    market = market_of(str(symbol))
+    if market == MARKET_US:
+        return _is_us_capture_now(now)
+    cn_now = _to_cn_tz(now)
+    if cn_now.weekday() >= 5:
         return False
-    if wd == 4:
-        return t < dt_time(20, 0)
-    return True
+    t = cn_now.time()
+    if market == MARKET_HK:
+        return _in_sessions(t, _HK_CAPTURE_SESSIONS)
+    if market == MARKET_CN:
+        return _in_sessions(t, _CAPTURE_SESSIONS)
+    return False
 
 
 def is_capture_now(dt: datetime | None = None, symbols: list[str] | None = None) -> bool:
@@ -365,8 +378,14 @@ class FreeRealtimeScheduler:
             return
         # 抓取时段过滤（默认 True）：A 股 9:15-11:30 + 13:00-15:00，
         # 港股 9:15-12:00 + 13:00-16:00（按标的所属市场判断）
-        if fr_config.get_trading_hours_only() and not is_capture_now(symbols=symbols):
-            return
+        if fr_config.get_trading_hours_only():
+            now = datetime.now(CN_TZ)
+            if not is_capture_now(symbols=symbols):
+                return
+            # 混批时只保留当前开市的标的，避免已收盘市场的过期快照落盘
+            symbols = [s for s in symbols if is_symbol_capture_now(s, now)]
+            if not symbols:
+                return
         # 选源：交替使用未熔断的源
         sources = fr_config.get_sources()
         if not sources:

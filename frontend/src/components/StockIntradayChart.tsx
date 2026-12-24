@@ -5,11 +5,14 @@ import { api, type MinuteKlineRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { EChartsIntraday, type IntradayTradeMark } from '@/components/EChartsIntraday'
 import { inferPriceDecimals } from '@/lib/intraday-chart'
+import { marketOf, usSessionOfTs } from '@/lib/tradingSessions'
 
 interface Props {
   symbol: string
   date: string | null
   height?: number
+  /** 标的中文名（透传图表用于 ST 等涨跌停幅度识别） */
+  name?: string
   prevClose?: number
   className?: string
   onPriceHover?: (price: number | null) => void
@@ -41,6 +44,12 @@ interface Props {
  */
 export function aggregateTicksToMinuteRows(
   ticks: Array<Record<string, unknown>>,
+  opts?: {
+    /** 累计口径下，每个交易日首条 tick 只作为基准点、不计入首分钟增量。
+     *  美股盘前/夜盘快照的累计量额常是上一交易日遗留值（来源不提供盘前量），
+     *  若当增量会把整日累计量塞进第一根柱子，撑爆量轴且后续柱子全为 0。 */
+    skipInitialCumulative?: boolean
+  },
 ): MinuteKlineRow[] {
   const sorted = ticks
     .map((t) => ({
@@ -48,14 +57,23 @@ export function aggregateTicksToMinuteRows(
       price: Number(t.last_price ?? 0),
       volume: Number(t.volume ?? 0),
       amount: Number(t.amount ?? 0),
+      tradeDate: String(t.trade_date ?? ''),
     }))
     .filter((t) => t.tsMs > 0 && t.price > 0)
     .sort((a, b) => a.tsMs - b.tsMs)
   if (!sorted.length) return []
-  // 累计口径判别：volume 全程单调不减 → 快照累计值；少量 tick 时不判别（易误判）
+  // 累计口径判别：快照累计值单调不减；多日数据每个交易日会归零一次，
+  // 故用「单调步占比」判定（允许极小回落抖动，如 283848.0→283847.96；
+  // 随机增量口径约一半步为负，比例远低于阈值）。
+  let monoSteps = 0
+  for (let i = 1; i < sorted.length; i++) {
+    if (sorted[i].volume >= sorted[i - 1].volume * 0.995) monoSteps++
+  }
+  // 美股（skipInitialCumulative）免费源快照恒为当日累计口径（含盘前遗留值），
+  // 直接按累计处理，避免夜盘/盘前刚开始只有少量 tick 时误判为随机增量
+  const skipInitial = !!opts?.skipInitialCumulative
   const cumulative =
-    sorted.length >= 5 &&
-    sorted.every((t, i) => i === 0 || t.volume >= sorted[i - 1].volume)
+    skipInitial || (sorted.length >= 5 && monoSteps / (sorted.length - 1) >= 0.85)
   interface MinuteAcc {
     open: number
     close: number
@@ -65,22 +83,73 @@ export function aggregateTicksToMinuteRows(
     amount: number
     tsMs: number
   }
-  const byMinute = new Map<string, MinuteAcc>()
+  // 按 epoch 分钟分桶（不能按 UTC HH:mm 字符串：多日连续数据里不同日的同一钟点会撞键）
+  const byMinute = new Map<number, MinuteAcc>()
+  // 累计口径下求增量：同一天内只接受非负差分；不同行情源（新浪/腾讯）四舍五入
+  // 会有极小回落（如 283848.0→283847.96），此时增量记 0 且不回退基准，否则会把
+  // 整笔累计量额当成单分钟增量，撑爆量柱并把均价线拉飞；累计值腰斩以上（或
+  // trade_date 变化）才视为跨交易日归零重算。
   let prevVol = 0
   let prevAmt = 0
+  let prevDate = ''
+  let initialized = false
   for (const t of sorted) {
-    // 后端 ts_ms 是北京时间 tick 时间戳；EChartsIntraday 的 datetime 用 UTC
-    // （组件内部 formatMinuteTime 会 +8 显示）。北京 HH:mm → UTC HH:mm-8。
-    const d = new Date(t.tsMs)
-    const key = `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`
-    const volDelta = cumulative ? Math.max(0, t.volume - prevVol) : t.volume
-    const amtDelta = cumulative ? Math.max(0, t.amount - prevAmt) : t.amount
-    prevVol = t.volume
-    prevAmt = t.amount
-    let acc = byMinute.get(key)
+    const minuteEpoch = Math.floor(t.tsMs / 60000)
+    let volDelta: number
+    let amtDelta: number
+    if (!cumulative) {
+      volDelta = t.volume
+      amtDelta = t.amount
+    } else if (!initialized) {
+      // 数据集首条 tick：skipInitial 时仅作累计基准（首分钟增量记 0）；
+      // 否则保留原有口径（A股集合竞价首条累计量计入首分钟）
+      volDelta = skipInitial ? 0 : t.volume
+      amtDelta = skipInitial ? 0 : t.amount
+      prevVol = t.volume
+      prevAmt = t.amount
+      prevDate = t.tradeDate
+      initialized = true
+    } else {
+      const newDay = prevDate !== '' && t.tradeDate !== '' && t.tradeDate !== prevDate
+      if (newDay) {
+        // 新交易日：累计值从 0 重新计起；美股首条同样是遗留累计值，仅作基准
+        volDelta = skipInitial ? 0 : t.volume
+        amtDelta = skipInitial ? 0 : t.amount
+        prevVol = t.volume
+        prevAmt = t.amount
+        prevDate = t.tradeDate || prevDate
+      } else if (prevVol > 0 && t.volume < prevVol * 0.5) {
+        // 同日累计值腰斩：盘中归零重算（如美股盘前遗留量 → 开盘真实累计）
+        volDelta = t.volume
+        amtDelta = t.amount
+        prevVol = t.volume
+        prevAmt = t.amount
+        if (t.tradeDate) prevDate = t.tradeDate
+      } else {
+        if (t.volume >= prevVol) {
+          volDelta = t.volume - prevVol
+          prevVol = t.volume
+        } else {
+          volDelta = 0
+        }
+        // 成交量未增时忽略成交额波动：行情源累计额偶有独立进位（如 2005055 手不变
+        // 而 amount 多出十几万），若计入会让均价（Σ额/Σ量）被无成交的额拉飞
+        if (volDelta > 0 && t.amount >= prevAmt) {
+          amtDelta = t.amount - prevAmt
+          prevAmt = t.amount
+        } else if (t.amount >= prevAmt) {
+          amtDelta = 0
+          prevAmt = t.amount
+        } else {
+          amtDelta = 0
+        }
+        if (t.tradeDate) prevDate = t.tradeDate
+      }
+    }
+    let acc = byMinute.get(minuteEpoch)
     if (!acc) {
       acc = { open: t.price, close: t.price, high: t.price, low: t.price, volume: 0, amount: 0, tsMs: t.tsMs }
-      byMinute.set(key, acc)
+      byMinute.set(minuteEpoch, acc)
     }
     acc.tsMs = t.tsMs
     acc.close = t.price
@@ -91,8 +160,10 @@ export function aggregateTicksToMinuteRows(
   }
   const priceDecimals = inferPriceDecimals(sorted.map((t) => t.price))
   const rows: MinuteKlineRow[] = []
-  // 按真实时间排序：美股交易时段跨 UTC 日界，不能按 HH:mm 字符串排序
-  for (const [key, acc] of Array.from(byMinute.entries()).sort((a, b) => a[1].tsMs - b[1].tsMs)) {
+  // 按 epoch 分钟升序（跨 UTC 日界/跨日连续数据都天然有序）
+  for (const [minuteEpoch, acc] of Array.from(byMinute.entries()).sort((a, b) => a[0] - b[0])) {
+    const d = new Date(minuteEpoch * 60000)
+    const key = `${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`
     rows.push({
       datetime: `${key}:00Z`,
       open: Number(acc.open.toFixed(priceDecimals)),
@@ -111,6 +182,7 @@ export function StockIntradayChart({
   symbol,
   date,
   height = 520,
+  name,
   prevClose,
   className,
   onPriceHover,
@@ -126,10 +198,14 @@ export function StockIntradayChart({
 
   // intradayKind 提供 → 走 RealtimeStore.tick 路径；否则走 klineMinute（落库分钟K）
   const useTickPath = !!intradayKind && !!symbol && !!date
+  // 美股 tick 路径一次取最近 2 个有数据的交易日：全览拼多日连续轴，
+  // 单个时段（盘前/盘中/盘后/夜盘）取最近一段（今天还没开盘时回退到上一交易日同段）。
+  const market = marketOf(symbol)
+  const intradayDays = market === 'US' ? 2 : 1
 
   const tickQ = useQuery({
-    queryKey: ['free-realtime', 'intraday', symbol, intradayKind ?? ''] as const,
-    queryFn: () => api.freeRealtimeIntraday(symbol, intradayKind as 'mock' | 'real'),
+    queryKey: ['free-realtime', 'intraday', symbol, intradayKind ?? '', intradayDays] as const,
+    queryFn: () => api.freeRealtimeIntraday(symbol, intradayKind as 'mock' | 'real', intradayDays),
     enabled: useTickPath,
     refetchInterval: refetchIntervalMs,
   })
@@ -146,21 +222,36 @@ export function StockIntradayChart({
   // 否则条件切换时 React hook 调用顺序错乱，会导致 tickRows 不更新或走错分支。
   const ticks = useMemo(() => {
     const rows = (tickQ.data?.rows ?? []) as Array<Record<string, unknown>>
-    // A 股 9:15-9:24 集合竞价虚拟匹配价在免费源偶尔出现瞬时极端跳变，
-    // 真实分时从 09:25 最终竞价价开始展示；mock 保留完整回放时间轴。
-    if (intradayKind !== 'real' || !/\.(SH|SZ|BJ)$/i.test(symbol)) return rows
+    // mock 保留完整回放时间轴；美股为多时段全天交易，不做钟面过滤
+    if (intradayKind !== 'real' || market === 'US') return rows
+    // 真实分时只保留连续交易时段内的 tick：
+    //  - A股：09:25（集合竞价最终价）~ 11:30、13:00 ~ 15:00；09:15-09:24 虚拟
+    //    匹配价在免费源偶尔瞬时跳变，从 09:25 开始展示；
+    //  - 港股：09:30 ~ 12:00、13:00 ~ 16:00。
+    // 非交易时段（含午休）的快照是同一累计值的重复/上一交易日收盘值（昨收也是
+    // 旧的），混入聚合会放大分钟量额、让均价线（黄线）失真。
+    const windows: Array<[number, number]> = market === 'HK'
+      ? [[9 * 60 + 30, 12 * 60], [13 * 60, 16 * 60]]
+      : [[9 * 60 + 25, 11 * 60 + 30], [13 * 60, 15 * 60]]
     return rows.filter((t) => {
       const tsMs = Number(t.ts_ms ?? 0)
       if (!(tsMs > 0)) return true
       const d = new Date(tsMs)
       const minutes = ((d.getUTCHours() + 8) % 24) * 60 + d.getUTCMinutes()
-      return minutes < 9 * 60 + 15 || minutes >= 9 * 60 + 25
+      return windows.some(([startMin, endMin]) => minutes >= startMin && minutes <= endMin)
     })
-  }, [tickQ.data, intradayKind, symbol])
-  const tickRows = useMemo(
-    () => aggregateTicksToMinuteRows(ticks),
-    [ticks],
-  )
+  }, [tickQ.data, intradayKind, symbol, market])
+  const tickRows = useMemo(() => {
+    const rows = aggregateTicksToMinuteRows(ticks, { skipInitialCumulative: market === 'US' })
+    if (market !== 'US' || intradayKind !== 'real') return rows
+    // 美股盘前/夜盘：免费快照的累计量额是上一交易日遗留值（不随盘前成交变化），
+    // 分钟增量不可信 → 清零量额仅保留价格，前端用快照价算术均值近似均价线
+    return rows.map((r) => {
+      if (typeof r.ts_ms !== 'number' || !Number.isFinite(r.ts_ms)) return r
+      const s = usSessionOfTs(r.ts_ms)
+      return s === 'pre' || s === 'overnight' ? { ...r, volume: 0, amount: 0 } : r
+    })
+  }, [ticks, market, intradayKind])
 
   const fetchMinute = useMutation({
     mutationFn: () => api.syncMinuteSingle(symbol),
@@ -184,9 +275,11 @@ export function StockIntradayChart({
     // 昨收基线（tick 路径）：优先用 tick 行自带的 prev_close（实时快照权威值），
     // 调用方传入的 prevClose（StockPanel 取自本地日K，可能滞后）仅作回退。
     // 之前反向优先级导致本地日K未更新时基线过期，出现如 -0.86% 的错误百分比。
+    // 多日数据时取最新一段的昨收（从后往前找）：美股全览轴含前一日行情，
+    // 用前一日的昨收会让当日涨跌幅/基准线整体偏移。
     const tickPrevClose = (() => {
-      for (const t of ticks) {
-        const v = Number(t.prev_close ?? 0)
+      for (let i = ticks.length - 1; i >= 0; i--) {
+        const v = Number(ticks[i].prev_close ?? 0)
         if (v > 0 && Number.isFinite(v)) return v
       }
       return prevClose
@@ -217,6 +310,7 @@ export function StockIntradayChart({
             // /intraday 已回退到回放日, 响应 date 字段才是真实口径)
             date={(typeof tickQ.data?.date === 'string' && tickQ.data.date) || date}
             symbol={symbol}
+            name={name}
             onPriceHover={onPriceHover}
             onPriceDoubleClick={onPriceDoubleClick}
             currentPrice={currentPrice}
@@ -293,6 +387,7 @@ export function StockIntradayChart({
           prevClose={prevClose}
           date={date}
           symbol={symbol}
+          name={name}
           priceLimit={minute.data?.price_limit ?? undefined}
           onPriceHover={onPriceHover}
           onPriceDoubleClick={onPriceDoubleClick}

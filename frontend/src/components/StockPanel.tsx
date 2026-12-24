@@ -53,6 +53,14 @@ interface Props {
   intradayKind?: 'mock' | 'real'
   /** T 信号 B/S 标记 (透传给分时图主图散点)。 */
   tradeMarks?: IntradayTradeMark[]
+  /**
+   * 仅显示分时图（隐藏日K，分时占满整宽）。日K组件仍挂载（display:none）
+   * 以获得日K数据上报（信息条/昨收/默认日期依赖它），只是不占布局。
+   */
+  intradayOnly?: boolean
+  /** 自适应父容器高度：信息条之下图表区填满剩余空间（随窗口/容器尺寸变化实时重算），
+   *  避免固定 height 在宽屏/高屏下图表下方大片留白。 */
+  autoHeight?: boolean
 }
 
 export { getDefaultRange }
@@ -79,8 +87,29 @@ export function StockPanel({
   refetchIntervalMs,
   infoBarOnly = false,
   intradayKind,
+  intradayOnly = false,
+  autoHeight = false,
 }: Props) {
   const [linkedPrice, setLinkedPrice] = useState<number | null>(null)
+  // autoHeight: 量测图表区（flex-1）实际高度传递给子图表（分时/日K 均按该高度渲染）
+  const chartRowRef = useRef<HTMLDivElement>(null)
+  const [autoChartHeight, setAutoChartHeight] = useState<number | undefined>(undefined)
+  useEffect(() => {
+    if (!autoHeight) {
+      setAutoChartHeight(undefined)
+      return
+    }
+    const el = chartRowRef.current
+    if (!el) return
+    const measure = () => {
+      const h = Math.floor(el.clientHeight)
+      if (h > 0) setAutoChartHeight((prev) => (prev === h ? prev : h))
+    }
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [autoHeight])
   const [selectedDate, setSelectedDate] = useState<string | null>(null)
   const [intradayDismissed, setIntradayDismissed] = useState(false)
   // 手机端默认展示分时，可切换到日K；桌面端仍并排展示
@@ -177,8 +206,9 @@ export function StockPanel({
     }
   }, [liveTickQ.data])
 
+  const chartHeight = autoHeight ? (autoChartHeight ?? height) : height
   return (
-    <div className={className}>
+    <div className={cn(className, autoHeight && 'flex flex-1 flex-col')}>
       <StockInfoBar
         symbol={symbol}
         name={dailyResult?.name}
@@ -197,7 +227,7 @@ export function StockPanel({
 
       {infoBarOnly ? null : (
       <>
-      {showIntraday && selectedDate && !intradayDismissed && (
+      {showIntraday && selectedDate && !intradayDismissed && !intradayOnly && (
         <div className="lg:hidden mb-2 inline-flex items-center gap-1 rounded-btn border border-border bg-surface p-1">
           {(['intraday', 'daily'] as const).map((mode) => (
             <button
@@ -216,14 +246,22 @@ export function StockPanel({
           ))}
         </div>
       )}
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-start">
+      <div
+        ref={chartRowRef}
+        className={cn(
+          'flex flex-col gap-3 lg:flex-row',
+          autoHeight ? 'min-h-0 flex-1 lg:items-stretch' : 'lg:items-start',
+        )}
+      >
         <StockDailyKChart
           symbol={symbol}
-          height={height}
+          height={chartHeight}
           className={cn(
             'flex-1 min-w-0',
-            showIntraday && selectedDate && !intradayDismissed
-              && mobileChartMode !== 'daily' ? 'hidden lg:block' : '',
+            intradayOnly
+              ? 'hidden'
+              : showIntraday && selectedDate && !intradayDismissed
+                && mobileChartMode !== 'daily' ? 'hidden lg:block' : '',
           )}
           dateRange={dateRange}
           markers={markers}
@@ -242,10 +280,16 @@ export function StockPanel({
         {showIntraday && selectedDate && !intradayDismissed && (
           <div
             className={cn(
-              'relative flex-1 min-w-0 border-t border-border pt-3 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-3',
-              mobileChartMode !== 'intraday' ? 'hidden lg:block' : '',
+              'relative flex-1 min-w-0',
+              intradayOnly
+                ? ''
+                : 'border-t border-border pt-3 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-3',
+              intradayOnly
+                ? ''
+                : mobileChartMode !== 'intraday' ? 'hidden lg:block' : '',
             )}
           >
+            {!intradayOnly && (
             <button
               onClick={() => setIntradayDismissed(true)}
               className="hidden lg:flex absolute -left-1.5 -top-1.5 z-10 h-5 w-5 items-center justify-center rounded-full border border-border bg-surface text-muted shadow-sm transition-colors hover:text-foreground hover:bg-elevated"
@@ -254,10 +298,12 @@ export function StockPanel({
             >
               <X className="h-3 w-3" />
             </button>
+            )}
             <StockIntradayChart
               symbol={symbol}
               date={selectedDate}
-              height={height}
+              height={chartHeight}
+              name={dailyResult?.name}
               prevClose={prevClose}
               onPriceHover={setLinkedPrice}
               onPriceDoubleClick={onPriceDoubleClick}

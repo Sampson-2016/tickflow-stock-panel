@@ -139,11 +139,71 @@ def _dt_in_session(t: dt_time, session: tuple[dt_time, dt_time]) -> bool:
     return t >= start or t < end
 
 
+# 美股交易日以美东 04:00 为日界：盘前 04:00 → 夜盘结束次日 04:00 归属同一交易日。
+# 落盘分区 (trade_date)、/intraday 查询、信号「今日」过滤、前端分时轴全部以此为准，
+# 不能再各自用北京自然日（北京午夜会把美股盘中切成两天）。
+US_TRADE_DAY_START_HOUR = 4
+
+
+def _to_aware(dt: datetime | None) -> datetime:
+    if dt is None:
+        return datetime.now(CN_TZ)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=CN_TZ)
+
+
+def us_trade_date(dt: datetime | None = None) -> date:
+    """美股交易日（美东 04:00 日界，即 ET-4h 的日期）。"""
+    et = _to_aware(dt).astimezone(US_TZ)
+    return (et - timedelta(hours=US_TRADE_DAY_START_HOUR)).date()
+
+
+def trade_date_of_ms(ts_ms: int | float, symbol: str | None = None) -> date:
+    """按标的所属市场口径计算某时间戳的交易日。
+
+    美股 = 美东 04:00 日界；A 股/港股 = 北京时间自然日。
+    """
+    ts = int(ts_ms)
+    if symbol and market_of(str(symbol)) == MARKET_US:
+        return us_trade_date(datetime.fromtimestamp(ts / 1000, tz=US_TZ))
+    return datetime.fromtimestamp(ts / 1000, tz=CN_TZ).date()
+
+
+def current_trade_date(symbol: str | None = None, dt: datetime | None = None) -> date:
+    """当前该标的所属市场的交易日。"""
+    if symbol and market_of(str(symbol)) == MARKET_US:
+        return us_trade_date(dt)
+    return _to_aware(dt).astimezone(CN_TZ).date()
+
+
+def is_us_market_open(dt: datetime | None = None) -> bool:
+    """美股 24×5 交易时段（含盘前/盘中/盘后/夜盘，美东时间）。
+
+    - 周日 20:00 ET 夜盘开市 → 周一~周四全天 → 周五 20:00 ET 收市
+    - 周六休市
+    与免费实时行情调度器抓取时段（scheduler._is_us_capture_now）同一口径。
+    """
+    et = _to_aware(dt).astimezone(US_TZ)
+    wd, t = et.weekday(), et.time()
+    if wd == 6:  # 周日: 20:00 夜盘开市
+        return t >= dt_time(20, 0)
+    if wd == 5:  # 周六
+        return False
+    if wd == 4:  # 周五: 20:00 后周末休市
+        return t < dt_time(20, 0)
+    return True
+
+
 def is_trading_now(market: str, dt: datetime | None = None) -> bool:
-    """当前（北京时间）是否处于该市场交易时段。"""
-    meta = get_market(market)
+    """当前是否处于该市场交易时段。
+
+    A股/港股按北京时间交易段判断；美股按 24×5（美东，含盘前/盘后/夜盘），
+    夜盘 tick 落盘期间持仓T/超买超卖也能正常评估。
+    """
+    get_market(market)  # 未知市场抛 ValueError
+    if market == MARKET_US:
+        return is_us_market_open(dt)
     dt = dt or datetime.now(CN_TZ)
-    return any(_dt_in_session(dt.time(), s) for s in meta.sessions)
+    return any(_dt_in_session(dt.time(), s) for s in get_market(market).sessions)
 
 
 def is_symbol_trading_now(symbol: str, dt: datetime | None = None) -> bool:

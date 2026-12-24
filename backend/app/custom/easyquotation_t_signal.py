@@ -75,7 +75,14 @@ from app.extensions import (  # noqa: E402
     BackendExtensionRegistrar,
     ExtensionContext,
 )
-from app.markets import US_TZ, is_symbol_trading_now, market_of  # noqa: E402
+from app.markets import (  # noqa: E402
+    CN_TZ,
+    US_TZ,
+    current_trade_date,
+    is_symbol_trading_now,
+    market_of,
+    trade_date_of_ms,
+)
 from app.services.free_realtime import config as fr_config  # noqa: E402
 from app.services.free_realtime.signal_gate import SignalGate  # noqa: E402
 
@@ -1456,6 +1463,18 @@ class SignalEvaluator:
             }, signals, vwap)
         self._apply_daily_regime_bias(symbol, now_ms, signals)
 
+    @staticmethod
+    def _us_volume_stale(symbol: str, now_ms: int) -> bool:
+        """美股当前是否处于「免费源不更新累计量额」的时段(盘前/夜盘)。"""
+        if market_of(symbol) != "us":
+            return False
+        try:
+            dt = datetime.fromtimestamp(now_ms / 1000, tz=US_TZ)
+        except (OSError, OverflowError, ValueError):
+            return False
+        m = dt.hour * 60 + dt.minute
+        return m < 570 or m >= 1200
+
     def _current_vwap(self, raw: dict[str, Any]) -> float | None:
         """当日累计成交额 / 累计成交量(股); 口径异常返回 None。"""
         amount = self._safe_float(raw.get("amount"))
@@ -1918,6 +1937,12 @@ class SignalEvaluator:
         norm = dict(raw)
         norm["now"] = price
         norm["prev_close"] = prev_close
+        # 美股盘前(04:00-09:30 ET)/夜盘(20:00-04:00 ET)：新浪等免费源只更新扩展时段价格，
+        # volume/amount 仍是上一交易日累计值（不随盘前成交变化）。若直接当当日 VWAP，
+        # 会长期偏离（如昨 VWAP 137.8 vs 盘前 139~141），VWAP 回归/网格全部单向出 S。
+        if self._us_volume_stale(symbol, now_ms):
+            norm["volume"] = None
+            norm["amount"] = None
 
         if KIND_PRICE in strategies and abs(change_pct) >= price_th:
             direction = "上涨" if change_pct > 0 else "下跌"
@@ -3494,12 +3519,11 @@ def _day_of_ts(ts_ms: int) -> str:
         return ""
 
 
-def _signal_session_day() -> str:
-    """当前信号展示所属交易日 (YYYY-MM-DD)。
+def _signal_ref_dt() -> datetime:
+    """信号「今日」判断的参考时刻。
 
-    mock 回放运行中时用回放交易日 (mode=real 取 replay_date, 否则取最新
-    tick 的虚拟时钟日期); 其余情况回退真实今日。这样回放 18 号时
-    ?today=1 返回 18 号信号, 不会被挂钟 21 号过滤成空。
+    mock 运行中取虚拟时钟最后 tick 时刻（回放历史日时不按挂钟过滤）；
+    其余情况取真实当前时间（北京时间 aware）。
     """
     try:
         from app.custom import free_realtime_ext
@@ -3507,19 +3531,44 @@ def _signal_session_day() -> str:
         with free_realtime_ext._test_state["lock"]:
             state = free_realtime_ext._test_state
             if state.get("mock_running"):
+                last_ms = float(state.get("last_tick_ms") or 0.0)
+                if last_ms > 0:
+                    return datetime.fromtimestamp(last_ms / 1000, tz=CN_TZ)
                 cfg = dict(state.get("config") or {})
                 if str(cfg.get("mode") or "random") == "real":
                     replay_date = str(cfg.get("replay_date") or "").strip()
                     if replay_date:
-                        return replay_date
-                last_ms = float(state.get("last_tick_ms") or 0.0)
-                if last_ms > 0:
-                    day = _day_of_ts(int(last_ms))
-                    if day:
-                        return day
+                        try:
+                            d = datetime.strptime(replay_date, "%Y-%m-%d")
+                            return d.replace(hour=23, minute=59, tzinfo=CN_TZ)
+                        except ValueError:
+                            pass
     except Exception:
         pass
-    return datetime.now().strftime("%Y-%m-%d")
+    return datetime.now(CN_TZ)
+
+
+def _signal_session_day(symbol: str | None = None) -> str:
+    """当前信号展示所属交易日 (YYYY-MM-DD)。
+
+    按标的所属市场口径：美股美东 04:00 日界（盘中跨北京午夜仍属同一交易日），
+    A 股/港股为北京自然日。mock 回放运行中时按虚拟时钟参考时刻换算，
+    这样回放 18 号时 ?today=1 返回 18 号信号，不会被挂钟 21 号过滤成空。
+    """
+    return current_trade_date(symbol, _signal_ref_dt()).isoformat()
+
+
+def _signal_in_today(item: dict[str, Any]) -> bool:
+    """信号是否属于其所属市场的当前交易日。"""
+    try:
+        ts = int(item.get("ts_ms") or 0)
+    except (TypeError, ValueError):
+        return False
+    if ts <= 0:
+        return False
+    sym = str(item.get("symbol") or "")
+    ref = _signal_ref_dt()
+    return trade_date_of_ms(ts, sym) == current_trade_date(sym, ref)
 
 
 @router.get("/recent")
@@ -3542,8 +3591,9 @@ def get_recent(
         src = source.strip().lower()
         items = [it for it in items if str(it.get("source") or "real").lower() == src]
     if today:
-        t = _signal_session_day()
-        items = [it for it in items if _day_of_ts(int(it.get("ts_ms") or 0)) == t]
+        # 按每条信号所属市场的交易日过滤（美股 ET 04:00 日界）：
+        # 北京自然日会把美东前一交易日盘中(北京次日凌晨)的信号错算成今日
+        items = [it for it in items if _signal_in_today(it)]
     return {"items": items, "count": len(items)}
 
 
@@ -3650,7 +3700,7 @@ def put_position_config(symbol: str, payload: dict[str, Any]) -> dict[str, Any]:
 def get_position_daily_regime(symbol: str) -> dict[str, Any]:
     """单票日线定调: 当前行情性质与更适合的盘中操作方向。"""
     sym = symbol.strip().upper()
-    day = _signal_session_day()
+    day = _signal_session_day(sym)
     try:
         as_of: str | date = date.fromisoformat(day)
     except ValueError:

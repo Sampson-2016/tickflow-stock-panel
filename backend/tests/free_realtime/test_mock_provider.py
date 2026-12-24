@@ -244,14 +244,61 @@ class TestUsMockSession:
         row = df.row(0, named=True)
         assert str(row["trade_date"]) == "2026-12-23"
 
-    def test_us_winter_before_open_no_row(self):
+    def test_us_winter_premarket_still_streams(self):
+        """24×5 全时段：冬令时北京 21:30 = 美东 08:30 盘前，同样产生行情。"""
         from datetime import datetime
 
         from app.markets import CN_TZ
 
         provider = _make_provider(base_prices={"NVDA.US": 135.0}, interval_seconds=60.0)
         provider.set_mock_clock(datetime(2026, 12, 23, 21, 30, tzinfo=CN_TZ))
-        assert provider.get_realtime(["NVDA.US"]).is_empty()
+        df = provider.get_realtime(["NVDA.US"])
+        assert df.height == 1
+        row = df.row(0, named=True)
+        assert str(row["trade_date"]) == "2026-12-23"
+
+    def test_us_overnight_rel_minute_and_trade_date(self):
+        """美东 20:00 夜盘起算相对分钟 960，跨 ET 04:00 归下一交易日。"""
+        from datetime import datetime
+
+        from app.data_providers.free_realtime.mock import _bar_minute_of
+        from app.markets import US_TZ
+
+        assert _bar_minute_of("NVDA.US", datetime(2026, 12, 23, 4, 0, tzinfo=US_TZ)) == 0
+        assert _bar_minute_of("NVDA.US", datetime(2026, 12, 23, 20, 30, tzinfo=US_TZ)) == 990
+        provider = _make_provider(base_prices={"NVDA.US": 135.0}, interval_seconds=60.0)
+        provider.set_mock_clock(datetime(2026, 12, 23, 19, 59, tzinfo=US_TZ))
+        df1 = provider.get_realtime(["NVDA.US"])
+        provider.set_mock_clock(datetime(2026, 12, 24, 3, 55, tzinfo=US_TZ))
+        df2 = provider.get_realtime(["NVDA.US"])
+        assert str(df1.row(0, named=True)["trade_date"]) == "2026-12-23"
+        assert str(df2.row(0, named=True)["trade_date"]) == "2026-12-23"
+        # 04:00 ET 后进入下一交易日
+        provider.set_mock_clock(datetime(2026, 12, 24, 4, 1, tzinfo=US_TZ))
+        df3 = provider.get_realtime(["NVDA.US"])
+        assert str(df3.row(0, named=True)["trade_date"]) == "2026-12-24"
+
+    def test_align_replay_start_snaps_us_session_anchors(self):
+        """replay_date 回放时起点按美东时段锚点对齐，夜盘锚点落在北京次日早晨。"""
+        from datetime import datetime
+
+        from app.markets import CN_TZ
+
+        provider = _make_provider(
+            mode="real",
+            replay_date="2026-12-23",
+            base_prices={"NVDA.US": 135.0},
+        )
+        # 冬令时：美东 04:00 = 北京 17:00；09:30 = 22:30；20:00 = 次日 09:00
+        pre = provider.align_replay_start(datetime(2026, 12, 23, 16, 0, tzinfo=CN_TZ), ["NVDA.US"])
+        assert pre == datetime(2026, 12, 23, 17, 0, tzinfo=CN_TZ)
+        regular = provider.align_replay_start(datetime(2026, 12, 23, 21, 30, tzinfo=CN_TZ), ["NVDA.US"])
+        assert regular == datetime(2026, 12, 23, 22, 30, tzinfo=CN_TZ)
+        night = provider.align_replay_start(datetime(2026, 12, 23, 9, 15, tzinfo=CN_TZ), ["NVDA.US"])
+        assert night == datetime(2026, 12, 24, 9, 0, tzinfo=CN_TZ)
+        # 混合批次不挪动日期
+        mixed = provider.align_replay_start(datetime(2026, 12, 23, 9, 15, tzinfo=CN_TZ), ["NVDA.US", "600000.SH"])
+        assert mixed == datetime(2026, 12, 23, 9, 15, tzinfo=CN_TZ)
 
     def test_us_summer_open_in_beijing_2130(self):
         from datetime import datetime
@@ -275,10 +322,11 @@ class TestUsMockSession:
             "date": "2026-12-23",
             "pre_close": 134.93,
             "source": "eastmoney_us",
+            # m = 相对美东 04:00 日界的结束分钟（335 = 09:35 ET，span=5 覆盖 09:30-09:35）
             "bars": [
-                {"m": 575, "span": 5, "o": 134.0, "c": 134.5, "h": 134.6,
+                {"m": 335, "span": 5, "o": 134.0, "c": 134.5, "h": 134.6,
                  "l": 133.9, "v": 100.0, "amt": 1345000.0},
-                {"m": 580, "span": 5, "o": 134.5, "c": 135.0, "h": 135.1,
+                {"m": 340, "span": 5, "o": 134.5, "c": 135.0, "h": 135.1,
                  "l": 134.4, "v": 120.0, "amt": 1620000.0},
             ],
         }

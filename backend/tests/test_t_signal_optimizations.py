@@ -14,7 +14,7 @@ from __future__ import annotations
 import itertools
 import json
 from collections import deque
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -1291,6 +1291,28 @@ class TestSymbolSessionTime:
         assert sigs[0].kind == mod.KIND_PRICE
         assert sigs[0].symbol == "02513.HK"
 
+
+    def test_us_premarket_ignores_stale_cumulative_vwap(self):
+        """美股盘前/夜盘累计量额是上一交易日遗留值, 不能当当日 VWAP 判定方向。"""
+        from app.custom import easyquotation_t_signal as mod
+
+        cfg = {**mod.DEFAULT_CONFIG, "symbol_overrides": {}}
+        quote = {
+            "name": "英伟达",
+            "now": 140.24,
+            "close": 140.81,
+            "volume": 2_005_055.56,
+            "amount": 27_630_220_920.45,  # 遗留 VWAP≈137.8, 现价 +1.77%
+        }
+        # 美东 08:30 EST = 北京 21:30 → 盘前
+        pre_ms = int(datetime(2026, 12, 24, 13, 30, tzinfo=timezone.utc).timestamp() * 1000)
+        pre_sigs = mod.SignalEvaluator().evaluate({"NVDA.US": quote}, cfg, now_ms=pre_ms, context=False)
+        assert not any(s.kind == mod.KIND_VWAP_REVERT for s in pre_sigs)
+
+        # 常规时段 (美东 10:00 EST) 同一份累计量额属于当日数据, 仍正常产出 VWAP 回归
+        reg_ms = int(datetime(2026, 12, 23, 15, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        reg_sigs = mod.SignalEvaluator().evaluate({"NVDA.US": quote}, cfg, now_ms=reg_ms, context=False)
+        assert any(s.kind == mod.KIND_VWAP_REVERT and s.side == "sell" for s in reg_sigs)
 
     def test_hk_default_strategies_emit_grid_and_vwap_revert(self):
         """港股默认配置应评估网格/VWAP 等共用策略, 仍跳过盘口与量比。"""
@@ -2870,7 +2892,7 @@ class TestDailyRegime:
             raw_df=_daily_df([100.0] * 15 + [110.0] * 5, date(2026, 12, 17))
         )
         monkeypatch.setattr(mod, "_get_repo_from_app", lambda: repo)
-        monkeypatch.setattr(mod, "_signal_session_day", lambda: "2026-12-18")
+        monkeypatch.setattr(mod, "_signal_session_day", lambda *a, **k: "2026-12-18")
         info = mod.get_position_daily_regime("02513.hk")
         assert info["symbol"] == "02513.HK"
         assert info["as_of"] == "2026-12-18"

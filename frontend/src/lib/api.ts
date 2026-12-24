@@ -3651,6 +3651,7 @@ export const api = {  health: () => request<{ status: string; version: string; m
       symbol: string
       count: number
       date?: string
+      dates?: string[]
       rows: Array<Record<string, number | string>>
     }>(`/api/free-realtime/intraday/${encodeURIComponent(symbol)}?kind=${kind}&days=${days}${date ? `&date=${date}` : ''}`),
 

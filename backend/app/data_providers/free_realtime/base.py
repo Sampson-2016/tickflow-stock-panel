@@ -66,9 +66,11 @@ class FreeRealtimeProvider(ABC):
         """
         if df.is_empty():
             return df
+        from app.markets import us_trade_date
+
         now_ms = int(time.time() * 1000)
         cn_date = datetime.fromtimestamp(now_ms / 1000, tz=CN_TZ).date()
-        us_date = (datetime.fromtimestamp(now_ms / 1000, tz=US_TZ) - timedelta(hours=4)).date()
+        us_date = us_trade_date(datetime.fromtimestamp(now_ms / 1000, tz=US_TZ))
         dates = [
             us_date if market_of(str(sym)) == MARKET_US else cn_date
             for sym in df["symbol"].to_list()

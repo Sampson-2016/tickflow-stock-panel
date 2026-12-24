@@ -72,6 +72,8 @@ class TestOnRealtimeDf:
     def test_marks_tick_result_for_enabled(self, monkeypatch):
         from app.services.free_realtime import config as fr_config
         monkeypatch.setattr(fr_config, "get_module_enabled", lambda m: m == "position_t")
+        # 测试不依赖真实挂钟是否在 A股交易时段
+        monkeypatch.setattr(ts_mod, "is_symbol_trading_now", lambda *_a, **_k: True)
         monkeypatch.setattr(ts_mod.POLLER._positions, "list_enabled_symbols", lambda: ["600000.SH"])
 
         seen = {"succeeded": set()}

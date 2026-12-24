@@ -24,7 +24,12 @@ from app.extensions import (
     BackendExtensionRegistrar,
     ExtensionContext,
 )
-from app.markets import CN_TZ, is_symbol_trading_now
+from app.markets import (
+    CN_TZ,
+    current_trade_date,
+    is_symbol_trading_now,
+    trade_date_of_ms,
+)
 from app.services.free_realtime import config as fr_config
 from app.services.free_realtime import scheduler as fr_scheduler
 
@@ -143,26 +148,38 @@ def _prefer_realtime_hk_source(sym: str, df: Any, kind: str) -> Any:
 
 @router.get("/intraday/{symbol}")
 def get_intraday(symbol: str, kind: str = "real", days: int = 1, date: str | None = None) -> dict:
-    """单标的当日内分时数据（默认 kind=real，测试页可传 kind=mock）。
+    """单标的当日分时数据（默认 kind=real，测试页可传 kind=mock）。
 
-    days=1 时按 date 参数（缺省今日）查 list_day；当日无数据时自动回退到
-    最近一个有数据的日子 —— mock 回放的 tick 落在回放日目录 (trade_date=
-    replay_date, ≠今日), 不回退的话后端重启/前端刷新后分时图会消失。
-    响应的 date 字段 = 实际返回的数据日期, 前端据此展示表头日期。
+    days=1 时按 date 参数（缺省「该市场当前交易日」）查 list_day；当日无数据时
+    自动回退到最近一个有数据的日子 —— mock 回放的 tick 落在回放日目录
+    (trade_date=replay_date, ≠今日), 不回退的话后端重启/前端刷新后分时图会消失。
+    days>1 时返回最近 N 个「有数据」的交易日的合并 ticks（跨周末连续），用于
+    美股全览连续轴 / 单时段取最近一段。
+
+    注意缺省日期按市场交易日口径（美股美东 04:00 日界），不能用北京自然日：
+    北京 17:00-24:00 期间美东交易日仍是前一日，按北京日期查会读到空分区。
+    响应的 date = 实际返回数据的最新交易日；dates = 命中的交易日列表（升序）。
     """
     if kind not in ("real", "mock"):
         raise HTTPException(status_code=400, detail="kind must be real/mock")
     sym = symbol.strip().upper()
     scheduler = fr_scheduler.FreeRealtimeScheduler.get_instance()
+    used_days: list[str] = []
     if days > 1:
-        df = scheduler.store().list_recent_days(sym, days=min(int(days), 30), kind=kind)
-        effective_date: str | None = None
+        anchor = _parse_date_param(date)
+        if anchor is None:
+            anchor = (_mock_replay_day() if kind == "mock" else None) or current_trade_date(sym)
+        df, hit = scheduler.store().list_last_days(
+            sym, n=min(int(days), 30), kind=kind, end=anchor
+        )
+        used_days = [d.isoformat() for d in hit]
+        effective_date: str | None = used_days[-1] if used_days else None
     else:
         want = _parse_date_param(date)
         if want is None:
             # mock 回放历史日时要直接按回放日查: 按今日查会命中内存回退窗口,
             # 丢掉早盘(内存只保留最近 N 个分钟点)且把响应日期标成今日
-            want = (_mock_replay_day() if kind == "mock" else None) or datetime.now(CN_TZ).date()
+            want = (_mock_replay_day() if kind == "mock" else None) or current_trade_date(sym)
         df = scheduler.store().list_day(sym, want, kind=kind)
         if df.is_empty():
             latest = scheduler.store().latest_day_with_data(sym, kind=kind, before=want)
@@ -170,6 +187,8 @@ def get_intraday(symbol: str, kind: str = "real", days: int = 1, date: str | Non
                 want = latest
                 df = scheduler.store().list_day(sym, want, kind=kind)
         effective_date = str(want)
+        if not df.is_empty():
+            used_days = [effective_date]
     df = _prefer_realtime_hk_source(sym, df, kind)
     resp = {
         "symbol": sym,
@@ -178,6 +197,7 @@ def get_intraday(symbol: str, kind: str = "real", days: int = 1, date: str | Non
     }
     if effective_date is not None:
         resp["date"] = effective_date
+    resp["dates"] = used_days
     return resp
 
 
@@ -192,16 +212,20 @@ def _parse_date_param(raw: str | None) -> date | None:
 
 
 def _session_day_of_df(df: Any) -> str:
-    """行情所属交易日 (YYYY-MM-DD): 取 df 最新 ts_ms 的日期, 失败回退真实今日。
+    """行情所属交易日 (YYYY-MM-DD): 取 df 最新 ts_ms 按标的所属市场口径换算。
 
     mock 回放历史日期时 tick 时间戳落在回放日, 闸门跨日复位必须用它,
     不能按挂钟日期 (否则 18 号回放会被当成 21 号, 与真实交易日状态串台)。
+    美股按美东 04:00 日界（北京日期会把美股盘中切成两天）。
     """
     try:
         if df is not None and not df.is_empty() and "ts_ms" in df.columns:
             ts = df["ts_ms"].max()
             if ts is not None and int(ts) > 0:
-                return datetime.fromtimestamp(int(ts) / 1000, CN_TZ).date().isoformat()
+                sym = ""
+                if "symbol" in df.columns and df.height > 0:
+                    sym = str(df["symbol"][0] or "")
+                return trade_date_of_ms(int(ts), sym).isoformat()
     except Exception:
         pass
     return datetime.now(CN_TZ).date().isoformat()
@@ -218,10 +242,16 @@ def get_intraday_batch(symbols: str, kind: str = "real") -> dict:
         raise HTTPException(status_code=400, detail="kind must be real/mock")
     syms = [s.strip().upper() for s in symbols.split(",") if s.strip()][:50]
     scheduler = fr_scheduler.FreeRealtimeScheduler.get_instance()
-    day = (_mock_replay_day() if kind == "mock" else None) or datetime.now(CN_TZ).date()
+    mock_day = _mock_replay_day() if kind == "mock" else None
     data: dict[str, list[dict]] = {}
     for sym in syms:
-        df = _prefer_realtime_hk_source(sym, scheduler.store().list_day(sym, day, kind=kind), kind)
+        day = mock_day or current_trade_date(sym)
+        df = scheduler.store().list_day(sym, day, kind=kind)
+        if df.is_empty():
+            latest = scheduler.store().latest_day_with_data(sym, kind=kind, before=day)
+            if latest is not None:
+                df = scheduler.store().list_day(sym, latest, kind=kind)
+        df = _prefer_realtime_hk_source(sym, df, kind)
         data[sym] = df.to_dicts() if not df.is_empty() else []
     return {"kind": kind, "data": data}
 
@@ -501,10 +531,12 @@ _ACCELERATIONS = (1, 3, 10, 30, 60, 120, 300, 600, 1200)
 _MIN_MOCK_SLEEP_SEC = 0.005
 # 高速 mock 回放批量刷盘间隔（秒）：避免每个 tick 全量重写 parquet 拖慢高速回放
 _MOCK_STORE_FLUSH_SEC = 0.5
-# mock 虚拟时钟起点白名单（"09:15" 早盘集合竞价起 / "10:30" 等其他交易时段点）
+# mock 虚拟时钟起点白名单（北京时间钟面）。
+# "16:00"/"17:00" = 美股全时段回放起点（美东 04:00 盘前，夏令时/冬令时分别对应北京 16:00/17:00）；
+# "09:00" = 美股夜盘起点（美东 20:00，冬令时对应北京 09:00）。
 _ALLOWED_START_TIMES = (
     "09:15", "09:30", "10:30", "11:00", "13:00", "14:00",
-    "21:30", "22:30",
+    "21:30", "22:30", "08:00", "09:00", "16:00", "17:00",
 )
 
 
@@ -928,6 +960,12 @@ def _mock_loop() -> None:
     try:
         initial_syms = scheduler.collect_symbols()
         if initial_syms:
+            if (
+                _test_state["config"].get("mode") == "real"
+                and _test_state["config"].get("replay_date")
+            ):
+                # 美股全时段回放：起点对齐回放交易日的时段锚点（盘前/开盘/夜盘）
+                mock_start = provider.align_replay_start(mock_start, initial_syms)
             base_start = provider.mock_session_start(initial_syms, mock_start)
     except Exception as e:
         logger.warning("mock session base init failed: %s", e)
@@ -961,10 +999,14 @@ def _mock_loop() -> None:
         else:
             # start_time <= 09:15：不需要 backfill，把 clock 设到 mock_start - interval
             # 让流式第一次 tick 落在 mock_start（与 backfill 后的衔接约定一致）
-            provider.set_mock_clock(mock_start - timedelta(seconds=interval_sec))
+            provider.set_mock_clock(
+                mock_start - timedelta(seconds=interval_sec), keep_date=True
+            )
     except Exception as e:
         logger.warning("mock backfill failed: %s", e)
-        provider.set_mock_clock(mock_start - timedelta(seconds=interval_sec))
+        provider.set_mock_clock(
+            mock_start - timedelta(seconds=interval_sec), keep_date=True
+        )
 
     # ── 接口 2：1-tick-per-interval 流式生成 ─
     # 已 backfill 过的标的集合：mock 运行中新加入的标的（三个模块开关/清单变化）
@@ -1005,7 +1047,7 @@ def _mock_loop() -> None:
             logger.warning("mock incremental backfill failed: %s", e)
         finally:
             if saved_clock is not None:
-                provider.set_mock_clock(saved_clock)
+                provider.set_mock_clock(saved_clock, keep_date=True)
 
     last_store_flush = time.monotonic()
     while True:

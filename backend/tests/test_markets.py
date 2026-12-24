@@ -353,20 +353,61 @@ def test_is_trading_now_hk_sessions(hour, minute, expected):
 @pytest.mark.parametrize(
     ("hour", "minute", "expected"),
     [
-        (21, 30, True),  # US open (DST window) is inclusive
-        (21, 29, False),
-        (23, 0, True),
+        (0, 0, True),
         (3, 59, True),
-        (4, 0, True),  # 04:00 belongs to the 22:30-05:00 winter window
+        (4, 0, True),
         (4, 59, True),
-        (5, 0, False),  # all US windows closed at 05:00
-        (12, 0, False),
-        (20, 0, False),
+        (5, 0, True),
+        (12, 0, True),
+        (20, 0, True),
+        (21, 30, True),
+        (23, 0, True),
     ],
 )
-def test_is_trading_now_us_cross_midnight_sessions(hour, minute, expected):
-    # The union of the DST (21:30-04:00) and non-DST (22:30-05:00) windows.
-    assert is_trading_now(MARKET_US, _bj(hour, minute)) is expected
+def test_is_trading_now_us_24x5_weekday(hour, minute, expected):
+    # 美股按 24×5 交易（含盘前/盘中/盘后/夜盘）；北京 2026-07-07 周二全天
+    # 对应美东周一 12:00 → 周二 12:00，均处于周一~周五连续开市窗口内。
+    t = datetime(2026, 7, 7, hour, minute, tzinfo=CN_TZ)
+    assert is_trading_now(MARKET_US, t) is expected
+
+
+def test_is_us_market_open_weekend_boundaries():
+    from app.markets import US_TZ
+
+    def et(y, mo, d, h, mi):
+        return datetime(y, mo, d, h, mi, tzinfo=US_TZ)
+
+    # 2026-12-25 周五 / 12-26 周六 / 12-27 周日
+    assert is_trading_now(MARKET_US, et(2026, 12, 25, 19, 59)) is True
+    assert is_trading_now(MARKET_US, et(2026, 12, 25, 20, 0)) is False
+    assert is_trading_now(MARKET_US, et(2026, 12, 26, 12, 0)) is False
+    assert is_trading_now(MARKET_US, et(2026, 12, 27, 19, 59)) is False
+    assert is_trading_now(MARKET_US, et(2026, 12, 27, 20, 0)) is True
+    assert is_trading_now(MARKET_US, et(2026, 12, 27, 23, 0)) is True
+
+
+def test_us_trade_date_boundaries_winter_and_summer():
+    from app.markets import current_trade_date, trade_date_of_ms, us_trade_date
+
+    def bj(y, mo, d, h, mi):
+        return datetime(y, mo, d, h, mi, tzinfo=CN_TZ)
+
+    # 冬令时 EST：北京 04:30 = 美东前一日 15:30（仍属前一交易日）
+    assert us_trade_date(bj(2026, 12, 23, 4, 30)).isoformat() == "2026-12-22"
+    # 北京 17:00 = 美东 04:00，进入新交易日
+    assert us_trade_date(bj(2026, 12, 23, 17, 0)).isoformat() == "2026-12-23"
+    # 北京 22:00 = 美东 09:00 盘中，同一交易日
+    assert us_trade_date(bj(2026, 12, 23, 22, 0)).isoformat() == "2026-12-23"
+    # 北京次日 03:59 = 美东 14:59，仍属同一交易日
+    assert us_trade_date(bj(2026, 12, 24, 3, 59)).isoformat() == "2026-12-23"
+    # 夏令时 EDT：北京 16:00 = 美东 04:00
+    assert us_trade_date(bj(2026, 7, 15, 15, 59)).isoformat() == "2026-07-14"
+    assert us_trade_date(bj(2026, 7, 15, 16, 0)).isoformat() == "2026-07-15"
+
+    ts = int(bj(2026, 12, 23, 22, 0).timestamp() * 1000)
+    assert trade_date_of_ms(ts, "NVDA.US").isoformat() == "2026-12-23"
+    assert trade_date_of_ms(ts, "600000.SH").isoformat() == "2026-12-23"
+    assert current_trade_date("NVDA.US", bj(2026, 12, 23, 10, 0)).isoformat() == "2026-12-22"
 
 
 def test_is_trading_now_accepts_naive_datetime():

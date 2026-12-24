@@ -19,7 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import date, datetime, time as dt_time, timedelta
 from pathlib import Path
 
 from app.markets import CN_TZ, US_TZ
@@ -336,27 +336,166 @@ def parse_tencent_mkline(raw_bars: list[list], date_str: str,
     return _parse_day_from_bars(unified, date_str, span_min)
 
 
+def _us_day_start_et(date_str: str) -> datetime:
+    """美股交易日 D 的起点: 美东 D 04:00（ET 04:00 日界）。"""
+    return datetime.combine(date.fromisoformat(date_str), dt_time(4, 0), tzinfo=US_TZ)
+
+
+def _us_day_from_bars(bars: list[dict], date_str: str,
+                      pre_close: float | None, source: str) -> dict:
+    """美股 day 结构: bar.m 为相对 ET 04:00 日界的「结束分钟」(1..1440)。
+
+    全时段（盘前/盘中/盘后/夜盘）共 1440 根/分钟，跨 ET 日界不换日，
+    与前端 usDays 连续轴、mock._replay_row 的相对分钟口径一致。
+    """
+    uniq: dict[int, dict] = {}
+    for b in bars:
+        m = int(b["m"])
+        if m < 1 or m > 1440:
+            continue
+        uniq[m] = {**b, "m": m}
+    out = [uniq[k] for k in sorted(uniq)]
+    for i, bar in enumerate(out):
+        prev_m = out[i - 1]["m"] if i > 0 else 0
+        span = bar["m"] - prev_m
+        bar["span"] = span if 0 < span <= 30 else 1
+    return {"date": date_str, "pre_close": pre_close, "bars": out, "source": source}
+
+
 def parse_eastmoney_us_kline(rows: list, date_str: str, span_min: int) -> dict:
-    """东财美股 K 线（北京时间）→ 美东口径 day 结构，仅保留常规 09:30-16:00 ET。"""
-    unified: list[dict] = []
+    """东财美股 K 线（北京时间）→ 美东全时段 day 结构。
+
+    东财一般只返回常规时段；是否过滤时段交给调用方/前端，这里不再一刀切丢弃，
+    统一按「相对 ET 04:00 日界的结束分钟」落位，与本地 tick 聚合口径一致。
+    """
+    start_et = _us_day_start_et(date_str)
+    end_et = start_et + timedelta(days=1)
+    bars: list[dict] = []
     for row in rows:
         try:
             parts = str(row).split(",")
             dt_cn = datetime.strptime(parts[0].strip(), "%Y-%m-%d %H:%M").replace(tzinfo=CN_TZ)
             dt_et = dt_cn.astimezone(US_TZ)
-            m = dt_et.hour * 60 + dt_et.minute
-            if m < 9 * 60 + 30 or m > 16 * 60:
+            if not (start_et <= dt_et < end_et):
                 continue
-            unified.append({
-                "dt": dt_et,
+            rel_end = int((dt_et - start_et).total_seconds() // 60)
+            if rel_end <= 0:
+                rel_end = 1
+            bars.append({
+                "m": rel_end,
                 "o": float(parts[1]), "c": float(parts[2]),
                 "h": float(parts[3]), "l": float(parts[4]),
                 "v": float(parts[5]) / 100.0, "amt": float(parts[6]),
-                "source": "eastmoney_us",
             })
         except (ValueError, TypeError, IndexError):
             continue
-    return _parse_day_from_bars(unified, date_str, span_min)
+    pre_close = _eastmoney_last_close_before(rows, date_str)
+    return _us_day_from_bars(bars, date_str, pre_close, "eastmoney_us")
+
+
+def _local_realtime_day(symbol: str, date_str: str) -> dict | None:
+    """用本地 free_realtime 真实落盘 tick 聚合出美股全时段分钟 bar。
+
+    落盘分区即 ET 04:00 日界（trade_date=D 覆盖 ET D 04:00 → D+1 04:00），
+    含盘前/盘中/盘后/夜盘，是 mock 全时段回放的首选源（东财只有常规时段）。
+    """
+    try:
+        import polars as pl
+
+        from app.config import settings
+
+        path = (
+            settings.data_dir / "user_data" / "free_realtime" / "real" / date_str
+            / f"{symbol.strip().upper()}.parquet"
+        )
+        if not path.exists():
+            return None
+        df = pl.read_parquet(path)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("local realtime replay read failed %s %s: %s", symbol, date_str, e)
+        return None
+    if df.is_empty() or "ts_ms" not in df.columns or "last_price" not in df.columns:
+        return None
+    try:
+        cols = [c for c in ("ts_ms", "last_price", "volume", "amount", "prev_close") if c in df.columns]
+        rows = df.select(cols).sort("ts_ms").to_dicts()
+    except Exception:  # noqa: BLE001
+        return None
+    start_et = _us_day_start_et(date_str)
+    end_et = start_et + timedelta(days=1)
+    # rel 分钟桶: key = 分钟相对日界起点 (0..1439)
+    buckets: dict[int, dict] = {}
+    prev_vol: float | None = None
+    prev_amt: float | None = None
+    prev_close: float | None = None
+    for r in rows:
+        ts = int(r.get("ts_ms") or 0)
+        if ts <= 0:
+            continue
+        et = datetime.fromtimestamp(ts / 1000, US_TZ)
+        if not (start_et <= et < end_et):
+            continue
+        price = float(r.get("last_price") or 0)
+        if price <= 0:
+            continue
+        if prev_close is None:
+            pc = r.get("prev_close")
+            try:
+                if pc is not None and float(pc) > 0:
+                    prev_close = float(pc)
+            except (TypeError, ValueError):
+                pass
+        vol = float(r.get("volume") or 0)
+        amt = float(r.get("amount") or 0)
+        if prev_vol is None:
+            # 首条快照只作为基数（累计量含盘前残留），不整笔计入首分钟成交量
+            dv, da = 0.0, 0.0
+        else:
+            dv = vol - prev_vol if vol >= prev_vol else 0.0
+            da = amt - prev_amt if amt >= prev_amt else 0.0
+        prev_vol, prev_amt = vol, amt
+        rel = int((et - start_et).total_seconds() // 60)
+        b = buckets.get(rel)
+        if b is None:
+            buckets[rel] = {
+                "m": rel + 1, "o": price, "c": price, "h": price, "l": price,
+                "v": dv, "amt": da,
+            }
+        else:
+            b["c"] = price
+            if price > b["h"]:
+                b["h"] = price
+            if price < b["l"]:
+                b["l"] = price
+            b["v"] += dv
+            b["amt"] += da
+    if not buckets:
+        return None
+    day = _us_day_from_bars(list(buckets.values()), date_str, prev_close, "free_realtime")
+    return day if day["bars"] else None
+
+
+def _local_realtime_dates(symbol: str) -> list[str]:
+    """本地 free_realtime/real 分区中该标的有数据的交易日（降序）。"""
+    try:
+        from app.config import settings
+
+        root = settings.data_dir / "user_data" / "free_realtime" / "real"
+        if not root.exists():
+            return []
+        out: list[str] = []
+        for sub in root.iterdir():
+            if not sub.is_dir():
+                continue
+            try:
+                date.fromisoformat(sub.name)
+            except ValueError:
+                continue
+            if (sub / f"{symbol.strip().upper()}.parquet").exists():
+                out.append(sub.name)
+        return sorted(out, reverse=True)
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def parse_eastmoney_hk_kline(rows: list, date_str: str, span_min: int) -> dict:
@@ -543,14 +682,16 @@ def list_replay_dates(symbol: str) -> list[str]:
     if cached and now_ts < cached[0]:
         return list(cached[1])
     local_dates = _cached_bar_dates(symbol)
+    hk = _is_hk_symbol(symbol)
+    us = _is_us_symbol(symbol)
+    # 美股: 本地 free_realtime 落盘分区（含夜盘全时段）优先纳入可回放日期
+    local_rt_dates = _local_realtime_dates(symbol) if us else []
     meta = _read_dates_meta(symbol)
     if meta is not None and now_ts - meta[0] < _DATES_META_TTL:
-        dates = _merge_dates(meta[1], local_dates)
+        dates = _merge_dates(meta[1], local_dates, local_rt_dates)
         if dates:
             _dates_cache[symbol] = (now_ts + _DATES_CACHE_TTL, dates)
             return dates
-    hk = _is_hk_symbol(symbol)
-    us = _is_us_symbol(symbol)
     raw: list = []
     fetch_error: Exception | None = None
     try:
@@ -600,12 +741,12 @@ def list_replay_dates(symbol: str) -> list[str]:
                 if d not in network_dates:
                     network_dates.append(d)
     if fetch_error is not None and not network_dates:
-        fallback = _merge_dates(meta[1] if meta else [], local_dates)
+        fallback = _merge_dates(meta[1] if meta else [], local_dates, local_rt_dates)
         if fallback:
             _dates_cache[symbol] = (now_ts + _DATES_CACHE_TTL, fallback)
         return fallback
     network_dates.sort(reverse=True)
-    dates = _merge_dates(network_dates, local_dates)
+    dates = _merge_dates(network_dates, local_dates, local_rt_dates)
     _dates_cache[symbol] = (now_ts + _DATES_CACHE_TTL, dates)
     if dates:
         _write_dates_meta(symbol, dates, now_ts)
@@ -617,7 +758,9 @@ def _day_from_source(symbol: str, date_str: str, source: str,
     """从指定源拉原始数据并解析出目标日; 该日无数据返回 None。"""
     day: dict | None = None
     try:
-        if source == "eastmoney_us":
+        if source == "free_realtime":
+            day = _local_realtime_day(symbol, date_str)
+        elif source == "eastmoney_us":
             day = parse_eastmoney_us_kline(
                 _eastmoney_us_kline(symbol, span_min, datalen), date_str, span_min
             )
@@ -660,7 +803,10 @@ def fetch_minute_bars(symbol: str, date_str: str, use_cache: bool = True) -> dic
     # 来源链: A 股 腾讯1分 → 新浪5分 → 腾讯15分;
     # 港股 东财1分 → 5分 → 15分 → 腾讯当日分钟分时 → 腾讯5日分钟分时 (历史日兜底)
     if _is_us_symbol(symbol):
+        # 首选本地 free_realtime 真实落盘（全时段含夜盘/盘前/盘后）；
+        # 无本地数据时回退东财分钟线（仅常规时段）
         sources = (
+            ("free_realtime", 1, 0),
             ("eastmoney_us", 1, 1000),
             ("eastmoney_us", 5, 1000),
             ("eastmoney_us", 15, 1000),

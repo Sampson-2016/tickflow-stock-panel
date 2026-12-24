@@ -123,7 +123,9 @@ def _parse_sina_us_et(raw: str, ref_dt: datetime) -> datetime | None:
 
 def _us_trade_date(dt_et: datetime) -> date:
     """美股交易日以美东 04:00 为日界（盘前 04:00 至次日 04:00 夜盘）。"""
-    return (dt_et.astimezone(US_TZ) - timedelta(hours=4)).date()
+    from app.markets import us_trade_date
+
+    return us_trade_date(dt_et)
 
 
 # ── 符号转换 ───────────────────────────────────────────────────

@@ -27,20 +27,33 @@ const QK = ['free-realtime-test'] as const
 const collectKey = () => [...QK, 'collect-symbols'] as const
 // mock 虚拟时钟起点白名单（与后端 _ALLOWED_START_TIMES 一致）
 const START_TIMES = [
-  '09:15', '09:30', '10:30', '11:00', '13:00', '14:00',
-  '21:30', '22:30',
+  '08:00', '09:00', '09:15', '09:30', '10:30', '11:00', '13:00', '14:00',
+  '16:00', '17:00', '21:30', '22:30',
 ] as const
 
-/** 指定日期(默认今天)美股常规开盘对应的北京时间（自动处理夏令时/冬令时） */
-function usOpenBeijing(replayDate?: string): string {
+function usIsDst(replayDate?: string): boolean {
   const d = replayDate ? new Date(`${replayDate}T12:00:00Z`) : new Date()
   const name = new Intl.DateTimeFormat('en-US', {
     timeZone: 'America/New_York',
     timeZoneName: 'shortOffset',
   }).formatToParts(d).find((p) => p.type === 'timeZoneName')?.value ?? 'GMT-5'
   const m = name.match(/GMT([+-])(\d+)/)
-  const isDst = !!m && m[1] === '-' && Number(m[2]) <= 4
-  return isDst ? '21:30' : '22:30'
+  return !!m && m[1] === '-' && Number(m[2]) <= 4
+}
+
+/** 指定日期(默认今天)美股常规开盘对应的北京时间（自动处理夏令时/冬令时） */
+function usOpenBeijing(replayDate?: string): string {
+  return usIsDst(replayDate) ? '21:30' : '22:30'
+}
+
+/** 美股盘前全时段起点（美东 04:00，交易日 24h 回放起点）对应的北京时间 */
+function usPreBeijing(replayDate?: string): string {
+  return usIsDst(replayDate) ? '16:00' : '17:00'
+}
+
+/** 美股夜盘起点（美东 20:00）对应的北京时间（夏令时/冬令时下个自然日早晨） */
+function usNightBeijing(replayDate?: string): string {
+  return usIsDst(replayDate) ? '08:00' : '09:00'
 }
 
 export function FreeRealtimeTestPage() {
@@ -376,7 +389,9 @@ export function FreeRealtimeTestPage() {
             <span className="text-sm text-muted-foreground">
               mock 时间起点
               <span className="ml-1 text-xs text-muted-foreground/70">
-                北京钟面时间（1x 即真实交易节奏；最高 1200x）。美股常规开盘美东 09:30 =
+                北京钟面时间（1x 即真实交易节奏；最高 1200x）。美股全时段（美东 04:00 盘前）起点 =
+                北京 {usPreBeijing(mode === 'real' && replayDate ? replayDate : undefined)}，夜盘（美东 20:00）起点 =
+                北京 {usNightBeijing(mode === 'real' && replayDate ? replayDate : undefined)}，常规开盘美东 09:30 =
                 北京 {usOpenBeijing(mode === 'real' && replayDate ? replayDate : undefined)}
                 （夏令时/冬令时自动切换）
               </span>
