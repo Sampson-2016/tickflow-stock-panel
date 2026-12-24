@@ -2540,6 +2540,124 @@ class PositionTStore:
 
 
 # ================================================================
+# 多股同列组合持久化 (后端)
+# ================================================================
+
+_GRID_PRESETS_LOCK = threading.RLock()
+_MAX_GRID_PRESETS = 20
+
+
+def _int_in_range(raw: Any, lo: int, hi: int, default: int) -> int:
+    try:
+        n = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, n))
+
+
+class GridPresetStore:
+    """多股同列已保存组合 (别名+行列+置顶选股+顺序): data/user_data/grid_presets.json。
+
+    整包原子替换 (前端一次性 PUT 整个数组 + active_id)，换浏览器/清缓存不丢、
+    多设备一致; 前端仍保留 localStorage 做首屏缓存/离线兜底。
+    """
+
+    def __init__(self, data_dir: Path | None = None) -> None:
+        self._dir = Path(data_dir) if data_dir is not None else settings.data_dir
+
+    @property
+    def path(self) -> Path:
+        return self._dir / "user_data" / "grid_presets.json"
+
+    def get_state(self) -> dict[str, Any]:
+        with _GRID_PRESETS_LOCK:
+            try:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                return {"presets": [], "active_id": None, "updated_at": 0}
+            if not isinstance(raw, dict):
+                return {"presets": [], "active_id": None, "updated_at": 0}
+            try:
+                presets = self._clean_presets(raw.get("presets"))
+            except ValueError:
+                presets = []
+            active_id = raw.get("active_id")
+            if not isinstance(active_id, str) or not any(
+                p["id"] == active_id for p in presets
+            ):
+                active_id = None
+            try:
+                updated_at = float(raw.get("updated_at") or 0)
+            except (TypeError, ValueError):
+                updated_at = 0.0
+            return {"presets": presets, "active_id": active_id, "updated_at": updated_at}
+
+    def put_state(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(payload, dict):
+            raise ValueError("payload 必须是对象")
+        presets = self._clean_presets(payload.get("presets") or [])
+        active_id = payload.get("active_id")
+        if not isinstance(active_id, str) or not any(
+            p["id"] == active_id for p in presets
+        ):
+            active_id = None
+        state = {
+            "presets": presets,
+            "active_id": active_id,
+            "updated_at": int(time.time() * 1000),
+        }
+        with _GRID_PRESETS_LOCK:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self.path)
+        return state
+
+    @staticmethod
+    def _clean_presets(raw: Any) -> list[dict[str, Any]]:
+        if raw is None:
+            return []
+        if not isinstance(raw, list):
+            raise ValueError("presets 必须是数组")
+        out: list[dict[str, Any]] = []
+        seen: set[str] = set()
+
+        def _symbols(v: Any) -> list[str]:
+            if not isinstance(v, list):
+                return []
+            syms = [
+                str(x).strip().upper()
+                for x in v
+                if isinstance(x, str) and str(x).strip()
+            ]
+            return syms[:100]
+
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("id") or "").strip()[:64]
+            name = str(item.get("name") or "").strip()[:24]
+            if not pid or not name or pid in seen:
+                continue
+            seen.add(pid)
+            entry: dict[str, Any] = {
+                "id": pid,
+                "name": name,
+                "cols": _int_in_range(item.get("cols"), 1, 5, 2),
+                "rows": _int_in_range(item.get("rows"), 1, 5, 2),
+                "pinned": _symbols(item.get("pinned")),
+                "order": _symbols(item.get("order")),
+            }
+            updated = item.get("updatedAt")
+            if isinstance(updated, (int, float)) and updated > 0:
+                entry["updatedAt"] = int(updated)
+            out.append(entry)
+            if len(out) >= _MAX_GRID_PRESETS:
+                break
+        return out
+
+
+# ================================================================
 # 分钟 bar 归约 (1 分钟 OHLC + 分钟量差分 + 跨日持久化)
 # ================================================================
 
@@ -2854,6 +2972,87 @@ class _TSignalRuntime:
         self.last_mock_now_ms = 0
         return self.intraday.clear_memory()
 
+    def export_state(self) -> dict[str, Any]:
+        """导出跨进程重启需保留的闸门/冷却状态 (JSON 可序列化)。
+
+        进程重启(uvicorn --reload / 手动重启)会清空内存态, 若不落盘,
+        重启后同一档位仍成立的条件会立刻再次 fire → 同一价位秒级重复推送。
+        """
+        snap = self.gate.snapshot()
+
+        def _enc(d: dict[Any, Any]) -> list[Any]:
+            return [[list(k) if isinstance(k, tuple) else k, v] for k, v in d.items()]
+
+        return {
+            "active": _enc(snap["active"]),
+            "last_fire": _enc(snap["last_fire"]),
+            "day": snap["day"],
+            "last_symbol_fire": dict(self.last_symbol_fire),
+            "symbol_day_budget": dict(self.symbol_day_budget),
+            "last_side_signal": {
+                sym: {
+                    "side": s.side,
+                    "price": s.price,
+                    "score": s.score,
+                    "ts_ms": s.ts_ms,
+                }
+                for sym, s in self.last_side_signal.items()
+            },
+        }
+
+    def import_state(self, state: dict[str, Any]) -> bool:
+        """从 export_state() 结果恢复; 仅恢复「今天」的状态 (跨日作废)。"""
+        if not isinstance(state, dict):
+            return False
+        day = str(state.get("day") or "")
+        if not day or day != datetime.now().strftime("%Y-%m-%d"):
+            return False
+
+        def _dec(items: Any) -> dict[Any, Any]:
+            out: dict[Any, Any] = {}
+            for item in items or []:
+                if not isinstance(item, (list, tuple)) or len(item) != 2:
+                    continue
+                k, v = item
+                if isinstance(k, list):
+                    k = tuple(k)
+                out[k] = v
+            return out
+
+        active = _dec(state.get("active"))
+        last_fire = _dec(state.get("last_fire"))
+        try:
+            self.gate.restore({"active": active, "last_fire": last_fire, "day": day})
+            self.last_symbol_fire = {
+                str(k): float(v) for k, v in (state.get("last_symbol_fire") or {}).items()
+            }
+            self.symbol_day_budget = {
+                str(k): int(v) for k, v in (state.get("symbol_day_budget") or {}).items()
+            }
+            restored_side: dict[str, TSignal] = {}
+            for sym, d in (state.get("last_side_signal") or {}).items():
+                if not isinstance(d, dict):
+                    continue
+                restored_side[str(sym)] = TSignal(
+                    kind="",
+                    symbol=str(sym),
+                    name="",
+                    ts_ms=int(d.get("ts_ms") or 0),
+                    price=float(d.get("price") or 0),
+                    prev_close=0.0,
+                    change_pct=0.0,
+                    detail="",
+                    severity="",
+                    source="real",
+                    side=str(d.get("side") or ""),
+                    score=float(d.get("score") or 0),
+                )
+            self.last_side_signal = restored_side
+        except Exception as e:  # noqa: BLE001
+            logger.warning("t-signal: 恢复运行时状态失败: %s", e)
+            return False
+        return True
+
 
 # ================================================================
 # 后台轮询线程
@@ -2877,6 +3076,13 @@ class TSignalPoller:
         self._outcomes = OutcomeTracker(settings.data_dir)
         self._pusher = FeishuPusher()
         self._pusher.on_fail = self._on_push_fail
+        # 闸门/冷却状态持久化: 重启(--reload)后恢复今日状态, 避免同一档位重复 fire
+        self._runtime_state_path = (
+            settings.data_dir / "user_data" / "t_signal_runtime_state.json"
+        )
+        self._runtime_state_lock = threading.Lock()
+        self._runtime_state_sig = ""
+        self._restore_real_runtime_state()
         # 推送失败回滚: (runtime, 闸门快照, 回滚信号数); 由 _score_and_gate 在放行后写入
         self._pending_rollback: tuple[_TSignalRuntime, dict, Any] | None = None
         # 今日信号计数会被内部轮询线程与调度器线程并发读写，用锁保护
@@ -2894,6 +3100,43 @@ class TSignalPoller:
 
     def _runtime(self, source: str) -> _TSignalRuntime:
         return self._real if source == "real" else self._mock
+
+    def _restore_real_runtime_state(self) -> None:
+        """启动时恢复今日闸门/冷却状态 (仅 real; mock 虚拟时钟状态不落盘)。"""
+        try:
+            if not self._runtime_state_path.exists():
+                return
+            raw = json.loads(self._runtime_state_path.read_text(encoding="utf-8"))
+        except Exception as e:  # noqa: BLE001
+            logger.debug("t-signal runtime state load failed: %s", e)
+            return
+        state = raw.get("real") if isinstance(raw, dict) else None
+        if not isinstance(state, dict):
+            return
+        if self._real.import_state(state):
+            self._runtime_state_sig = json.dumps(state, ensure_ascii=False, sort_keys=True)
+            logger.info(
+                "t-signal: 已恢复重启前的闸门/冷却状态 (day=%s, active=%d)",
+                state.get("day"), len(state.get("active") or []),
+            )
+
+    def _persist_real_runtime_state(self) -> None:
+        """状态变化时才写盘; 先于 t_signals.jsonl 写入, 减少重启竞态。"""
+        try:
+            state = self._real.export_state()
+            sig = json.dumps(state, ensure_ascii=False, sort_keys=True)
+            if sig == self._runtime_state_sig:
+                return
+            with self._runtime_state_lock:
+                self._runtime_state_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._runtime_state_path.with_suffix(".json.tmp")
+                tmp.write_text(
+                    json.dumps({"real": state}, ensure_ascii=False), encoding="utf-8"
+                )
+                os.replace(tmp, self._runtime_state_path)
+                self._runtime_state_sig = sig
+        except Exception as e:  # noqa: BLE001
+            logger.debug("t-signal runtime state persist failed: %s", e)
 
     def _sync_daily_repo(self) -> None:
         repo = _get_repo_from_app()
@@ -3358,10 +3601,16 @@ class TSignalPoller:
                 symbol_day_budget[f"{day}|{s.symbol}"] = (
                     symbol_day_budget.get(f"{day}|{s.symbol}", 0) + 1
                 )
+                # 先落闸门状态再写信号记录: 即便写盘后立刻触发重启, 恢复的状态
+                # 也能阻止同一档位在下一轮重复 fire
+                if source == "real":
+                    self._persist_real_runtime_state()
                 self._store.append(s)
                 self._outcomes.track(s.to_dict())
         # 本轮未出现的 (symbol, kind, side) 视为条件解除 → 静默复位
         gate.sweep(seen)
+        if source == "real":
+            self._persist_real_runtime_state()
         self._pending_rollback = (runtime, snapshot, list(accepted)) if accepted else None
         return accepted
 
@@ -3440,6 +3689,8 @@ class TSignalPoller:
                 if runtime.symbol_day_budget[bkey] <= 0:
                     runtime.symbol_day_budget.pop(bkey, None)
         self._pending_rollback = None
+        if runtime is self._real:
+            self._persist_real_runtime_state()
         logger.warning(
             "t-signal: 飞书推送失败, 已回滚闸门快照 (%d 条信号), 下一轮条件仍成立时将重推",
             len(accepted),
@@ -3607,6 +3858,24 @@ def get_stats(days: int = 5) -> dict[str, Any]:
     days = min(max(days, 1), 30)
     items = POLLER.outcomes().stats(days=days)
     return {"days": days, "items": items, "count": len(items)}
+
+
+# ── 多股同列组合 (后端持久化) ─────────────────────────────────
+
+
+@router.get("/grid-presets")
+def get_grid_presets() -> dict[str, Any]:
+    """多股同列已保存组合: 别名 + 行列 + 置顶选股 + 顺序 + 当前激活 id。"""
+    return GridPresetStore().get_state()
+
+
+@router.put("/grid-presets")
+def put_grid_presets(payload: dict[str, Any]) -> dict[str, Any]:
+    """整包保存组合 (原子替换); 非法结构返回 400。"""
+    try:
+        return GridPresetStore().put_state(payload)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 # ── 持仓 T 列表 CRUD ──────────────────────────────────────────

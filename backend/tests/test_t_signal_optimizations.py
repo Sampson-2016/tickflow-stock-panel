@@ -383,6 +383,35 @@ class TestScoreAndGate:
         )
         assert captured["day"] == datetime.now().strftime("%Y-%m-%d")
 
+    def test_gate_state_persists_across_restart(self, fresh_module):
+        """重启(--reload)后恢复今日闸门/冷却状态: 同一档位不重复 fire, 恶化跨档仍可升级。"""
+        import time as _time
+
+        mod = fresh_module
+        mod.save_config({"cooldown_seconds": 90, "signal_score_threshold": 60})
+        cfg = {
+            **mod.load_config(),
+            "cooldown_seconds": 90,
+            "min_symbol_interval_sec": 0,
+            "max_daily_signals_per_symbol": 0,
+            "symbol_overrides": {},
+        }
+        now_ms = int(_time.time() * 1000)
+        p1 = mod.TSignalPoller()
+        first = _sig(mod, kind=mod.KIND_GRID, side="sell", score=100.0, ts_ms=now_ms)
+        first.gate_level = 1
+        assert len(p1._score_and_gate([first], cfg, now_ms=now_ms)) == 1
+        # 模拟进程重启: 新 poller 从同一数据目录恢复状态
+        p2 = mod.TSignalPoller()
+        same = _sig(mod, kind=mod.KIND_GRID, side="sell", score=100.0, ts_ms=now_ms + 4_000)
+        same.gate_level = 1
+        assert p2._score_and_gate([same], cfg, now_ms=now_ms + 4_000) == []
+        # 恶化到新档位且过冷却 → 升级重报 (同向滞回要求顺向再走出波段: 卖方向上 1%)
+        deeper = _sig(mod, kind=mod.KIND_GRID, side="sell", score=100.0,
+                      ts_ms=now_ms + 95_000, price=10.1)
+        deeper.gate_level = 2
+        assert len(p2._score_and_gate([deeper], cfg, now_ms=now_ms + 95_000)) == 1
+
     def test_budget_blocked_candidate_keeps_active_state(
         self, fresh_module, monkeypatch
     ):
@@ -2315,6 +2344,10 @@ class TestSymbolOverrides:
                 },
             },
         }
+        # 闸门/冷却状态现已持久化(重启恢复): 这里模拟「全新状态」先清掉状态文件
+        (mod.settings.data_dir / "user_data" / "t_signal_runtime_state.json").unlink(
+            missing_ok=True
+        )
         p2 = mod.TSignalPoller()
         assert len(p2._score_and_gate(
             [_sig(mod, kind=mod.KIND_PRICE, side="buy", score=60, symbol="588330.SH", change_pct=3.5)], cfg_budget,

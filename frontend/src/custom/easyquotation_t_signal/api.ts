@@ -30,6 +30,8 @@ export const tSignalApi = {
   removePosition: api.tSignalRemovePosition,
   reorderPositions: api.tSignalReorderPositions,
   setPositionEnabled: api.tSignalSetPositionEnabled,
+  getGridPresets: api.tSignalGetGridPresets,
+  putGridPresets: api.tSignalPutGridPresets,
   intraday: api.tSignalIntraday,
   kospiIntraday: api.tSignalKospiIntraday,
   dailyRegime: api.tSignalDailyRegime,

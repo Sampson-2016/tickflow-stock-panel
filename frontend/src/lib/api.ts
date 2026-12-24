@@ -3583,6 +3583,48 @@ export const api = {  health: () => request<{ status: string; version: string; m
     }>(`/api/custom/t-signal/positions/${symbol}`, {
       method: 'PUT', body: JSON.stringify({ enabled }),
     }),
+  // 多股同列组合 (别名 + 行列 + 置顶选股 + 顺序) 后端持久化: 换浏览器/设备不丢
+  tSignalGetGridPresets: () =>
+    request<{
+      presets: Array<{
+        id: string
+        name: string
+        cols: number
+        rows: number
+        pinned: string[]
+        order: string[]
+        updatedAt?: number
+      }>
+      active_id: string | null
+      updated_at: number
+    }>('/api/custom/t-signal/grid-presets'),
+  tSignalPutGridPresets: (payload: {
+    presets: Array<{
+      id: string
+      name: string
+      cols: number
+      rows: number
+      pinned: string[]
+      order: string[]
+      updatedAt?: number
+    }>
+    active_id: string | null
+  }) =>
+    request<{
+      presets: Array<{
+        id: string
+        name: string
+        cols: number
+        rows: number
+        pinned: string[]
+        order: string[]
+        updatedAt?: number
+      }>
+      active_id: string | null
+      updated_at: number
+    }>('/api/custom/t-signal/grid-presets', {
+      method: 'PUT', body: JSON.stringify(payload),
+    }),
   tSignalIntraday: (symbol: string) =>
     request<{ symbol: string; bars: Array<{ ts_ms: number; price: number; volume: number | null }>; count: number }>(
       `/api/custom/t-signal/positions/${symbol}/intraday`,

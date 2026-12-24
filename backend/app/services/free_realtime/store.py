@@ -60,6 +60,8 @@ class RealtimeStore:
         # 延迟落盘缓冲: kind -> symbol -> rows (高速 mock 回放批量 flush, 避免每 tick 重写 parquet)
         self._pending: dict[str, dict[str, list[dict]]] = {"real": {}, "mock": {}}
         self._lock = threading.RLock()
+        # parquet 读改写互斥: 调度器实时落盘与历史分时补全可能并发写同一文件
+        self._io_lock = threading.Lock()
         # 已落盘的 (kind, trade_date, symbol) 集合，避免重复检查文件存在
         self._touched: set[tuple[str, str, str]] = set()
 
@@ -125,23 +127,69 @@ class RealtimeStore:
             d = row.get("trade_date")
             if d:
                 by_date.setdefault(str(d), []).append(row)
-        for trade_date, day_rows in by_date.items():
-            try:
-                day_dir = _root(self._data_dir, kind) / trade_date
-                day_dir.mkdir(parents=True, exist_ok=True)
-                path = day_dir / f"{symbol}.parquet"
-                new_df = pl.DataFrame(day_rows, schema=FREE_REALTIME_SCHEMA).select(FREE_REALTIME_COLUMNS)
-                if path.exists():
-                    # 读取已有 + 合并 + 按 ts_ms 去重 + 排序
-                    old = pl.read_parquet(path)
-                    merged = pl.concat([old, new_df]).unique(
-                        subset=["symbol", "ts_ms"], keep="last"
-                    ).sort("ts_ms")
-                    merged.write_parquet(path)
-                else:
-                    new_df.write_parquet(path)
-            except Exception as e:
-                logger.warning("free_realtime flush failed kind=%s sym=%s: %s", kind, symbol, e)
+        with self._io_lock:
+            for trade_date, day_rows in by_date.items():
+                try:
+                    day_dir = _root(self._data_dir, kind) / trade_date
+                    day_dir.mkdir(parents=True, exist_ok=True)
+                    path = day_dir / f"{symbol}.parquet"
+                    new_df = pl.DataFrame(day_rows, schema=FREE_REALTIME_SCHEMA).select(FREE_REALTIME_COLUMNS)
+                    if path.exists():
+                        # 读取已有 + 合并 + 按 ts_ms 去重 + 排序
+                        old = pl.read_parquet(path)
+                        merged = pl.concat([old, new_df]).unique(
+                            subset=["symbol", "ts_ms"], keep="last"
+                        ).sort("ts_ms")
+                        merged.write_parquet(path)
+                    else:
+                        new_df.write_parquet(path)
+                except Exception as e:
+                    logger.warning("free_realtime flush failed kind=%s sym=%s: %s", kind, symbol, e)
+
+    def merge_history(self, df: pl.DataFrame, kind: str = "real") -> int:
+        """把历史分时补全行合并进已落盘 parquet（不写内存窗口；已有实时行优先）。
+
+        盘中新加入的标的只有加入后的 tick，历史分钟补全行时间戳更早：
+          - 只合并进磁盘，避免污染内存「最新窗口」的尾部去重逻辑；
+          - 与已有行同 (symbol, ts_ms) 时保留已有实时行 (keep="last")。
+        返回实际新增的行数。
+        """
+        if df.is_empty():
+            return 0
+        groups: dict[tuple[str, str], list[dict]] = {}
+        for row in df.iter_rows(named=True):
+            sym = str(row.get("symbol") or "")
+            td = row.get("trade_date")
+            if not sym or not td:
+                continue
+            groups.setdefault((str(td), sym), []).append(row)
+        added = 0
+        with self._io_lock:
+            for (trade_date, symbol), rows in groups.items():
+                try:
+                    day_dir = _root(self._data_dir, kind) / trade_date
+                    day_dir.mkdir(parents=True, exist_ok=True)
+                    path = day_dir / f"{symbol}.parquet"
+                    new_df = pl.DataFrame(rows, schema=FREE_REALTIME_SCHEMA).select(FREE_REALTIME_COLUMNS)
+                    if path.exists():
+                        old = pl.read_parquet(path)
+                        old_n = old.height
+                        # new 在前 old 在后 → 冲突时 keep="last" 保留已有实时行
+                        merged = pl.concat([new_df, old]).unique(
+                            subset=["symbol", "ts_ms"], keep="last"
+                        ).sort("ts_ms")
+                        if merged.height != old_n:
+                            merged.write_parquet(path)
+                            added += merged.height - old_n
+                    else:
+                        new_df.sort("ts_ms").write_parquet(path)
+                        added += new_df.height
+                except Exception as e:
+                    logger.warning(
+                        "free_realtime merge_history failed kind=%s sym=%s: %s",
+                        kind, symbol, e,
+                    )
+        return added
 
     # ── 读取 ───────────────────────────────────────────────
     def list_today(self, symbol: str, kind: str = "real") -> pl.DataFrame:

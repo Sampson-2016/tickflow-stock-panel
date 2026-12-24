@@ -30,6 +30,7 @@ from app.markets import (
     is_symbol_trading_now,
     trade_date_of_ms,
 )
+from app.services.free_realtime import backfill as fr_backfill
 from app.services.free_realtime import config as fr_config
 from app.services.free_realtime import scheduler as fr_scheduler
 
@@ -142,8 +143,11 @@ def _prefer_realtime_hk_source(sym: str, df: Any, kind: str) -> Any:
         return df
     import polars as pl
 
-    sina = df.filter(pl.col("source") == "sina")
-    return sina if not sina.is_empty() else df
+    pl_sina = df.filter(pl.col("source") == "sina")
+    if pl_sina.is_empty():
+        return df
+    # 保留历史补全行(backfill): 港股盘中新加标的的早盘部分来自补全, 不能被新浪过滤掉
+    return df.filter(pl.col("source").is_in(["sina", "backfill"]))
 
 
 @router.get("/intraday/{symbol}")
@@ -169,6 +173,9 @@ def get_intraday(symbol: str, kind: str = "real", days: int = 1, date: str | Non
         anchor = _parse_date_param(date)
         if anchor is None:
             anchor = (_mock_replay_day() if kind == "mock" else None) or current_trade_date(sym)
+        if kind == "real":
+            # 盘中新加入的标的: 先补开盘 → 加入时刻之前的历史分钟, 再查
+            fr_backfill.ensure_intraday_history(sym, anchor)
         df, hit = scheduler.store().list_last_days(
             sym, n=min(int(days), 30), kind=kind, end=anchor
         )
@@ -180,6 +187,8 @@ def get_intraday(symbol: str, kind: str = "real", days: int = 1, date: str | Non
             # mock 回放历史日时要直接按回放日查: 按今日查会命中内存回退窗口,
             # 丢掉早盘(内存只保留最近 N 个分钟点)且把响应日期标成今日
             want = (_mock_replay_day() if kind == "mock" else None) or current_trade_date(sym)
+        if kind == "real":
+            fr_backfill.ensure_intraday_history(sym, want)
         df = scheduler.store().list_day(sym, want, kind=kind)
         if df.is_empty():
             latest = scheduler.store().latest_day_with_data(sym, kind=kind, before=want)
@@ -243,6 +252,9 @@ def get_intraday_batch(symbols: str, kind: str = "real") -> dict:
     syms = [s.strip().upper() for s in symbols.split(",") if s.strip()][:50]
     scheduler = fr_scheduler.FreeRealtimeScheduler.get_instance()
     mock_day = _mock_replay_day() if kind == "mock" else None
+    if kind == "real" and syms:
+        # 盘中新加入的标的: 批量补当日开盘以来的历史分钟 (内部有冷却/并发控制)
+        fr_backfill.ensure_many(syms, None, kind=kind)
     data: dict[str, list[dict]] = {}
     for sym in syms:
         day = mock_day or current_trade_date(sym)

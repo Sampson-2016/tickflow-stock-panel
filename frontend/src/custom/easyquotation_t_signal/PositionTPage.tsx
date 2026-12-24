@@ -86,6 +86,35 @@ function clampInt(raw: string | null, lo: number, hi: number, fallback: number):
   return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fallback
 }
 
+/** 清洗多股同列组合数组（本地缓存与后端响应同口径）：丢弃非法项、最多 20 个 */
+function normalizeGridPresets(raw: unknown): GridPreset[] {
+  if (!Array.isArray(raw)) return []
+  const out: GridPreset[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as GridPreset
+    const id = typeof rec.id === 'string' ? rec.id : ''
+    const name = typeof rec.name === 'string' ? rec.name.trim().slice(0, 24) : ''
+    if (!id || !name) continue
+    const cols = clampInt(String(rec.cols ?? ''), 1, 5, 2)
+    const rows = clampInt(String(rec.rows ?? ''), 1, 5, 2)
+    out.push({
+      id,
+      name,
+      cols,
+      rows,
+      pinned: Array.isArray(rec.pinned)
+        ? rec.pinned.filter((x: unknown): x is string => typeof x === 'string')
+        : [],
+      order: Array.isArray(rec.order)
+        ? rec.order.filter((x: unknown): x is string => typeof x === 'string')
+        : [],
+      updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : undefined,
+    })
+  }
+  return out.slice(0, 20)
+}
+
 type PositionListData = Awaited<ReturnType<typeof tSignalApi.listPositions>>
 
 function dailyRegimeTone(regime?: string) {
@@ -955,31 +984,7 @@ export function PositionTPage() {
   // 点选即可一键恢复，不必每次重新勾选；激活组合之后手动改动会标记「已改」并可覆盖保存
   const [gridPresets, setGridPresets] = useState<GridPreset[]>(() => {
     try {
-      const raw = JSON.parse(localStorage.getItem('positionT.gridPresets') || '[]')
-      if (!Array.isArray(raw)) return []
-      const out: GridPreset[] = []
-      for (const item of raw) {
-        if (!item || typeof item !== 'object') continue
-        const id = typeof item.id === 'string' ? item.id : ''
-        const name = typeof item.name === 'string' ? item.name.trim().slice(0, 24) : ''
-        if (!id || !name) continue
-        const cols = clampInt(String((item as GridPreset).cols ?? ''), 1, 5, 2)
-        const rows = clampInt(String((item as GridPreset).rows ?? ''), 1, 5, 2)
-        out.push({
-          id,
-          name,
-          cols,
-          rows,
-          pinned: Array.isArray(item.pinned)
-            ? item.pinned.filter((x: unknown): x is string => typeof x === 'string')
-            : [],
-          order: Array.isArray(item.order)
-            ? item.order.filter((x: unknown): x is string => typeof x === 'string')
-            : [],
-          updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : undefined,
-        })
-      }
-      return out.slice(0, 20)
+      return normalizeGridPresets(JSON.parse(localStorage.getItem('positionT.gridPresets') || '[]'))
     } catch {
       return []
     }
@@ -1018,6 +1023,55 @@ export function PositionTPage() {
       else localStorage.removeItem('positionT.gridPresetActive')
     } catch { /* ignore */ }
   }, [gridActivePresetId])
+  // 组合后端持久化：挂载时拉取后端组合（换浏览器/清缓存不丢、多设备一致）；
+  // 后端为空而本地已有旧组合 → 自动迁移上去；之后任何改动防抖写回后端。
+  // localStorage 继续保留为本地缓存/后端不可用时的兜底。
+  const gridPresetSyncedRef = useRef(false)
+  const gridPresetLocalRef = useRef<{ presets: GridPreset[]; activeId: string | null }>({
+    presets: gridPresets,
+    activeId: gridActivePresetId,
+  })
+  gridPresetLocalRef.current = { presets: gridPresets, activeId: gridActivePresetId }
+  useEffect(() => {
+    let cancelled = false
+    tSignalApi.getGridPresets()
+      .then((res) => {
+        if (cancelled) return
+        const remote = normalizeGridPresets(res?.presets ?? [])
+        if (remote.length > 0) {
+          setGridPresets(remote)
+          const aid = typeof res?.active_id === 'string'
+            && remote.some((p) => p.id === res.active_id)
+            ? res.active_id
+            : null
+          setGridActivePresetId(aid)
+        } else {
+          const local = gridPresetLocalRef.current
+          if (local.presets.length > 0) {
+            void tSignalApi.putGridPresets({
+              presets: local.presets,
+              active_id: local.activeId,
+            }).catch(() => { /* 后端不可用：本地缓存仍保留 */ })
+          }
+        }
+        gridPresetSyncedRef.current = true
+      })
+      .catch(() => {
+        // 后端不可用：退回纯 localStorage 行为
+        gridPresetSyncedRef.current = true
+      })
+    return () => { cancelled = true }
+  }, [])
+  useEffect(() => {
+    if (!gridPresetSyncedRef.current) return
+    const timer = window.setTimeout(() => {
+      void tSignalApi.putGridPresets({
+        presets: gridPresets,
+        active_id: gridActivePresetId,
+      }).catch(() => { /* 后端不可用：本地缓存仍保留 */ })
+    }, 300)
+    return () => window.clearTimeout(timer)
+  }, [gridPresets, gridActivePresetId])
   useEffect(() => {
     if (gridActivePresetId && !gridPresets.some((p) => p.id === gridActivePresetId)) {
       setGridActivePresetId(null)
