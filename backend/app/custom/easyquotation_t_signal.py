@@ -3774,3 +3774,398 @@ def startup(context: ExtensionContext) -> None:
         logger.info("t_signal attached to free_realtime scheduler")
     except Exception as e:
         logger.warning("t_signal attach to free_realtime failed: %s", e)
+
+
+# ================================================================
+# 韩国综合指数 (KOSPI) 分时 — 分时决策页参考走势
+# ================================================================
+# 数据源：东方财富 trends2 (secid=100.KS11)，返回北京时间 08:00-14:30 的分钟走势
+# （KST 09:00-15:30，无午休），正好覆盖 A 股 09:30-14:30，可用来对照顶底。
+# 不接入免费实时调度器（调度器只采集持仓/自选/超买超卖标的，且该指数不需要落盘），
+# 页面按需拉取 + 15 秒内存缓存即可；休市时返回最近一个交易日完整走势。
+_KOSPI_SECID = "100.KS11"
+_KOSPI_TTL_SEC = 15.0
+_kospi_cache: dict[str, Any] = {"ts": 0.0, "payload": None}
+_kospi_lock = threading.Lock()
+
+
+def _parse_kospi_trends(payload: Any) -> dict[str, Any]:
+    """解析东财 trends2 响应 → 前端图表行。纯函数，便于离线测试。"""
+    if not isinstance(payload, dict):
+        raise ValueError("kospi payload is not an object")
+    data = payload.get("data") or {}
+    trends = data.get("trends") or []
+    if not isinstance(trends, list) or not trends:
+        raise ValueError("kospi trends empty")
+    prev_close = float(data.get("preClose") or data.get("prePrice") or 0.0)
+    rows: list[dict[str, Any]] = []
+    last_date = ""
+    for line in trends:
+        parts = str(line).split(",")
+        if len(parts) < 8:
+            continue
+        try:
+            dt = datetime.strptime(parts[0], "%Y-%m-%d %H:%M").replace(tzinfo=CN_TZ)
+            close = float(parts[2])
+        except (ValueError, TypeError):
+            continue
+        if close <= 0:
+            continue
+        try:
+            avg_price = float(parts[7])
+        except (ValueError, TypeError):
+            avg_price = 0.0
+        last_date = dt.date().isoformat()
+        rows.append(
+            {
+                "time": dt.strftime("%H:%M"),
+                "ts_ms": int(dt.timestamp() * 1000),
+                "price": round(close, 2),
+                "avg_price": round(avg_price if avg_price > 0 else close, 2),
+                "high": round(float(parts[3]), 2),
+                "low": round(float(parts[4]), 2),
+                "volume": float(parts[5] or 0.0),
+            }
+        )
+    if not rows:
+        raise ValueError("kospi trends produced no rows")
+    latest = rows[-1]["price"]
+    if prev_close <= 0:
+        prev_close = latest
+    highs = [r["high"] for r in rows if r["high"] > 0]
+    lows = [r["low"] for r in rows if r["low"] > 0]
+    change_pct = (latest - prev_close) / prev_close * 100 if prev_close > 0 else 0.0
+    return {
+        "symbol": "KS11",
+        "name": str(data.get("name") or "韩国KOSPI"),
+        "date": last_date,
+        "prev_close": round(prev_close, 2),
+        "latest": latest,
+        "high": max(highs) if highs else latest,
+        "low": min(lows) if lows else latest,
+        "avg_price": rows[-1]["avg_price"],
+        "change_pct": round(change_pct, 2),
+        "rows": rows,
+        "count": len(rows),
+    }
+
+
+def _fetch_kospi_naver() -> dict[str, Any]:
+    """Naver 金融 KOSPI 分钟走势（主源）。时间口径 KST，输出统一转成北京时间。"""
+    from zoneinfo import ZoneInfo
+
+    import httpx
+
+    kst = ZoneInfo("Asia/Seoul")
+    now_kst = datetime.now(kst)
+    today_kst = now_kst.date()
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        ),
+        "Referer": "https://m.stock.naver.com/",
+    }
+    with httpx.Client(timeout=8.0, headers=headers) as client:
+        daily_resp = client.get(
+            "https://m.stock.naver.com/api/index/KOSPI/price",
+            params={"pageSize": "5", "page": "1"},
+        )
+        daily_resp.raise_for_status()
+        daily = daily_resp.json()
+        if not isinstance(daily, list) or not daily:
+            raise ValueError("naver kospi daily empty")
+
+        def _num(raw: Any) -> float:
+            try:
+                return float(str(raw).replace(",", ""))
+            except (TypeError, ValueError):
+                return 0.0
+
+        def _load_minutes(day: str) -> list[dict[str, Any]]:
+            ymd = day.replace("-", "")
+            resp = client.get(
+                "https://api.stock.naver.com/chart/domestic/index/KOSPI/minute",
+                params={
+                    "startDateTime": f"{ymd}0900",
+                    "endDateTime": f"{ymd}1531",
+                },
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if not isinstance(data, list):
+                return []
+            return [
+                x
+                for x in data
+                if isinstance(x, dict)
+                and _num(x.get("currentPrice")) > 0
+                and str(x.get("localDateTime") or "")[:8] == ymd
+            ]
+
+        chosen_day = ""
+        raw_rows: list[dict[str, Any]] = []
+        prev_close = 0.0
+        for i, item in enumerate(daily[:3]):
+            day = str(item.get("localTradedAt") or "")
+            if not day:
+                continue
+            rows_try = _load_minutes(day)
+            if not rows_try:
+                continue
+            chosen_day = day
+            raw_rows = rows_try
+            if i + 1 < len(daily):
+                prev_close = _num(daily[i + 1].get("closePrice"))
+            if prev_close <= 0:
+                prev_close = _num(item.get("closePrice")) - _num(
+                    item.get("compareToPreviousClosePrice")
+                )
+            break
+        if not raw_rows:
+            raise ValueError("naver kospi minute empty")
+
+    rows: list[dict[str, Any]] = []
+    cum_pv = 0.0
+    cum_v = 0.0
+    cum_p = 0.0
+    for x in raw_rows:
+        raw_dt = str(x.get("localDateTime") or "")
+        try:
+            dt_kst = datetime.strptime(raw_dt, "%Y%m%d%H%M%S").replace(tzinfo=kst)
+        except ValueError:
+            continue
+        dt_cn = dt_kst.astimezone(CN_TZ)
+        # 收盘集合竞价后多出的 14:31 重复收盘价不入图（KOSPI 14:30 北京收盘）
+        if (dt_cn.hour, dt_cn.minute) > (14, 30):
+            continue
+        price = _num(x.get("currentPrice"))
+        vol = _num(x.get("accumulatedTradingVolume"))
+        high = _num(x.get("highPrice")) or price
+        low = _num(x.get("lowPrice")) or price
+        cum_p += price
+        cum_pv += price * vol
+        cum_v += vol
+        # 东财口径的「均价」≈ 成交量加权累计均价；无成交量时退化为算术累计均价
+        avg_price = (cum_pv / cum_v) if cum_v > 0 else (cum_p / (len(rows) + 1))
+        rows.append(
+            {
+                "time": dt_cn.strftime("%H:%M"),
+                "ts_ms": int(dt_cn.timestamp() * 1000),
+                "price": round(price, 2),
+                "avg_price": round(avg_price, 2),
+                "high": round(high, 2),
+                "low": round(low, 2),
+                "volume": vol,
+            }
+        )
+    if not rows:
+        raise ValueError("naver kospi rows empty after parse")
+    latest = rows[-1]["price"]
+    if prev_close <= 0:
+        prev_close = latest
+    change_pct = (latest - prev_close) / prev_close * 100 if prev_close > 0 else 0.0
+    trading = (
+        chosen_day == today_kst.isoformat()
+        and now_kst.weekday() < 5
+        and (9, 0) <= (now_kst.hour, now_kst.minute) <= (15, 30)
+    )
+    return {
+        "symbol": "KS11",
+        "name": "韩国KOSPI",
+        "date": chosen_day,
+        "prev_close": round(prev_close, 2),
+        "latest": latest,
+        "high": max(r["high"] for r in rows),
+        "low": min(r["low"] for r in rows),
+        "avg_price": rows[-1]["avg_price"],
+        "change_pct": round(change_pct, 2),
+        "rows": rows,
+        "count": len(rows),
+        "trading": trading,
+        "fetched_at_ms": int(time.time() * 1000),
+    }
+
+
+def _fetch_kospi_eastmoney() -> dict[str, Any]:
+    """东财 trends2（备用源；部分网络对 Python TLS 指纹不友好）。"""
+    import httpx
+
+    params = {
+        "secid": _KOSPI_SECID,
+        "ndays": "1",
+        "iscr": "0",
+        "iscca": "0",
+        "fields1": "f1,f2,f3,f4,f5,f6,f7,f8",
+        "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+    }
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://quote.eastmoney.com/"}
+    with httpx.Client(timeout=8.0, headers=headers) as client:
+        resp = client.get(
+            "https://push2.eastmoney.com/api/qt/stock/trends2/get", params=params
+        )
+        resp.raise_for_status()
+        out = _parse_kospi_trends(resp.json())
+    now_bj = datetime.now(CN_TZ)
+    out["trading"] = (
+        now_bj.weekday() < 5
+        and out["date"] == now_bj.date().isoformat()
+        and (8, 0) <= (now_bj.hour, now_bj.minute) <= (14, 30)
+    )
+    out["fetched_at_ms"] = int(time.time() * 1000)
+    return out
+
+
+def _kospi_pivot_mark(
+    rows: list[dict[str, Any]],
+    idx: int,
+    kind: str,
+    confirm_price: float,
+    prev_close: float,
+    thr: float,
+) -> dict[str, Any] | None:
+    """构造一条 KOSPI 分时顶底标记。语义为「外盘顶底」而非买卖点：
+    低点确认 → 外盘拉升（B）；高点确认 → 外盘下跌（S）。"""
+    if idx < 0 or idx >= len(rows):
+        return None
+    row = rows[idx]
+    price = float(row.get("price") or 0.0)
+    confirm = float(confirm_price or 0.0)
+    if price <= 0 or confirm <= 0:
+        return None
+    if kind == "bottom":
+        move_pts = confirm - price
+        side, signal = "buy", "外盘拉升"
+        reason = f"外盘低点 {price:.2f}（{row.get('time')}），此后拉升 {move_pts / price * 100:.2f}%（+{move_pts:.1f} 点）"
+    else:
+        move_pts = price - confirm
+        side, signal = "sell", "外盘下跌"
+        reason = f"外盘高点 {price:.2f}（{row.get('time')}），此后回落 {move_pts / price * 100:.2f}%（-{move_pts:.1f} 点）"
+    if move_pts <= 0:
+        return None
+    ratio = move_pts / thr if thr > 0 else 1.0
+    score = int(max(55, min(96, round(56 + 20 * (ratio - 1)))))
+    pct_from_prev = ((price - prev_close) / prev_close * 100) if prev_close > 0 else 0.0
+    return {
+        "ts_ms": row.get("ts_ms"),
+        "time": row.get("time"),
+        "price": round(price, 2),
+        "kind": kind,
+        "side": side,
+        "signal": signal,
+        "move_pct": round(move_pts / price * 100, 2),
+        "move_pts": round(move_pts, 2),
+        "pct_from_prev": round(pct_from_prev, 2),
+        "score": score,
+        "reason": reason,
+    }
+
+
+def _detect_kospi_extrema(
+    rows: list[dict[str, Any]],
+    prev_close: float,
+    finalize: bool = True,
+) -> list[dict[str, Any]]:
+    """KOSPI 分时顶底识别（ZigZag 摆动确认）。
+
+    只有价格从极值反向走出阈值才确认该极值，避免盘中未走完的摆动来回漂移；
+    阈值取「昨收 0.12%」与「当日可见振幅 22%」的较大值（下限 4 点），
+    使得平静日不刷噪点、大波动日只标主要波段。收盘后 (finalize) 补记末端极值。
+    """
+    if len(rows) < 5:
+        return []
+    prices = [float(r.get("price") or 0.0) for r in rows]
+    if any(p <= 0 for p in prices):
+        return []
+    base = prev_close if prev_close > 0 else prices[0]
+    span = max(prices) - min(prices)
+    thr = max(base * 0.0012, span * 0.22, 0.5)
+
+    marks: list[dict[str, Any]] = []
+
+    def push(idx: int, kind: str, confirm: float) -> None:
+        mark = _kospi_pivot_mark(rows, idx, kind, confirm, base, thr)
+        if mark is not None:
+            marks.append(mark)
+
+    direction = 0  # 1 = 跟踪高点(上升腿)；-1 = 跟踪低点(下降腿)；0 = 尚未定方向
+    hi = lo = prices[0]
+    hi_i = lo_i = 0
+    for i in range(1, len(prices)):
+        p = prices[i]
+        if direction == 0:
+            if p > hi:
+                hi, hi_i = p, i
+            if p < lo:
+                lo, lo_i = p, i
+            if hi - lo >= thr:
+                if hi_i > lo_i:  # 低点在前 → 低点成立，进入上升腿
+                    direction = 1
+                    push(lo_i, "bottom", p)
+                    hi, hi_i = p, i
+                else:  # 高点在前 → 高点成立，进入下降腿
+                    direction = -1
+                    push(hi_i, "top", p)
+                    lo, lo_i = p, i
+        elif direction == 1:
+            if p > hi:
+                hi, hi_i = p, i
+            elif hi - p >= thr:
+                push(hi_i, "top", p)
+                direction = -1
+                lo, lo_i = p, i
+        else:
+            if p < lo:
+                lo, lo_i = p, i
+            elif p - lo >= thr:
+                push(lo_i, "bottom", p)
+                direction = 1
+                hi, hi_i = p, i
+
+    if finalize:
+        last = prices[-1]
+        if direction == 1 and hi - last >= thr * 0.5:
+            push(hi_i, "top", last)
+        elif direction == -1 and last - lo >= thr * 0.5:
+            push(lo_i, "bottom", last)
+    for idx_m, m in enumerate(marks):
+        m["seq"] = idx_m + 1
+    return marks
+
+
+def _fetch_kospi_intraday() -> dict[str, Any]:
+    try:
+        payload = _fetch_kospi_naver()
+    except Exception as naver_err:  # noqa: BLE001
+        try:
+            payload = _fetch_kospi_eastmoney()
+        except Exception as em_err:  # noqa: BLE001
+            raise RuntimeError(f"naver: {naver_err}; eastmoney: {em_err}") from em_err
+    payload["marks"] = _detect_kospi_extrema(
+        payload.get("rows") or [],
+        float(payload.get("prev_close") or 0.0),
+        finalize=not payload.get("trading", False),
+    )
+    return payload
+
+
+@router.get("/kospi/intraday")
+def get_kospi_intraday() -> dict[str, Any]:
+    """韩国综合指数 (KOSPI) 当日分时走势（北京时间 08:00-14:30），15 秒缓存。"""
+    now = time.time()
+    with _kospi_lock:
+        cached = _kospi_cache.get("payload")
+        if cached is not None and now - float(_kospi_cache.get("ts") or 0.0) < _KOSPI_TTL_SEC:
+            return cached
+    try:
+        payload = _fetch_kospi_intraday()
+    except Exception as e:  # noqa: BLE001
+        with _kospi_lock:
+            stale = _kospi_cache.get("payload")
+        if stale is not None:
+            return stale
+        raise HTTPException(status_code=502, detail=f"韩国KOSPI分时拉取失败: {e}") from e
+    with _kospi_lock:
+        _kospi_cache["ts"] = time.time()
+        _kospi_cache["payload"] = payload
+    return payload

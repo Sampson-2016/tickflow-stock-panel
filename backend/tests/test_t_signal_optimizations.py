@@ -2922,3 +2922,57 @@ class TestDailyRegime:
         )
         assert out.height == 1
         assert float(out["close"][0]) == pytest.approx(500.0)
+
+
+class TestKospiExtrema:
+    def _rows(self, prices: list[float]) -> list[dict]:
+        return [
+            {
+                "time": f"09:{i:02d}",
+                "ts_ms": 1700000000000 + i * 60000,
+                "price": p,
+                "avg_price": p,
+                "high": p,
+                "low": p,
+                "volume": 0.0,
+            }
+            for i, p in enumerate(prices)
+        ]
+
+    def test_detects_bottom_then_top_with_external_wording(self, fresh_module):
+        mod = fresh_module
+        rows = self._rows([100.0, 99.5, 99.0, 98.5, 99.0, 99.8, 100.5, 101.2, 102.0, 101.5, 101.0])
+        marks = mod._detect_kospi_extrema(rows, 100.0, finalize=True)
+        kinds = [m["kind"] for m in marks]
+        # 开盘 100 一路下行 → 开盘即当日首个高点，随后 98.5 低点、102 高点
+        assert kinds[:3] == ["top", "bottom", "top"]
+        bottom = next(m for m in marks if m["kind"] == "bottom")
+        top = next(m for m in marks if m["kind"] == "top" and m["price"] > 100)
+        assert bottom["side"] == "buy" and bottom["signal"] == "外盘拉升"
+        assert top["side"] == "sell" and top["signal"] == "外盘下跌"
+        assert bottom["time"] == "09:03" and bottom["price"] == pytest.approx(98.5)
+        assert top["time"] == "09:08" and top["price"] == pytest.approx(102.0)
+        for m in marks:
+            assert "买" not in m["reason"] and "卖" not in m["reason"]
+            assert m["move_pct"] > 0 and 55 <= m["score"] <= 96
+
+    def test_live_mode_does_not_paint_unconfirmed_tail(self, fresh_module):
+        mod = fresh_module
+        rows = self._rows([100.0, 99.5, 99.0, 98.5, 99.0, 99.8, 100.5, 101.2, 102.0, 101.5])
+        live = mod._detect_kospi_extrema(rows, 100.0, finalize=False)
+        assert [m["price"] for m in live] == [100.0, 98.5]
+        closed = mod._detect_kospi_extrema(rows, 100.0, finalize=True)
+        assert [m["price"] for m in closed] == [100.0, 98.5, 102.0]
+
+    def test_fetch_intraday_attaches_marks(self, fresh_module, monkeypatch):
+        mod = fresh_module
+        rows = self._rows([100.0, 99.5, 99.0, 98.5, 99.0, 99.8, 100.5, 101.2, 102.0, 101.5])
+        monkeypatch.setattr(mod, "_fetch_kospi_naver", lambda: {
+            "symbol": "KS11", "name": "韩国KOSPI", "date": "2026-12-24",
+            "prev_close": 100.0, "latest": 101.5, "high": 102.0, "low": 98.5,
+            "avg_price": 100.0, "change_pct": 1.5, "rows": rows, "count": len(rows),
+            "trading": False, "fetched_at_ms": 0,
+        })
+        out = mod._fetch_kospi_intraday()
+        assert "外盘拉升" in [m["signal"] for m in out["marks"]]
+        assert "外盘下跌" in [m["signal"] for m in out["marks"]]

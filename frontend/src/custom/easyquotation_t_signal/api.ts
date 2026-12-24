@@ -31,6 +31,7 @@ export const tSignalApi = {
   reorderPositions: api.tSignalReorderPositions,
   setPositionEnabled: api.tSignalSetPositionEnabled,
   intraday: api.tSignalIntraday,
+  kospiIntraday: api.tSignalKospiIntraday,
   dailyRegime: api.tSignalDailyRegime,
   positionSignals: api.tSignalPositionSignals,
 }

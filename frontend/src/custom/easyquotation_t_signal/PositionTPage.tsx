@@ -50,7 +50,8 @@ import {
 } from '@/custom/free_realtime/hooks'
 import { AddPositionDialog } from './AddPositionDialog'
 import { CostHintDialog } from './CostHintDialog'
-import { MultiStockGrid } from './MultiStockGrid'
+import { MultiStockGrid, type GridPreset } from './MultiStockGrid'
+import { KospiStrip } from './KospiStrip'
 import { buildTradeMarks, fetchRecentMarks, recentMarksKey } from './signalMarks'
 import {
   tSignalApi,
@@ -950,6 +951,43 @@ export function PositionTPage() {
   const [gridOrder, setGridOrder] = useState<string[]>(() => {
     try { return parseJsonStringArray(localStorage.getItem('positionT.gridOrder')) } catch { return [] }
   })
+  // 已保存的组合（如「美股」「AH股」）：别名 + 行列 + 置顶选股 + 拖拽顺序，
+  // 点选即可一键恢复，不必每次重新勾选；激活组合之后手动改动会标记「已改」并可覆盖保存
+  const [gridPresets, setGridPresets] = useState<GridPreset[]>(() => {
+    try {
+      const raw = JSON.parse(localStorage.getItem('positionT.gridPresets') || '[]')
+      if (!Array.isArray(raw)) return []
+      const out: GridPreset[] = []
+      for (const item of raw) {
+        if (!item || typeof item !== 'object') continue
+        const id = typeof item.id === 'string' ? item.id : ''
+        const name = typeof item.name === 'string' ? item.name.trim().slice(0, 24) : ''
+        if (!id || !name) continue
+        const cols = clampInt(String((item as GridPreset).cols ?? ''), 1, 5, 2)
+        const rows = clampInt(String((item as GridPreset).rows ?? ''), 1, 5, 2)
+        out.push({
+          id,
+          name,
+          cols,
+          rows,
+          pinned: Array.isArray(item.pinned)
+            ? item.pinned.filter((x: unknown): x is string => typeof x === 'string')
+            : [],
+          order: Array.isArray(item.order)
+            ? item.order.filter((x: unknown): x is string => typeof x === 'string')
+            : [],
+          updatedAt: typeof item.updatedAt === 'number' ? item.updatedAt : undefined,
+        })
+      }
+      return out.slice(0, 20)
+    } catch {
+      return []
+    }
+  })
+  const [gridActivePresetId, setGridActivePresetId] = useState<string | null>(() => {
+    try { return localStorage.getItem('positionT.gridPresetActive') || null } catch { return null }
+  })
+  const [gridResetPageKey, setGridResetPageKey] = useState(0)
   const [gridPickerOpen, setGridPickerOpen] = useState(false)
   const [gridHover, setGridHover] = useState<{ cols: number; rows: number } | null>(null)
   // 宽屏（lg 起才启用多股同列；窄屏仍为单股详情）
@@ -971,6 +1009,20 @@ export function PositionTPage() {
   useEffect(() => {
     try { localStorage.setItem('positionT.gridOrder', JSON.stringify(gridOrder)) } catch { /* ignore */ }
   }, [gridOrder])
+  useEffect(() => {
+    try { localStorage.setItem('positionT.gridPresets', JSON.stringify(gridPresets)) } catch { /* ignore */ }
+  }, [gridPresets])
+  useEffect(() => {
+    try {
+      if (gridActivePresetId) localStorage.setItem('positionT.gridPresetActive', gridActivePresetId)
+      else localStorage.removeItem('positionT.gridPresetActive')
+    } catch { /* ignore */ }
+  }, [gridActivePresetId])
+  useEffect(() => {
+    if (gridActivePresetId && !gridPresets.some((p) => p.id === gridActivePresetId)) {
+      setGridActivePresetId(null)
+    }
+  }, [gridActivePresetId, gridPresets])
   // 数据源视图：real 真实行情 / mock 测试页虚拟行情
   // 用 sessionStorage 持久化：刷新页面后保持在原视图（同一标签页内有效）
   const [dataSource, setDataSource] = useState<'real' | 'mock'>(() => {
@@ -1161,6 +1213,66 @@ export function PositionTPage() {
   const handleResetGridOrder = () => {
     setGridPinned([])
     setGridOrder([])
+  }
+  // ── 多股同列组合（保存/切换/覆盖/删除）──
+  const gridActivePreset = useMemo(
+    () => gridPresets.find((p) => p.id === gridActivePresetId) ?? null,
+    [gridPresets, gridActivePresetId],
+  )
+  // 当前行列/置顶/顺序是否已偏离激活组合（新增持仓不计入「已改」）
+  const gridActivePresetDirty = useMemo(() => {
+    if (!gridActivePreset) return false
+    if (gridActivePreset.cols !== gridCols || gridActivePreset.rows !== gridRows) return true
+    const pool = new Set(positions.map((p) => p.symbol))
+    const wantPinned = gridActivePreset.pinned.filter((sym) => pool.has(sym)).slice(0, gridCols * gridRows)
+    if (wantPinned.length !== gridPinnedActive.length) return true
+    if (wantPinned.some((sym, i) => gridPinnedActive[i] !== sym)) return true
+    const wantOrder = gridActivePreset.order.filter((sym) => pool.has(sym))
+    const wantSet = new Set(wantOrder)
+    const curSeq = effectiveGridOrder.filter((sym) => wantSet.has(sym))
+    if (curSeq.length !== wantOrder.length) return true
+    return curSeq.some((sym, i) => sym !== wantOrder[i])
+  }, [gridActivePreset, gridCols, gridRows, positions, gridPinnedActive, effectiveGridOrder])
+  const handleApplyGridPreset = (preset: GridPreset) => {
+    const pool = new Set(positions.map((p) => p.symbol))
+    const cols = Math.min(5, Math.max(1, preset.cols))
+    const rows = Math.min(5, Math.max(1, preset.rows))
+    setGridCols(cols)
+    setGridRows(rows)
+    setGridPinned(preset.pinned.filter((sym) => pool.has(sym)).slice(0, cols * rows))
+    setGridOrder(preset.order.filter((sym) => pool.has(sym)))
+    setGridMode(true)
+    setGridPickerOpen(false)
+    setGridActivePresetId(preset.id)
+    setGridResetPageKey((k) => k + 1)
+  }
+  const handleSaveGridPreset = (rawName: string, targetId?: string | null) => {
+    const name = rawName.trim().slice(0, 24)
+    if (!name) return
+    const existing = targetId
+      ? gridPresets.find((p) => p.id === targetId) ?? null
+      : gridPresets.find((p) => p.name === name) ?? null
+    const now = Date.now()
+    const id = existing?.id ?? `p_${now.toString(36)}${Math.random().toString(36).slice(2, 5)}`
+    const snapshot: GridPreset = {
+      id,
+      name: existing?.name ?? name,
+      cols: gridCols,
+      rows: gridRows,
+      pinned: gridPinnedActive,
+      order: effectiveGridOrder,
+      updatedAt: now,
+    }
+    setGridPresets((prev) => (
+      existing
+        ? prev.map((p) => (p.id === id ? snapshot : p))
+        : [...prev, snapshot].slice(-20)
+    ))
+    setGridActivePresetId(id)
+  }
+  const handleDeleteGridPreset = (id: string) => {
+    setGridPresets((prev) => prev.filter((p) => p.id !== id))
+    if (gridActivePresetId === id) setGridActivePresetId(null)
   }
   // 网格选择器预览（悬停优先）
   const gridPreview = gridHover ?? { cols: gridCols, rows: gridRows }
@@ -1482,7 +1594,7 @@ export function PositionTPage() {
                   title="多股同列：点击选择显示的行列数"
                 >
                   <LayoutGrid className="h-3.5 w-3.5" />
-                  {gridMode ? `多股 ${gridRows}行×${gridCols}列` : '多股同列'}
+                  {gridMode ? `多股 ${gridRows}行×${gridCols}列${gridActivePreset ? ` · ${gridActivePreset.name}` : ''}` : '多股同列'}
                   <ChevronDown className="h-3 w-3" />
                 </button>
                 {gridPickerOpen && (
@@ -1864,33 +1976,40 @@ export function PositionTPage() {
               {/* 单票详情：直接复用 StockPanel（日K+分时）。
                   intradayKind 走 free_realtime 模块的 /api/free-realtime/intraday（real/mock 视图跟随页头切换），
                   而不是 /api/kline/minute（后者会回退 TickFlow 免费服务，但免费服务不支持分钟K，会失败）。 */}
-              {gridActive ? (
-                <div className={cn(
-                  'min-w-0 min-h-0 flex-col gap-2 overflow-hidden',
-                  mobilePane === 'list' ? 'hidden lg:flex' : 'flex',
-                )}>
-                  <MultiStockGrid
-                    layout={{ cols: gridCols, rows: gridRows }}
-                    items={gridItems}
-                    pinned={gridPinnedActive}
-                    onTogglePin={handleToggleGridPin}
-                    onResetOrder={handleResetGridOrder}
-                    onSwap={handleSwapGrid}
-                    onOpenSingle={(sym) => {
-                      setSelectedSymbol(sym)
-                      setSignalFilter(sym)
-                      setGridMode(false)
-                    }}
-                    intradayKind={activeSource}
-                    refetchIntervalMs={intradayRefetchMs}
-                    activeSignal={detailSignal}
-                  />
-                </div>
-              ) : selectedSymbol ? (
-                <div className={cn(
-                  'min-w-0 min-h-0 flex-col gap-2 overflow-hidden',
-                  mobilePane === 'list' ? 'hidden lg:flex' : 'flex',
-                )}>
+              {/* 右列：顶部韩国KOSPI 参考条 + 下方主图（单股详情 / 多股同列 / 空态） */}
+              <div className={cn(
+                'min-w-0 min-h-0 flex-col gap-2 overflow-hidden',
+                mobilePane === 'list' ? 'hidden lg:flex' : 'flex',
+              )}>
+                <KospiStrip />
+                {gridActive ? (
+                  <div className="min-w-0 min-h-0 flex-1 flex flex-col overflow-hidden">
+                    <MultiStockGrid
+                      layout={{ cols: gridCols, rows: gridRows }}
+                      items={gridItems}
+                      pinned={gridPinnedActive}
+                      onTogglePin={handleToggleGridPin}
+                      onResetOrder={handleResetGridOrder}
+                      onSwap={handleSwapGrid}
+                      onOpenSingle={(sym) => {
+                        setSelectedSymbol(sym)
+                        setSignalFilter(sym)
+                        setGridMode(false)
+                      }}
+                      intradayKind={activeSource}
+                      refetchIntervalMs={intradayRefetchMs}
+                      activeSignal={detailSignal}
+                      presets={gridPresets}
+                      activePresetId={gridActivePresetId}
+                      activePresetDirty={gridActivePresetDirty}
+                      onApplyPreset={handleApplyGridPreset}
+                      onSavePreset={handleSaveGridPreset}
+                      onDeletePreset={handleDeleteGridPreset}
+                      resetPageKey={gridResetPageKey}
+                    />
+                  </div>
+                ) : selectedSymbol ? (
+                  <div className="min-w-0 min-h-0 flex-1 flex flex-col gap-2 overflow-hidden">
                   <div className="flex items-start gap-2 shrink-0">
                     <div className="flex-1 min-w-0">
                       <DailyRegimeBanner
@@ -1952,14 +2071,15 @@ export function PositionTPage() {
                       tradeMarks={tradeMarks}
                     />
                   </div>
-                </div>
-              ) : (
-                <EmptyState
-                  icon={BellRing}
-                  title="点击左侧标的查看详情"
-                  hint="选中后右侧会展示日K + 分时图（数据源未提供时用模拟数据预览 UI）。"
-                />
-              )}
+                  </div>
+                ) : (
+                  <EmptyState
+                    icon={BellRing}
+                    title="点击左侧标的查看详情"
+                    hint="选中后右侧会展示日K + 分时图（数据源未提供时用模拟数据预览 UI）。"
+                  />
+                )}
+              </div>
             </div>
           </>
         )}

@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import {
+  Bookmark,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   GripVertical,
+  Plus,
   RotateCcw,
+  Trash2,
 } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { api } from '@/lib/api'
@@ -24,6 +28,17 @@ export interface GridLayout {
 export interface GridStock {
   symbol: string
   name: string
+}
+
+/** 已保存的多股同列组合（别名 + 行列 + 置顶选股 + 拖拽顺序） */
+export interface GridPreset {
+  id: string
+  name: string
+  cols: number
+  rows: number
+  pinned: string[]
+  order: string[]
+  updatedAt?: number
 }
 
 type CellMode = 'intraday' | 'daily'
@@ -46,6 +61,16 @@ interface Props {
   /** 当前点击的今日信号（与单股一致：所在格子高亮该信号并画紫色竖虚线；
    *  若标的在网格其他页则自动翻到该页；若不在网格里则提示并可切单股查看） */
   activeSignal?: TSignalItem | null
+  /** 已保存的组合配置（如 美股 / AH股），点击即可恢复行列、置顶选股与顺序 */
+  presets: GridPreset[]
+  activePresetId: string | null
+  /** 当前配置与激活组合不一致（用户又改了行列/选股/顺序） */
+  activePresetDirty: boolean
+  onApplyPreset: (preset: GridPreset) => void
+  onSavePreset: (name: string, targetId?: string | null) => void
+  onDeletePreset: (id: string) => void
+  /** 应用组合时递增 → 翻回第 1 页（首次挂载不触发） */
+  resetPageKey?: number
 }
 
 /** 单格：标头（名称/现价/涨跌幅 + 分时/日K 切换）+ 迷你图。
@@ -254,6 +279,13 @@ export function MultiStockGrid({
   intradayKind,
   refetchIntervalMs,
   activeSignal,
+  presets,
+  activePresetId,
+  activePresetDirty,
+  onApplyPreset,
+  onSavePreset,
+  onDeletePreset,
+  resetPageKey,
 }: Props) {
   const capacity = Math.max(1, layout.cols * layout.rows)
   // 当前页持久化：刷新后保持上次翻到的页；布局变更时重置回第 1 页
@@ -275,6 +307,24 @@ export function MultiStockGrid({
     }
   }
   const [pickerOpen, setPickerOpen] = useState(false)
+  const [presetOpen, setPresetOpen] = useState(false)
+  const [presetName, setPresetName] = useState('')
+  const activePreset = activePresetId ? presets.find((p) => p.id === activePresetId) ?? null : null
+  const trimmedPresetName = presetName.trim()
+  const matchedPreset = trimmedPresetName
+    ? presets.find((p) => p.name === trimmedPresetName) ?? null
+    : null
+  const submitPreset = (target?: GridPreset) => {
+    if (target) {
+      onSavePreset(target.name, target.id)
+      setPresetOpen(false)
+      return
+    }
+    if (!trimmedPresetName) return
+    onSavePreset(trimmedPresetName)
+    setPresetName('')
+    setPresetOpen(false)
+  }
   // 全部格子统一图表类型（分时/日K）+ 单格覆盖：
   // 外层一键切换会清空所有单格覆盖，让当前及后续页全部一致；单格按钮仍可单独改
   const [bulkMode, setBulkMode] = useState<CellMode>(() => {
@@ -336,6 +386,15 @@ export function MultiStockGrid({
     layoutKeyRef.current = key
     setPage(0)
   }, [layout.cols, layout.rows])
+  // 应用已保存组合：即使行列相同也翻回第 1 页（置顶选股在首页）
+  const resetPageKeyRef = useRef(resetPageKey ?? 0)
+  useEffect(() => {
+    if (resetPageKey === undefined) return
+    if (resetPageKeyRef.current === resetPageKey) return
+    resetPageKeyRef.current = resetPageKey
+    setPage(0)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resetPageKey])
   // 持仓尚未加载完 / 股票数变少时把页码夹回有效范围（避免瞬间把持久化页码冲成 0）
   useEffect(() => {
     if (items.length === 0) return
@@ -499,7 +558,7 @@ export function MultiStockGrid({
         <div className="relative">
           <button
             type="button"
-            onClick={() => setPickerOpen((v) => !v)}
+            onClick={() => { setPresetOpen(false); setPickerOpen((v) => !v) }}
             className="inline-flex items-center gap-1 h-7 px-2 rounded-btn border border-border bg-elevated text-[11px] text-secondary hover:text-foreground hover:bg-elevated/70"
             title="勾选置顶到首页的股票（最多当前格子数）"
           >
@@ -543,6 +602,130 @@ export function MultiStockGrid({
                     </button>
                   )
                 })}
+              </div>
+            </>
+          )}
+        </div>
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => { setPickerOpen(false); setPresetOpen((v) => !v) }}
+            className={cn(
+              'inline-flex items-center gap-1 h-7 px-2 rounded-btn border text-[11px] transition-colors',
+              presetOpen || activePreset
+                ? 'border-accent/50 bg-accent/10 text-accent'
+                : 'border-border bg-elevated text-secondary hover:text-foreground hover:bg-elevated/70',
+            )}
+            title="保存 / 切换多股同列组合（如 美股、AH股）"
+          >
+            <Bookmark className="h-3.5 w-3.5" />
+            {activePreset ? activePreset.name : '组合'}
+            {activePreset && activePresetDirty && (
+              <span className="text-[9px] opacity-80">·已改</span>
+            )}
+            <ChevronDown className="h-3 w-3" />
+          </button>
+          {presetOpen && (
+            <>
+              <div
+                className="fixed inset-0 z-20"
+                onClick={() => setPresetOpen(false)}
+                aria-hidden="true"
+              />
+              <div className="absolute left-0 top-full mt-1 z-30 w-72 max-h-[360px] overflow-y-auto rounded-card border border-border bg-surface p-2 shadow-xl">
+                <div className="px-1 py-0.5 text-[10px] text-muted">已保存的组合（点击切换）</div>
+                {presets.length === 0 ? (
+                  <div className="px-1.5 py-2 text-[11px] leading-relaxed text-muted">
+                    还没有保存的组合。配好行列与选股后，在下方输入别名保存，下次一键切回。
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-0.5">
+                    {presets.map((p) => {
+                      const isActive = p.id === activePresetId
+                      const avail = p.pinned.filter((sym) => items.some((it) => it.symbol === sym)).length
+                      const total = p.pinned.length
+                      return (
+                        <div
+                          key={p.id}
+                          className={cn(
+                            'flex items-center gap-1 rounded-btn border px-1.5 py-1 text-xs transition-colors',
+                            isActive ? 'border-accent/50 bg-accent/10' : 'border-transparent hover:bg-elevated',
+                          )}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => { onApplyPreset(p); setPresetOpen(false) }}
+                            className="min-w-0 flex-1 flex items-center gap-1.5 text-left"
+                            title={`切换到组合「${p.name}」`}
+                          >
+                            {isActive && <Check className="h-3 w-3 shrink-0 text-accent" />}
+                            <span className={cn('truncate', isActive ? 'text-accent font-medium' : 'text-foreground')}>
+                              {p.name}
+                            </span>
+                            <span className="ml-auto shrink-0 font-mono text-[10px] text-muted">
+                              {p.rows}×{p.cols}
+                              {total > 0 ? ` · ${avail}/${total}只` : ''}
+                            </span>
+                            {isActive && activePresetDirty && (
+                              <span className="shrink-0 text-[9px] text-muted">已改</span>
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeletePreset(p.id)}
+                            className="shrink-0 p-1 text-muted hover:text-bear transition-colors"
+                            title={`删除组合「${p.name}」`}
+                            aria-label={`删除组合 ${p.name}`}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+                <div className="mt-2 pt-2 border-t border-border">
+                  <div className="px-1 pb-1 text-[10px] text-muted">
+                    保存当前配置（{layout.rows}行×{layout.cols}列 · 置顶 {pinned.length} 只）
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <input
+                      value={presetName}
+                      onChange={(e) => setPresetName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          submitPreset()
+                        }
+                      }}
+                      maxLength={24}
+                      placeholder="别名，如 美股 / AH股"
+                      className="min-w-0 flex-1 h-7 rounded-btn border border-border bg-elevated px-2 text-[11px] text-foreground placeholder:text-muted focus:outline-none focus:border-accent"
+                    />
+                    <button
+                      type="button"
+                      disabled={!trimmedPresetName}
+                      onClick={() => submitPreset()}
+                      className="shrink-0 inline-flex items-center gap-1 h-7 px-2 rounded-btn border border-accent bg-accent text-white text-[11px] disabled:opacity-40 disabled:cursor-not-allowed"
+                    >
+                      <Plus className="h-3 w-3" /> {matchedPreset ? '覆盖' : '保存'}
+                    </button>
+                  </div>
+                  {trimmedPresetName && matchedPreset && (
+                    <div className="px-1 pt-1 text-[10px] text-muted">
+                      已存在同名组合「{matchedPreset.name}」，保存将覆盖其配置
+                    </div>
+                  )}
+                  {activePreset && activePresetDirty && (
+                    <button
+                      type="button"
+                      onClick={() => submitPreset(activePreset)}
+                      className="mt-1.5 w-full h-7 rounded-btn border border-border bg-elevated text-[11px] text-secondary hover:text-foreground"
+                    >
+                      覆盖保存当前「{activePreset.name}」的修改
+                    </button>
+                  )}
+                </div>
               </div>
             </>
           )}

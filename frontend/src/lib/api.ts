@@ -3587,6 +3587,44 @@ export const api = {  health: () => request<{ status: string; version: string; m
     request<{ symbol: string; bars: Array<{ ts_ms: number; price: number; volume: number | null }>; count: number }>(
       `/api/custom/t-signal/positions/${symbol}/intraday`,
     ),
+  tSignalKospiIntraday: () =>
+    request<{
+      symbol: string
+      name: string
+      date: string
+      prev_close: number
+      latest: number
+      high: number
+      low: number
+      avg_price: number
+      change_pct: number
+      trading: boolean
+      fetched_at_ms: number
+      count: number
+      marks?: Array<{
+        ts_ms: number
+        time: string
+        price: number
+        kind: 'top' | 'bottom'
+        side: 'buy' | 'sell'
+        signal: string
+        move_pct: number
+        move_pts: number
+        pct_from_prev: number
+        score: number
+        reason: string
+        seq: number
+      }>
+      rows: Array<{
+        time: string
+        ts_ms: number
+        price: number
+        avg_price: number
+        high: number
+        low: number
+        volume: number
+      }>
+    }>('/api/custom/t-signal/kospi/intraday'),
   tSignalPositionSignals: (symbol: string, limit = 100) =>
     request<{
       symbol: string
