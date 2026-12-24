@@ -491,6 +491,7 @@ def get_preferences() -> dict:
         "pipeline_index_symbols": preferences.get_pipeline_index_symbols(),
         "pipeline_schedule": preferences.get_pipeline_schedule(),
         "instruments_schedule": preferences.get_instruments_schedule(),
+        "market_sync_schedule": preferences.get_market_sync_schedules(),
         "enriched_batch_size": preferences.get_enriched_batch_size(),
         "index_daily_batch_size": preferences.get_index_daily_batch_size(),
         "watchlist_columns": preferences.get_watchlist_columns(),
@@ -1504,6 +1505,35 @@ def update_instruments_schedule(req: PipelineScheduleIn, request: Request) -> di
             ),
         )
         return sched
+
+
+class MarketSyncScheduleIn(BaseModel):
+    market: Literal["hk", "us"]
+    enabled: bool | None = None
+    hour: int | None = None
+    minute: int | None = None
+
+
+@router.put("/preferences/market-sync-schedule")
+def update_market_sync_schedule(req: MarketSyncScheduleIn, request: Request) -> dict:
+    """保存港美股自动同步开关/时间并立即 reschedule（各自市场时区）。
+
+    美股按 America/New_York 解释 hour/minute, 收盘后同步; 时区由后端固定,
+    用户只改时间, 避免夏令时切换后把同步排到盘中。
+    """
+    from app.services import preferences
+    sched = preferences.set_market_sync_schedule(
+        req.market, enabled=req.enabled, hour=req.hour, minute=req.minute,
+    )
+    scheduler = getattr(request.app.state, "scheduler", None)
+    repo = getattr(request.app.state, "repo", None)
+    if scheduler and repo:
+        from app.jobs.daily_pipeline import _register_market_sync_job
+        _register_market_sync_job(scheduler, repo, req.market, sched)
+        logger.info("market_sync[%s] %s @%02d:%02d %s mon-fri",
+                    req.market, "enabled" if sched["enabled"] else "disabled",
+                    sched["hour"], sched["minute"], sched["timezone"])
+    return {"market": req.market, **sched}
 
 
 class EnrichedBatchSizeIn(BaseModel):

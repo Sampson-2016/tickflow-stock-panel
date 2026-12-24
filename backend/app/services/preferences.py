@@ -509,6 +509,74 @@ def set_instruments_schedule(hour: int, minute: int) -> dict:
     return {"hour": h, "minute": m}
 
 
+# 港美股自动同步调度：各自放在本市场收盘之后。
+# 港股 16:00 收盘(含 16:00-16:10 收市竞价) → 北京时间 17:00 留足数据源落库时间。
+# 美股 16:00 美东收盘 → 美东 17:30。时区用 America/New_York 而非北京时间：
+# APScheduler 3.x 用 zoneinfo，夏令时自动切换，无需按季节改时间
+# (北京 05:30 夏令时 / 06:30 冬令时，次日凌晨)。
+MARKET_SYNC_DEFAULTS: dict[str, dict] = {
+    "hk": {"enabled": True, "hour": 17, "minute": 0, "timezone": "Asia/Shanghai"},
+    "us": {"enabled": True, "hour": 17, "minute": 30, "timezone": "America/New_York"},
+}
+
+
+def get_market_sync_schedules() -> dict:
+    """返回港美股自动同步调度 {hk: {...}, us: {...}}。
+
+    字段: enabled / hour / minute / timezone。timezone 由默认值固定，
+    不允许用户改动（美股必须按美东时间收盘后才同步）。
+    """
+    saved = load().get("market_sync_schedule") or {}
+    out: dict[str, dict] = {}
+    for market, default in MARKET_SYNC_DEFAULTS.items():
+        d = saved.get(market) or {}
+        if not isinstance(d, dict):
+            d = {}
+        out[market] = {
+            "enabled": bool(d.get("enabled", default["enabled"])),
+            "hour": max(0, min(23, int(d.get("hour", default["hour"])))),
+            "minute": max(0, min(59, int(d.get("minute", default["minute"])))),
+            "timezone": default["timezone"],
+        }
+    return out
+
+
+def get_market_sync_schedule(market: str) -> dict:
+    if market not in MARKET_SYNC_DEFAULTS:
+        raise ValueError(f"未知市场: {market}（可选: {list(MARKET_SYNC_DEFAULTS)}）")
+    return get_market_sync_schedules()[market]
+
+
+def set_market_sync_schedule(
+    market: str,
+    *,
+    enabled: bool | None = None,
+    hour: int | None = None,
+    minute: int | None = None,
+) -> dict:
+    """保存单个市场的自动同步调度，返回该市场的最终配置。
+
+    时间下限 16:15（各自时区），保证不会排到收盘前。
+    """
+    if market not in MARKET_SYNC_DEFAULTS:
+        raise ValueError(f"未知市场: {market}（可选: {list(MARKET_SYNC_DEFAULTS)}）")
+    all_sched = get_market_sync_schedules()
+    cur = all_sched[market]
+    h = max(0, min(23, int(hour if hour is not None else cur["hour"])))
+    m = max(0, min(59, int(minute if minute is not None else cur["minute"])))
+    if h * 60 + m < 16 * 60 + 15:
+        h, m = 16, 15
+    cur = {
+        "enabled": bool(enabled) if enabled is not None else cur["enabled"],
+        "hour": h,
+        "minute": m,
+        "timezone": cur["timezone"],
+    }
+    all_sched[market] = cur
+    save({"market_sync_schedule": all_sched})
+    return cur
+
+
 def get_enriched_batch_size() -> int:
     """返回 enriched 全量计算每批 symbol 数量。"""
     return max(1, min(10000, load().get("enriched_batch_size", 1000)))

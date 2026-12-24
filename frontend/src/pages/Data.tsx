@@ -131,9 +131,21 @@ export function Data() {
     },
   })
 
+  // 港美股自动同步：开关/时间改动立即 reschedule，无需重启
+  const updateMarketSync = useMutation({
+    mutationFn: (v: { market: 'hk' | 'us'; enabled?: boolean; hour?: number; minute?: number }) =>
+      api.updateMarketSyncSchedule(v.market, { enabled: v.enabled, hour: v.hour, minute: v.minute }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: QK.preferences })
+      qc.invalidateQueries({ queryKey: QK.dataStatus })
+      setShowMarketScheduleEdit(null)
+    },
+  })
+
   const [openSettings, setOpenSettings] = useState<string | null>(null)
   const [showScheduleEdit, setShowScheduleEdit] = useState(false)
   const [showInstScheduleEdit, setShowInstScheduleEdit] = useState(false)
+  const [showMarketScheduleEdit, setShowMarketScheduleEdit] = useState<'hk' | 'us' | null>(null)
   const [indexExtendValue, setIndexExtendValue] = useState(6)
   const [indexExtendUnit, setIndexExtendUnit] = useState<'month' | 'year'>('month')
   const [schemaTable, setSchemaTable] = useState<string | null>(null)
@@ -199,6 +211,10 @@ export function Data() {
   const minuteAuto = prefs.data?.minute_sync_enabled ?? false
   const pipelineSched = prefs.data?.pipeline_schedule ?? { hour: 15, minute: 30 }
   const instrumentsSched = prefs.data?.instruments_schedule ?? { hour: 9, minute: 10 }
+  const marketSched = prefs.data?.market_sync_schedule ?? {
+    hk: { enabled: true, hour: 17, minute: 0, timezone: 'Asia/Shanghai' },
+    us: { enabled: true, hour: 17, minute: 30, timezone: 'America/New_York' },
+  }
   const indexDailyBatchSize = prefs.data?.index_daily_batch_size ?? 100
 
   useEffect(() => {
@@ -745,7 +761,7 @@ export function Data() {
                 </div>
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-muted">时区</span>
-                  <span className="font-mono text-secondary">Asia/Shanghai</span>
+                  <span className="font-mono text-secondary">Asia/Shanghai · America/New_York</span>
                 </div>
                 <div className="flex items-center justify-between text-[11px]">
                   <div className="flex items-center gap-1">
@@ -841,6 +857,76 @@ export function Data() {
                     </motion.div>
                   )}
                 </AnimatePresence>
+                {/* 港美股自动同步：各市场收盘后，美股按美东时区(自动跟随夏令时) */}
+                {(['hk', 'us'] as const).map((mkt) => {
+                  const cfg = marketSched[mkt]
+                  const label = mkt === 'hk' ? '收盘后 · 港股' : '收盘后 · 美股'
+                  const tzLabel = mkt === 'hk' ? '北京' : '美东'
+                  const nextRun = mkt === 'hk' ? s?.next_market_sync_hk_run : s?.next_market_sync_us_run
+                  const lastRun = mkt === 'hk' ? s?.last_market_sync_hk_run : s?.last_market_sync_us_run
+                  return (
+                    <div key={mkt} className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            title={cfg.enabled ? '点击关闭自动同步' : '点击开启自动同步'}
+                            onClick={() => updateMarketSync.mutate({ market: mkt, enabled: !cfg.enabled })}
+                            disabled={updateMarketSync.isPending}
+                            className={`h-2 w-2 shrink-0 rounded-full transition-colors ${cfg.enabled ? 'bg-accent' : 'bg-border'}`}
+                          />
+                          <span className={cfg.enabled ? 'text-muted' : 'text-muted/50 line-through'}>{label}</span>
+                          <span className="text-muted/50">·</span>
+                          <span className="font-mono text-secondary">
+                            {`${String(cfg.hour).padStart(2, '0')}:${String(cfg.minute).padStart(2, '0')}`}
+                          </span>
+                          <span className="text-[10px] text-muted/60">{tzLabel}</span>
+                          <button
+                            onClick={() => setShowMarketScheduleEdit(v => v === mkt ? null : mkt)}
+                            className={`p-0.5 rounded hover:bg-elevated transition-colors ${showMarketScheduleEdit === mkt ? 'text-accent' : 'text-secondary'}`}
+                          >
+                            <Clock className="h-3 w-3" />
+                          </button>
+                        </div>
+                        <div className="flex items-center gap-2 font-mono text-secondary">
+                          {lastRun && (
+                            <span className={`inline-flex flex-col items-center leading-tight ${isToday(lastRun) ? 'text-bear' : 'text-secondary/70'}`}>
+                              <span>✓ {formatScheduleDatePart(lastRun)}</span>
+                              <span>{formatScheduleTimePart(lastRun)}</span>
+                            </span>
+                          )}
+                          {cfg.enabled && nextRun && (
+                            <span className="inline-flex flex-col items-center leading-tight text-foreground">
+                              <span>→ {formatScheduleDatePart(nextRun)}</span>
+                              <span>{formatScheduleTimePart(nextRun)}</span>
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <AnimatePresence>
+                        {showMarketScheduleEdit === mkt && cfg.enabled && (
+                          <motion.div
+                            initial={{ opacity: 0, height: 0 }}
+                            animate={{ opacity: 1, height: 'auto' }}
+                            exit={{ opacity: 0, height: 0 }}
+                            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+                            className="overflow-hidden"
+                          >
+                            <ScheduleEditor
+                              value={cfg}
+                              onSave={(h, m) => updateMarketSync.mutate({ market: mkt, hour: h, minute: m })}
+                              loading={updateMarketSync.isPending}
+                              hint={mkt === 'hk' ? '北京 16:15 后' : '美东 16:15 后'}
+                            />
+                          </motion.div>
+                        )}
+                      </AnimatePresence>
+                    </div>
+                  )
+                })}
+                <div className="text-[10px] text-muted/70 leading-relaxed pt-0.5">
+                  美股按美东时间收盘后同步，夏令时自动切换（≈ 北京次日 05:30 / 06:30）；手动按钮仍可随时触发。
+                </div>
               </div>
             )}
           </div>

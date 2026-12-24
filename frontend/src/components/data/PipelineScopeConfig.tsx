@@ -30,7 +30,22 @@ export function PipelineScopeConfig() {
     },
   })
 
+  // 港美股不进 A 股盘后管道，走各自收盘后的自动同步 job
+  const updateMarketSync = useMutation({
+    mutationFn: (v: { market: 'hk' | 'us'; enabled: boolean }) =>
+      api.updateMarketSyncSchedule(v.market, { enabled: v.enabled }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: QK.preferences })
+      qc.invalidateQueries({ queryKey: QK.dataStatus })
+    },
+  })
+
   const getValue = (key: PullKey, def: boolean) => prefs.data?.[key] ?? def
+  const marketSched = prefs.data?.market_sync_schedule
+  const MARKET_ITEMS: { market: 'hk' | 'us'; label: string; desc: string }[] = [
+    { market: 'hk', label: '港股 · 自动同步', desc: '工作日 17:00（北京）收盘后同步日K + 指标' },
+    { market: 'us', label: '美股 · 自动同步', desc: '工作日 17:30（美东）收盘后同步，夏令时自动切换' },
+  ]
 
   return (
     <div className="space-y-2.5">
@@ -73,7 +88,38 @@ export function PipelineScopeConfig() {
           )
         })}
       </div>
-      {updateToggle.isPending && (
+      <div className="pt-1.5 border-t border-border/60 space-y-1.5">
+        <div className="text-[10px] text-muted">港美股 · 各自收盘后自动同步</div>
+        {MARKET_ITEMS.map((item) => {
+          const on = marketSched?.[item.market]?.enabled ?? true
+          return (
+            <label
+              key={item.market}
+              className={`flex items-start gap-2.5 rounded-card border px-3 py-2.5 transition-colors cursor-pointer ${
+                on ? 'border-accent/40 bg-accent/[0.05]' : 'border-border bg-base/30 hover:border-border/70'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={() => updateMarketSync.mutate({ market: item.market, enabled: !on })}
+                disabled={updateMarketSync.isPending}
+                className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors ${
+                  on ? 'bg-accent border-accent' : 'bg-base border-border'
+                }`}
+                role="checkbox"
+                aria-checked={on}
+              >
+                {on && <Check className="h-3 w-3 text-white" strokeWidth={3} />}
+              </button>
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-medium text-foreground">{item.label}</div>
+                <div className="text-[10px] text-muted leading-snug mt-0.5">{item.desc}</div>
+              </div>
+            </label>
+          )
+        })}
+      </div>
+      {(updateToggle.isPending || updateMarketSync.isPending) && (
         <div className="flex items-center gap-1.5 text-[10px] text-muted">
           <Loader2 className="h-3 w-3 animate-spin" />保存中…
         </div>

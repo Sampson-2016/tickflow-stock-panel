@@ -1,8 +1,10 @@
 """盘后管道 + 盘前维表同步。
 
 调度:
-  09:10 盘前 — 同步个股维表 instruments (全量覆盖)
-  15:30 盘后 — 日K同步 + 增量除权因子 + enriched 计算 + 刷新视图
+  09:10 盘前 — 同步个股维表 instruments (cn/hk/us 全量覆盖)
+  15:30 盘后 — 日K同步 + 增量除权因子 + enriched 计算 + 刷新视图 (A股)
+  17:00 北京 — 港股日K + enriched (工作日)
+  17:30 美东 — 美股日K + enriched (工作日; 北京次日 05:30/06:30, 随夏令时)
 
 盘后同步策略:
   日 K: QuoteService 交易时段已实时落盘 → 有数据时跳过 batch,首次拉 1 年区间
@@ -105,16 +107,40 @@ def run_instruments_sync(repo: KlineRepository) -> dict:
     return {"instruments_rows": rows}
 
 
+def _latest_market_daily_date(repo: KlineRepository, market: str):
+    """读该市场日K分区的最新日期(自动同步增量起点用)。"""
+    from datetime import date as _date
+    from app.tickflow.repository import daily_dirname
+
+    root = repo.store.data_dir / daily_dirname("stock", market)
+    latest = None
+    try:
+        for p in root.glob("date=*"):
+            try:
+                d = _date.fromisoformat(p.name.removeprefix("date="))
+            except ValueError:
+                continue
+            if latest is None or d > latest:
+                latest = d
+    except OSError:
+        return None
+    return latest
+
+
 def run_market_sync(
     market: str,
     repo: KlineRepository,
     on_progress: ProgressCb | None = None,
     count_days: int = 400,
+    incremental: bool = False,
 ) -> dict:
     """港美股数据同步 + enriched 计算（多市场扩展）。
 
     流程: instruments(market 过滤) → 日K(forward 前复权批量拉取) → enriched 计算。
     A 股走 run_now；本函数服务港美股，供 API/脚本按需触发。
+
+    incremental=True (自动同步) 时把日K起点收窄到「本地最新日 - 10 天」，
+    避免每天重复拉 400 天全市场；手动按钮仍用全量区间以便补历史。
 
     返回: {"universe": n, "daily_rows": n, "enriched_rows": n, "skipped": [...]}
     """
@@ -127,13 +153,35 @@ def run_market_sync(
     inst = repo.get_instruments_asset("stock", market)
     universe = sorted(inst["symbol"].to_list()) if not inst.is_empty() and "symbol" in inst.columns else []
     if not universe:
-        emit("resolve_universe", 10, f"{market} 无标的（请先同步个股维表）")
+        # 首次部署 / 维表被清理 / 美股凌晨自动同步早于盘前维表任务时, 标的池会是空的。
+        # instruments.parquet 是「全量覆盖写」, 必须同步全部市场, 否则只传 markets=[market]
+        # 会把其它市场已有的维表行抹掉。
+        emit("sync_instruments", 5, f"{market} 维表为空,先同步全市场个股维表…")
+        try:
+            instrument_sync.sync_instruments(repo.store.data_dir)
+            _refresh_instruments_view(repo)
+            _invalidate("instruments")
+            inst = repo.get_instruments_asset("stock", market)
+            universe = (
+                sorted(inst["symbol"].to_list())
+                if not inst.is_empty() and "symbol" in inst.columns else []
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.exception("%s 维表兜底同步失败", market)
+            skipped.append("instruments")
+    if not universe:
+        emit("resolve_universe", 10, f"{market} 无标的（个股维表同步失败或该市场无权限）")
         return {"universe": 0, "daily_rows": 0, "enriched_rows": 0, "skipped": skipped}
     emit("resolve_universe", 10, f"{market} 标的池:{len(universe)} 只")
 
     # Step 1: 日K（forward 前复权，港美股无除权因子表）
     end = _dt.now()
     start = end - _td(days=count_days)
+    if incremental:
+        latest = _latest_market_daily_date(repo, market)
+        if latest:
+            # 回看 10 天: 覆盖前复权因子变动导致的近期价格重算 / 补缺
+            start = _dt.combine(latest - _td(days=10), _dt.min.time())
     emit("sync_daily", 12, f"获取 {market} 日K [{start.date()} ~ {end.date()}]…")
 
     def _chunk(cur: int, tot: int) -> None:
@@ -875,6 +923,57 @@ def _scheduled_pipeline_task(pipeline_fn) -> None:
 
 
 # ================================================================
+# 港美股自动同步 (各市场收盘后,工作日)
+# ================================================================
+
+MARKET_SYNC_JOB_IDS = {"hk": "market_sync_hk", "us": "market_sync_us"}
+
+
+def _market_sync_task(market: str, repo: KlineRepository, on_progress=None) -> dict:
+    """单市场日K + enriched，供 cron 与手动触发共用。
+
+    result 带 market 字段，便于 JobStore 区分「上次各市场同步」时间。
+    """
+    result = run_market_sync(market, repo, on_progress=on_progress, incremental=True)
+    result["market"] = market
+    # 与 A 股盘后管道一致: 落盘后重建 Polars 内存缓存
+    repo.refresh_cache()
+    # 清 /api/data/status 的 storage 与「上次同步」缓存, 让数据页即时显示新终态
+    from app.api.data import invalidate_storage_cache
+    invalidate_storage_cache()
+    return result
+
+
+def _register_market_sync_job(scheduler, repo: KlineRepository, market: str, sched: dict) -> None:
+    """注册/更新/移除单个市场的自动同步 job。
+
+    trigger 用该市场本地时区: 港股 Asia/Shanghai, 美股 America/New_York。
+    美股时间在美东时区下恒定 17:30(收盘后 1.5h), zoneinfo 自动跟随夏令时,
+    无需按季节改北京时间 (夏令时 05:30 / 冬令时 06:30 次日)。
+    供 start_scheduler 与 settings API(改配置时动态 reschedule) 共用。
+    """
+    job_id = MARKET_SYNC_JOB_IDS[market]
+    if not sched["enabled"]:
+        try:
+            scheduler.remove_job(job_id)
+        except Exception:  # noqa: BLE001
+            pass  # job 不存在
+        return
+    scheduler.add_job(
+        lambda m=market: _run_tracked(
+            lambda on_progress=None: _market_sync_task(m, repo, on_progress),
+            f"market_sync_{m}",
+        ),
+        trigger=CronTrigger(day_of_week="mon-fri",
+                            hour=sched["hour"], minute=sched["minute"],
+                            timezone=sched["timezone"]),
+        id=job_id,
+        misfire_grace_time=7200,  # 美股凌晨执行, 允许 2 小时内补跑
+        replace_existing=True,
+    )
+
+
+# ================================================================
 # 定时复盘 (AI 大盘复盘报告)
 # ================================================================
 
@@ -1079,12 +1178,15 @@ def _register_review_job(scheduler, repo, hour: int, minute: int) -> None:
 def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOScheduler:
     """启动调度器。
 
-    工作日 09:10 — 同步个股维表
+    工作日 09:10 — 同步个股维表(cn/hk/us 全量)
     工作日 HH:MM — 盘后管道（时间由用户偏好决定，默认 15:30）
+    工作日 17:00 北京 — 港股日K + enriched
+    工作日 17:30 美东 — 美股日K + enriched（北京次日 05:30/06:30，随夏令时）
     """
     from app.services import preferences
     sched = preferences.get_pipeline_schedule()
     inst_sched = preferences.get_instruments_schedule()
+    market_scheds = preferences.get_market_sync_schedules()
 
     scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
 
@@ -1139,6 +1241,11 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         misfire_grace_time=3600,
         replace_existing=True,
     )
+
+    # 港美股自动同步: 各市场收盘后执行, 与 A 股管道共用 JobStore 单飞/执行槽,
+    # 不会并发写 parquet。时间/开关由偏好决定, 设置页可动态 reschedule。
+    for market, ms in market_scheds.items():
+        _register_market_sync_job(scheduler, repo, market, ms)
 
     # 盘后: 五档盘口 sealed 定版(时间由偏好决定, 默认15:02, 范围15:01~18:00)
     depth_sched = preferences.get_depth_finalize_time()
@@ -1202,6 +1309,10 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
     logger.info("scheduler started; instruments@%02d:%02d, pipeline@%02d:%02d, depth@%02d:%02d mon-fri",
                 inst_sched["hour"], inst_sched["minute"], sched["hour"], sched["minute"],
                 depth_sched["hour"], depth_sched["minute"])
+    for market, ms in market_scheds.items():
+        logger.info("market_sync[%s] %s @%02d:%02d %s mon-fri",
+                    market, "enabled" if ms["enabled"] else "disabled",
+                    ms["hour"], ms["minute"], ms["timezone"])
     return scheduler
 
 

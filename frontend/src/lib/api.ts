@@ -1597,6 +1597,14 @@ export interface WecomBotStatus {
   last_error: string
 }
 
+export interface MarketSyncSchedule {
+  enabled: boolean
+  hour: number
+  minute: number
+  /** 时区由后端固定: hk=Asia/Shanghai, us=America/New_York(自动跟随夏令时) */
+  timezone: string
+}
+
 export interface Preferences {
   realtime_quotes_enabled: boolean
   indices_nav_pinned: boolean
@@ -1626,6 +1634,7 @@ export interface Preferences {
   pipeline_index_symbols: string
   pipeline_schedule: { hour: number; minute: number }
   instruments_schedule: { hour: number; minute: number }
+  market_sync_schedule?: Record<'hk' | 'us', MarketSyncSchedule>
   enriched_batch_size: number
   index_daily_batch_size: number
   limit_ladder_monitor_enabled: boolean
@@ -2121,6 +2130,14 @@ export const api = {  health: () => request<{ status: string; version: string; m
     request<{ hour: number; minute: number }>('/api/settings/preferences/instruments-schedule', {
       method: 'PUT',
       body: JSON.stringify({ hour, minute }),
+    }),
+  updateMarketSyncSchedule: (
+    market: 'hk' | 'us',
+    patch: { enabled?: boolean; hour?: number; minute?: number },
+  ) =>
+    request<{ market: 'hk' | 'us' } & MarketSyncSchedule>('/api/settings/preferences/market-sync-schedule', {
+      method: 'PUT',
+      body: JSON.stringify({ market, ...patch }),
     }),
   updateEnrichedBatchSize: (size: number) =>
     request<{ enriched_batch_size: number }>('/api/settings/preferences/enriched-batch-size', {
@@ -3952,8 +3969,12 @@ export interface DataStatus {
   }
   next_pipeline_run: string | null
   next_instruments_run: string | null
+  next_market_sync_hk_run?: string | null
+  next_market_sync_us_run?: string | null
   last_pipeline_run: string | null
   last_instruments_run: string | null
+  last_market_sync_hk_run?: string | null
+  last_market_sync_us_run?: string | null
   checked_at: string
   indicators_ready?: boolean
 }

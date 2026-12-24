@@ -575,6 +575,9 @@ def _last_finished(job_label: str) -> str | None:
             cache["instruments"] = j["finished_at"]
         if "daily_days" in (j.get("result") or {}) and "pipeline" not in cache:
             cache["pipeline"] = j["finished_at"]
+        mkt = (j.get("result") or {}).get("market")
+        if mkt in ("hk", "us") and f"market_{mkt}" not in cache:
+            cache[f"market_{mkt}"] = j["finished_at"]
     with _last_finished_lock:
         _last_finished_cache = cache
     return cache.get(job_label)
@@ -606,8 +609,12 @@ def status(request: Request) -> dict:
         # 调度
         "next_instruments_run": _next_cron_run(scheduler, "pre_market_instruments"),
         "next_pipeline_run":    _next_cron_run(scheduler, "daily_pipeline"),
+        "next_market_sync_hk_run": _next_cron_run(scheduler, "market_sync_hk"),
+        "next_market_sync_us_run": _next_cron_run(scheduler, "market_sync_us"),
         "last_instruments_run": _last_finished("instruments"),
         "last_pipeline_run":    _last_finished("pipeline"),
+        "last_market_sync_hk_run": _last_finished("market_hk"),
+        "last_market_sync_us_run": _last_finished("market_us"),
         "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         # 指标缓存就绪标志 (启动时 enriched 异步预热, 完成前为 false)
         "indicators_ready": getattr(request.app.state, "indicators_ready", True),
