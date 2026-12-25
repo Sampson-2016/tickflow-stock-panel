@@ -1118,7 +1118,8 @@ class TestSymbolIntervalAndBudget:
     def test_cross_side_interval_blocks_churn(self, fresh_module, monkeypatch):
         """buy 放行后 min_symbol_interval_sec 内的同标的 sell 被抑制。"""
         mod = fresh_module
-        mod.save_config({"cooldown_seconds": 0, "min_symbol_interval_sec": 300,
+        mod.save_config({"strategies": [mod.KIND_PRICE],
+                         "cooldown_seconds": 0, "min_symbol_interval_sec": 300,
                          "max_daily_signals_per_symbol": 0, "signal_score_threshold": 0})
         monkeypatch.setattr(mod.fr_config, "get_module_enabled", lambda m: m == "position_t")
         poller = mod.POLLER

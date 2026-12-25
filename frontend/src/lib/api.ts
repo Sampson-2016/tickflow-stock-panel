@@ -3423,6 +3423,7 @@ export const api = {  health: () => request<{ status: string; version: string; m
     }),
   tSignalGetConfig: () =>
     request<{
+      managed_vwap: boolean
       interval_sec: number
       price_change_pct_threshold: number
       volume_ratio_threshold: number
@@ -3455,6 +3456,12 @@ export const api = {  health: () => request<{ status: string; version: string; m
         body: JSON.stringify(override),
       },
     ),
+  tSignalCycle: (symbol: string, payload: {
+    action: 'open' | 'close'; signal_ms: number; price: number
+    order?: { asset: string; qty: number; inventory: number; lot: number }
+  }) => request<{ active: boolean; net?: number }>(`/api/custom/t-signal/positions/${encodeURIComponent(symbol)}/cycle`, {
+    method: 'POST', body: JSON.stringify(payload),
+  }),
   tSignalRecent: (limit = 50, symbol?: string, todayOnly = false, source?: 'real' | 'mock') => {
     const params = new URLSearchParams({ limit: String(limit) })
     if (symbol) params.set('symbol', symbol)
@@ -3462,6 +3469,7 @@ export const api = {  health: () => request<{ status: string; version: string; m
     if (source) params.set('source', source)
     return request<{
       items: Array<{
+        phase?: 'open' | 'exit' | ''
         kind:
           | 'price_change'
           | 'volume_surge'
@@ -3488,6 +3496,11 @@ export const api = {  health: () => request<{ status: string; version: string; m
         kinds?: string[]
         daily_regime?: string
         daily_hint?: string
+      }>
+      cycle_error?: boolean
+      cycles?: Record<string, {
+        active: boolean; day: string; side: string; signal_ms: number; price: number
+        order: { qty: number }; reason: string; closed?: number; net?: number
       }>
       budgets?: Record<string, { used: number; cap: number; total: number; next_at: string | null }>
       count: number
@@ -3628,15 +3641,18 @@ export const api = {  health: () => request<{ status: string; version: string; m
       method: 'PUT', body: JSON.stringify(payload),
     }),
   tSignalVwapReplay: (symbol: string, payload: {
-    strategy: string; asset: string; qty: number; inventory: number; hold: number
+    gated: boolean; mode: string; strategy: string; asset: string; qty: number; inventory: number; hold: number
     days: number; end?: string; slippage: number; lot: number; all_in: boolean; etf_limit: number
   }) => request<{
     symbol: string; currency: string; count: number; net: number; fees: number
+    payoff: number | null; opened: number; closure: number | null; marked: number | null
+    baseline: { opened: number; count: number; closure: number | null; net: number; marked: number | null }
     wins: number; drawdown: number; expected: number | null
     days: Array<{
       date: string; bars: number; signals: number; blocked: number
-      unresolved: { time: string; side: string; price: number } | null
+      unresolved: { time: string; side: string; price: number; mark: number | null } | null
       trades: Array<{
+        reason: string; mfe: number; mae: number; minutes: number
         kind: 'vwap_z' | 'vwap_pullback'; side: string; signal: string
         entry_time: string; exit_time: string; entry: number; exit: number
         fees: number; net: number; pct: number

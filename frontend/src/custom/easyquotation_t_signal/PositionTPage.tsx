@@ -49,6 +49,7 @@ import {
   useMockSwitchHidden,
 } from '@/custom/free_realtime/hooks'
 import { AddPositionDialog } from './AddPositionDialog'
+import { CycleForm } from './CycleForm'
 import { ReplayDialog } from './ReplayDialog'
 import { CostHintDialog } from './CostHintDialog'
 import { MultiStockGrid, type GridPreset } from './MultiStockGrid'
@@ -219,6 +220,7 @@ function DailyRegimeBanner({
 }
 
 interface ConfigDraft {
+  managed_vwap: boolean
   price_change_pct_threshold: string
   volume_ratio_threshold: string
   big_order_imbalance_threshold: string
@@ -230,6 +232,7 @@ interface ConfigDraft {
   strategies: string[]
 }
 const toDraft = (c: TSignalConfig): ConfigDraft => ({
+  managed_vwap: c.managed_vwap,
   price_change_pct_threshold: String(c.price_change_pct_threshold),
   volume_ratio_threshold: String(c.volume_ratio_threshold),
   big_order_imbalance_threshold: String(Math.round(c.big_order_imbalance_threshold * 100)),
@@ -272,8 +275,8 @@ const STRATEGY_OPTIONS: Array<{ key: string; label: string; desc: string }> = [
   { key: 'price_change', label: '涨跌幅阈值', desc: '现价相对昨收波动超阈值' },
   { key: 'volume_surge', label: '量比异动', desc: '即时成交额相对近期窗口放量' },
   { key: 'big_order_imbalance', label: '买卖盘失衡', desc: '买一/卖一挂单量失衡' },
-  { key: 'vwap_z', label: 'VWAP标准化回归', desc: '震荡市偏离超过 2σ 后收回，结合量比确认' },
-  { key: 'vwap_pullback', label: 'VWAP顺势回踩', desc: '趋势市缩量回踩均价后放量恢复方向' },
+  { key: 'vwap_z', label: 'VWAP标准化回归', desc: '震荡市偏离达分市场阈值后收回，结合量比确认' },
+  { key: 'vwap_pullback', label: 'VWAP顺势回踩', desc: '趋势回踩 EMA8 或局部均价，等待恢复方向' },
   { key: 'vwap_revert', label: 'VWAP均价回归', desc: '现价偏离当日均价过大，回归倾向做T' },
   { key: 'rsi_extreme', label: 'RSI极值反转', desc: '短周期RSI超买/超卖反转倾向' },
   { key: 'range_break', label: '分时区间突破', desc: '突破/跌破近期分时区间沿，顺势做T' },
@@ -352,6 +355,7 @@ function ConfigCard({ config, onDone }: { config: TSignalConfig; onDone?: () => 
       signal_score_threshold: Number(draft.signal_score_threshold),
       min_symbol_interval_sec: Number(draft.min_symbol_interval_sec),
       max_daily_signals_per_symbol: Number(draft.max_daily_signals_per_symbol),
+      managed_vwap: draft.managed_vwap,
       auto_push_to_feishu: draft.auto_push_to_feishu,
       strategies: draft.strategies,
     })
@@ -370,6 +374,11 @@ function ConfigCard({ config, onDone }: { config: TSignalConfig; onDone?: () => 
         <Settings2 className="h-4 w-4 text-accent" />
         <h2 className="text-sm font-medium text-foreground">信号策略</h2>
       </div>
+      <label className="flex items-center gap-2 text-xs mb-3">
+        <input type="checkbox" checked={draft.managed_vwap} disabled={pending}
+          onChange={e => setDraft(d => ({ ...d, managed_vwap: e.target.checked }))} />
+        分市场 VWAP 与成交闭环 · RSI、布林和量价辅助评分，关闭回到旧版双 VWAP，已登记仓位继续跟踪
+      </label>
       {/* 策略多选：勾选哪些算法，盘中就实时计算哪些信号 */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-2 mb-3">
         {STRATEGY_OPTIONS.map((s) => {
@@ -1809,6 +1818,12 @@ export function PositionTPage() {
             </button>
           </div>
         </div>
+        {activeSource === 'real' && signalsQ.data?.cycle_error && <p role="alert">成交状态读取失败，已暂停闭环登记</p>}
+        {activeSource === 'real' && <div className="max-h-[22vh] overflow-y-auto flex flex-wrap gap-3">
+          {Object.entries(signalsQ.data?.cycles ?? {}).map(([symbol, c]) => c.active
+            ? <CycleForm key={symbol + c.signal_ms} symbol={symbol} cycle={c} done={() => void signalsQ.refetch()} />
+            : symbol === selectedSymbol && <p key={symbol} className="text-xs mt-2">{symbol} · {c.day} 最近整笔净额估算 {c.net?.toFixed(2)}（当地货币）</p>)}
+        </div>}
       </header>
 
       <div className="flex-1 min-h-0 overflow-hidden px-3 py-3 md:px-6 md:py-4 flex flex-col gap-3 md:gap-4">
@@ -2067,7 +2082,7 @@ export function PositionTPage() {
                                   className={`inline-flex items-center gap-1 px-1.5 py-px rounded border font-medium text-[10px] ${sideMeta.chip}`}
                                   title={s.kinds?.length ? `共振策略: ${s.kinds.join(', ')}` : '共振总分'}
                                 >
-                                  <span>{sideMeta.label}</span>
+                                  <span>{sideMeta.label}{s.phase === 'exit' ? '平仓' : s.phase === 'open' ? '开仓' : ''}</span>
                                   {typeof s.score === 'number' && s.score > 0 && (
                                     <span className="font-mono">{Math.round(s.score)}分</span>
                                   )}
@@ -2324,6 +2339,12 @@ export function PositionTPage() {
                 </div>
               </div>
 
+              {activeSource === 'real' && detailSignal.source === 'real' && detailSignal.phase === 'open'
+                && config?.managed_vwap && signalsQ.data?.cycles && !signalsQ.data.cycle_error
+                && !signalsQ.data.cycles[detailSignal.symbol]?.active &&
+                <CycleForm key={detailSignal.symbol + detailSignal.ts_ms} symbol={detailSignal.symbol}
+                  signal={detailSignal} cycle={signalsQ.data.cycles[detailSignal.symbol]}
+                  done={() => { setDetailSignal(null); void signalsQ.refetch() }} />}
               {detailSignal.daily_hint && (
                 <div>
                   <div className="text-muted mb-1">日线定调</div>

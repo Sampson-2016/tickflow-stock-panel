@@ -87,13 +87,15 @@ from app.markets import (  # noqa: E402
 from app.services.free_realtime import config as fr_config  # noqa: E402
 from app.services.free_realtime import intraday_vwap as vw  # noqa: E402
 from app.services.free_realtime.signal_gate import SignalGate  # noqa: E402
-from app.services.free_realtime.vwap_replay import Replay, replay  # noqa: E402
+from app.services.free_realtime.vwap_book import CycleBook, Registration  # noqa: E402
+from app.services.free_realtime.vwap_replay import Replay, net_at, replay, session_end  # noqa: E402
 
 # ================================================================
 # 配置
 # ================================================================
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    "managed_vwap": True,
     "interval_sec": 3,
     "price_change_pct_threshold": 3.0,
     "volume_ratio_threshold": 5.0,
@@ -341,6 +343,8 @@ class TSignal:
     daily_regime: str = ""  # 日线定调: trend_up/trend_down/range; 空=未取得
     daily_hint: str = ""    # 日线操作提示文案 (随列表详情/推送展示)
 
+    phase: str = ""  # 旧记录为空，人工登记前只表示开仓或退出提示
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -421,7 +425,7 @@ def _validate_config_fields(values: dict[str, Any], prefix: str = "") -> None:
         v = values["cooldown_seconds"]
         if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= 3600:
             raise ValueError(f"{name('cooldown_seconds')} 必须是 0..3600 的整数")
-    for k in ("trading_hours_only", "auto_push_to_feishu", "regime_filter", "session_weight"):
+    for k in ("managed_vwap", "trading_hours_only", "auto_push_to_feishu", "regime_filter", "session_weight"):
         if k in values and not isinstance(values[k], bool):
             raise ValueError(f"{name(k)} 必须是 bool")
     if "signal_score_threshold" in values:
@@ -468,7 +472,7 @@ def signal_budget(symbol: str, ts_ms: int, configured: int) -> tuple[int, int, s
     market = market_of(symbol)
     early, middle, late = _MARKET_BUDGET[market]
     total = early + middle + late
-    sessions = vw.sessions(symbol)
+    sessions = vw.sessions(symbol, vw.local(symbol, ts_ms).date())
     middle_start = sessions[0][0] + 60
     late_start = sessions[-1][1] - 60
     dt = vw.local(symbol, ts_ms)
@@ -1363,15 +1367,20 @@ class SignalEvaluator:
                 window = list(vw.points(symbol, bars))
                 cur = _safe_float(raw.get("now") or raw.get("price"))
                 prev = _safe_float(raw.get("close"))
-                decision = vw.decide(window)
+                managed = scfg.get("managed_vwap", True)
+                decision = vw.decide(window, market_of(symbol), legacy=not managed)
+                if managed and vw.slot(symbol, now_ms) >= session_end(symbol, now_ms) - 10:
+                    decision = None
                 if (decision and decision.kind in strategies and cur and cur > 0 and prev and prev > 0
                         and vw.target_minute(symbol, window[-1].ts, 1) == minute):
                     sym_signals.append(TSignal(
                         kind=decision.kind, symbol=symbol, name=name, ts_ms=now_ms,
                         price=cur, prev_close=prev, change_pct=(cur / prev - 1) * 100,
                         detail=(f"{KIND_LABELS[decision.kind]} · 分钟均价 {window[-1].vwap:.3f} "
-                                f"Z {decision.z:.2f} ER {decision.er:.2f} 量比 {decision.rvol:.2f}"),
-                        side=decision.side, severity="medium", score=75,
+                                f"Z {decision.z:.2f} ER {decision.er:.2f} 量比 {decision.rvol:.2f}"
+                                + "".join(f" · {tag}" for tag in decision.evidence)),
+                        phase="open" if managed else "",
+                        side=decision.side, severity="medium", score=75 + 5 * len(decision.evidence),
                     ))
             signals.extend(sym_signals)
 
@@ -3088,6 +3097,7 @@ class TSignalPoller:
         self._intraday = IntradayKlineStore(settings.data_dir)
         # mock 与 real 各自持有评估窗口/闸门/日预算/最近信号/分钟 bar，
         # 避免测试页回放消耗真实行情的当日信号预算或残留未来时间戳。
+        self.book = CycleBook(settings.data_dir)
         self._real = _TSignalRuntime(self._intraday)
         self._mock = _TSignalRuntime(IntradayKlineStore(None))
         self._store = SignalStore(settings.data_dir)
@@ -3340,7 +3350,7 @@ class TSignalPoller:
         signals = self._evaluator.evaluate(quotes, cfg, now_ms)
 
         # 共振打分 + 边沿闸门过滤 + 落盘 + 计数 + 胜率登记
-        accepted = self._score_and_gate(signals, cfg, now_ms=now_ms)
+        accepted = self._process_real(signals, quotes, cfg, now_ms)
 
         # 今日计数
         self._count_signals(len(accepted))
@@ -3455,7 +3465,8 @@ class TSignalPoller:
             for s in signals:
                 s.source = source
         # 共振打分 + 边沿闸门过滤 + 落盘 + 计数 + 胜率登记
-        accepted = self._score_and_gate(signals, cfg, now_ms=now_ms, source=source)
+        accepted = (self._process_real(signals, quotes, cfg, now_ms) if source == "real"
+                    else self._score_and_gate(signals, cfg, now_ms=now_ms, source=source))
 
         # 今日计数
         self._count_signals(len(accepted))
@@ -3468,12 +3479,77 @@ class TSignalPoller:
         if source == "real":
             self._outcomes.settle(self._intraday, now_ms)
 
+    def _process_real(self, signals, quotes, cfg, now_ms):
+        active = {sym for sym, p in self.book.snapshot().items() if p["active"]}
+        candidates = [s for s in signals if s.symbol not in active and not (s.phase and self.book.error)]
+        accepted = self._score_and_gate(candidates, cfg, now_ms=now_ms)
+        for sym in active.intersection(quotes):
+            raw = quotes[sym]
+            price = _safe_float(raw.get("now") or raw.get("price"))
+            if not price or price <= 0:
+                continue
+            try:
+                item = self.book.check(sym, now_ms, self._intraday.list_today(sym))
+            except OSError:
+                logger.exception("分时成交状态写入失败 %s", sym)
+                continue
+            if not item:
+                continue
+            order = Replay(**item["order"])
+            buy = item["side"] == "buy"
+            net, _ = net_at(sym, order, item["price"], buy, price)
+            prev = _safe_float(raw.get("close")) or price
+            label = "S 卖回" if buy else "B 回补"
+            entry = vw.local(sym, item["signal_ms"]).strftime("%H:%M")
+            exit_signal = TSignal(
+                symbol=sym, name=raw.get("name") or sym, ts_ms=now_ms, kind=item["kind"],
+                price=price, prev_close=prev, change_pct=(price / prev - 1) * 100,
+                severity="high", side="sell" if buy else "buy", phase="exit", score=100,
+                detail=(f"{label} · {item['reason']} · 关联 {entry} 成交价 {item['price']:.4f}"
+                        f" × {order.qty} · 按现价估算净额 {net:+.2f}（未计滑点）· 待确认"),
+            )
+            self._store.append(exit_signal)
+            accepted.append(exit_signal)
+        return accepted
+
+    def replay_gate(self, symbol, bars):
+        """独立的日内闸门。只在有候选时补入已结束的 OHLC 与当前首价。"""
+        runtime = _TSignalRuntime(IntradayKlineStore())
+        cursor = 0
+
+        def allow(d, idx):
+            nonlocal cursor
+            current = bars[idx]
+            for j in range(cursor, idx):
+                b = bars.get(j)
+                if b:
+                    for field_name in ("h", "l", "c"):
+                        runtime.intraday.append(symbol, b["ts_ms"], b[field_name], b["volume"], persist=False)
+            cursor = idx
+            ts = current["first_ts"]
+            price = current["o"]
+            prev = current["prev_close"]
+            if not prev or prev <= 0:
+                return False
+            runtime.intraday.append(symbol, ts, price, current["first_volume"], persist=False)
+            # 分钟策略只在跨分钟首轮产生候选。中间轮次解除 active，保留冷却时间。
+            runtime.gate.sweep(set())
+            signal = TSignal(
+                symbol=symbol, kind=d.kind, side=d.side, name="", ts_ms=ts,
+                price=price, prev_close=prev, change_pct=(price / prev - 1) * 100,
+                score=75 + 5 * len(d.evidence), detail="", severity="medium",
+            )
+            return bool(self._score_and_gate([signal], DEFAULT_CONFIG, ts, preview=runtime))
+
+        return allow
+
     def _score_and_gate(
         self,
         signals: list[TSignal],
         cfg: dict[str, Any],
         now_ms: int | None = None,
         source: str = "real",
+        preview: _TSignalRuntime | None = None,
     ) -> list[TSignal]:
         """共振打分 + 边沿触发的推送闸门。
 
@@ -3541,7 +3617,7 @@ class TSignalPoller:
                 change_pct=top.change_pct,
                 detail=detail,
                 severity="high" if total >= 80 else KIND_SEVERITY.get(top.kind, "medium"),
-                source=top.source,
+                source=top.source, phase=top.phase,
                 side=side,
                 score=total,
                 kinds=[c.kind for c in ranked],
@@ -3555,7 +3631,7 @@ class TSignalPoller:
         # 买卖两向互不设防 — 震荡行情会几分钟内买卖来回打脸, 高频信号
         # 也覆盖不了做 T 成本, 在闸门前按标的维度再过滤一层
         now_t = ref_ms / 1000.0
-        runtime = self._runtime(source)
+        runtime = preview or self._runtime(source)
         gate = runtime.gate
         last_symbol_fire = runtime.last_symbol_fire
         symbol_day_budget = runtime.symbol_day_budget
@@ -3616,7 +3692,8 @@ class TSignalPoller:
         }
         accepted: list[TSignal] = []
         snapshot = gate.snapshot()
-        self._pending_rollback = (runtime, snapshot, 0)
+        if preview is None:
+            self._pending_rollback = (runtime, snapshot, 0)
         for s in gated:
             day = str(trade_date_of_ms(ref_ms, s.symbol))
             scfg = scfg_for(s.symbol)
@@ -3641,6 +3718,8 @@ class TSignalPoller:
                 symbol_day_budget[f"{day}|{s.symbol}"] = (
                     symbol_day_budget.get(f"{day}|{s.symbol}", 0) + 1
                 )
+                if preview is not None:
+                    continue
                 # 先落闸门状态再写信号记录: 即便写盘后立刻触发重启, 恢复的状态
                 # 也能阻止同一档位在下一轮重复 fire
                 if source == "real":
@@ -3650,6 +3729,8 @@ class TSignalPoller:
                     self._outcomes.track(s.to_dict())
         # 本轮未出现的 (symbol, kind, side) 视为条件解除 → 静默复位
         gate.sweep(seen)
+        if preview is not None:
+            return accepted
         if source == "real":
             self._persist_real_runtime_state()
         self._pending_rollback = (runtime, snapshot, list(accepted)) if accepted else None
@@ -3703,6 +3784,8 @@ class TSignalPoller:
         竞态: 若失败回调晚于下一轮放行, restore 会覆盖新状态 — 概率低
         (推送超时远小于轮询间隔), 且后果仅是多推一次, 可接受。
         """
+        if group and all(s.phase == "exit" for s in group):
+            return
         pending = self._pending_rollback
         if pending is None:
             return
@@ -3880,7 +3963,10 @@ def get_recent(
         # 北京自然日会把美东前一交易日盘中(北京次日凌晨)的信号错算成今日
         items = [it for it in items if _signal_in_today(it)]
     if today and not symbol and source in ("real", "mock"):
-        return {"items": items, "count": len(items), "budgets": POLLER.budget_status(source)}
+        result = {"items": items, "count": len(items), "budgets": POLLER.budget_status(source)}
+        if source == "real":
+            result.update(cycles=POLLER.book.snapshot(), cycle_error=POLLER.book.error)
+        return result
     return {"items": items, "count": len(items)}
 
 
@@ -4013,6 +4099,27 @@ def get_position_daily_regime(symbol: str) -> dict[str, Any]:
     return daily_regime_for_symbol(sym, as_of, repo=_get_repo_from_app())
 
 
+@router.post("/positions/{symbol}/cycle")
+def register_cycle(symbol: str, payload: Registration) -> dict[str, Any]:
+    sym = symbol.strip().upper()
+    signal = None
+    if payload.action == "open":
+        if sym not in POLLER.positions().list_enabled_symbols() or not load_config()["managed_vwap"]:
+            raise HTTPException(status_code=400, detail="请先启用标的和闭环管理")
+        signal = next((s for s in POLLER.signal_store().list_recent(300)
+                       if s["symbol"] == sym and s["ts_ms"] == payload.signal_ms
+                       and s.get("phase") == "open" and s.get("source") == "real"), None)
+        if not signal:
+            raise HTTPException(status_code=400, detail="未找到真实开仓信号")
+    try:
+        bars = POLLER.intraday().list_today(sym) if signal else ()
+        return POLLER.book.register(sym, payload, int(time.time() * 1000), signal, bars)
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail="成交状态保存失败，请检查存储权限") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/positions/{symbol}/vwap-replay")
 def replay_position(symbol: str, payload: Replay) -> dict[str, Any]:
     from app.services.free_realtime.scheduler import FreeRealtimeScheduler
@@ -4021,7 +4128,7 @@ def replay_position(symbol: str, payload: Replay) -> dict[str, Any]:
     if not re.fullmatch(r"(?:[0-9]{6}\.(?:SH|SZ|BJ)|[0-9]{5}\.HK|[A-Z][A-Z0-9.-]{0,14}\.US)", sym):
         raise HTTPException(status_code=400, detail="无效的回测标的")
     try:
-        return replay(FreeRealtimeScheduler.get_instance().store(), sym, payload)
+        return replay(FreeRealtimeScheduler.get_instance().store(), sym, payload, POLLER.replay_gate)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
