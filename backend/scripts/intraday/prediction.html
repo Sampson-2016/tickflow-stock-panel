@@ -1,0 +1,51 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VWAP 信号的预测能力</title>
+<style>
+body{font:15px/1.65 system-ui;margin:auto;max-width:1280px;padding:3vw;background:#f4f6f5;color:#163442}
+h1{font-size:clamp(26px,4vw,42px);margin:14px 0}h2{margin:26px 0 6px}
+header{border-top:5px solid #177470;padding-top:16px}a,small,b{color:#116a65}
+section{background:white;border:1px solid #d4deda;border-radius:10px;padding:14px;margin:12px 0}
+select,input{padding:7px;margin:4px 6px 6px 0;max-width:95%;border:1px solid #baced0;border-radius:6px;background:white;font:inherit}
+p{max-width:86ch}article{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,285px),1fr));gap:12px}
+.row{display:grid;grid-template-columns:3em 1fr 4.3em;align-items:center;gap:6px;text-align:right;margin:10px 0}
+.track{height:14px;position:relative;background:linear-gradient(90deg,#fafafa 49.6%,#849ca1 50%,#fafafa 50.4%)}
+i{height:100%;position:absolute;background:#147871}.minus{background:#bb5735}
+.scroll{overflow:auto;max-height:600px}table{font-size:14px;width:100%;border-spacing:0;white-space:nowrap;font-variant-numeric:tabular-nums}
+td,th{padding:8px;text-align:right;border-bottom:1px solid #e6eeec}th{background:#163846;color:white;cursor:pointer;position:sticky;top:0}tr:hover{background:#f0f8f5}.loss{color:#a2442a}footer{color:#49626c}
+</style>
+<header><small>分钟事件研究　/　100 只股票 · 7 只 ETF　/　底仓做 T</small>
+<h1>VWAP 信号出现后，价格往哪走？</h1>
+<p>从信号确认后的下一分钟开盘算起，B 先买、S 先卖，顺信号方向为正。每点等权，收益单位为基点（1 bp 等于 0.01%）。原版和优化版使用相同计价方式，独立观察四个持有期。</p></header>
+<h2>比较原版和优化版</h2>
+<select id="market" aria-label="市场"><option>ETF</option><option>股票</option></select>
+<select id="kind" aria-label="策略"><option>回踩</option><option>回归</option></select>
+<select id="side" aria-label="方向"><option>B</option><option>S</option></select>
+<select id="metric" aria-label="指标"><option>净均</option><option>毛均</option><option>超额均</option><option>P50</option></select>
+<article id="bars"></article><div id="focus" class="scroll"></div>
+<p>毛均为方向收益，超额均扣除同标的同年同分钟其他日期的平均方向收益，净均从毛收益扣双边费用和每边 2 bp 滑点。图中间为零，左右共用刻度。上下限为按自然月聚类的近似 95% 区间。</p>
+<h2>完整分布与交叉核验</h2>
+<select id="view" aria-label="数据表"></select><input id="search" type="search" placeholder="空格分隔，例如 ETF 优化 回踩 B" aria-label="筛选"><a id="download">下载该表全部 CSV</a>
+<p id="note"></p><div id="grid" class="scroll"></div>
+<footer><p>点击列名排序，左右滑动查看更多。P5 至 P95 为净收益分位数。可成交样本额外要求两端通过分钟量和涨跌停检查。提醒用最低交易单位，开仓复核用原数量。稳健正表示按月至少 30 组且均值大于 3.7 个标准误（单标的为 4.6），只用于历史筛选。</p>
+<p>同点样本要求四个窗口都有报价。开仓复核中的 single 是标的独立回放，basket 是共享资金池。统计不重算资金占用，无法直接作为账户收益。ETF 逐年和剔除检验仅针对优化版顺势回踩 B。</p></footer>
+<script>
+const data=__DATA__,el=id=>document.getElementById(id),fmt=x=>x==null?'—':typeof x==='boolean'?(x?'是':'否'):typeof x==='number'?x.toLocaleString('zh-CN',{maximumFractionDigits:2}):x;
+function table(id,rows,keys){
+ const box=el(id);box.replaceChildren();if(!rows.length)return;
+ keys=keys||Object.keys(rows[0]);const t=document.createElement('table'),h=t.createTHead().insertRow(),b=t.createTBody();box.append(t);
+ function draw(){b.replaceChildren();for(const r of rows){const tr=b.insertRow();for(const k of keys){const td=tr.insertCell();td.textContent=fmt(r[k]);if(r[k]<0)td.className='loss'}}}
+ for(const k of keys){const th=document.createElement('th');th.textContent=k+' ↕';h.append(th);let s=1;th.onclick=()=>{s*=-1;rows.sort((a,b)=>s*(typeof a[k]==='string'?a[k].localeCompare(b[k]):a[k]-b[k]));draw()}}draw()
+}
+function compare(){
+ const rs=data.signals.filter(r=>r.市场===el('market').value&&r.策略===el('kind').value&&r.方向===el('side').value),m=el('metric').value;
+ const max=Math.max(1,...rs.map(r=>Math.abs(r[m])));el('bars').replaceChildren();
+ for(const mode of ['原版','优化']){
+ const box=document.createElement('section');box.innerHTML='<b>'+mode+' · '+m+' (bp)</b>';
+ for(const r of rs.filter(r=>r.版本===mode)){const x=r[m],w=49*Math.abs(x)/max;box.innerHTML+='<div class="row">'+r.分钟+'分<div class="track"><i class="'+(x<0?'minus':'')+'" style="width:'+w+'%;left:'+(x<0?50-w:50)+'%"></i></div>'+fmt(x)+'</div>'}
+ el('bars').append(box)}
+ table('focus',rs,['版本','分钟','有效','毛均','超额均','净均','净下限','净上限','净胜率%','P5','P25','P50','P75','P95'])
+}
+for(const [key,label] of Object.entries({signals:'全部提醒',overall:'市场汇总',annual:'年度',symbols:'标的',symbol_recent:'标的 2022 年以来',recent:'2022 年以来',same:'同点样本',orders:'开仓复核',etf_year:'ETF 逐年',exclude:'逐只剔除'}))el('view').add(new Option(label,key));
+function grid(){const k=el('view').value,q=el('search').value.trim().toLowerCase().split(/\s+/);const rows=data[k].filter(r=>q.every(x=>Object.values(r).some(v=>typeof v==='string'&&(x.length===1?v.toLowerCase()===x:v.toLowerCase().includes(x)))));el('download').href=k+'.csv';el('note').textContent=rows.length+' 条结果';table('grid',rows)}
+for(const k of ['market','kind','side','metric'])el(k).oninput=compare;for(const k of ['view','search'])el(k).oninput=grid;compare();grid()
+</script></html>
