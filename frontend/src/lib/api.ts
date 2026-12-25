@@ -1798,7 +1798,17 @@ export interface HotListStatus {
 }
 
 // ===== API surface =====
+export type IntradayStatus = {day: string; cash: number; reserved: number; pnl: number; streak: number; reason: string
+        blocks: Record<string, {ts: number; reason: string}>}
+export type IntradayRisk = {
+  pool: number; order_limit: number; per_trade: number; daily: number; consecutive: number
+  usd: number; hkd: number; premium: number; filter_iopv: boolean
+}
 export interface TSignalSymbolOverride {
+  trade_mode?: 'day' | 'base'
+  trade_asset?: 'stock' | 'etf' | 'etf_t0' | 'bond'
+  trade_lot?: number
+  cross_border?: boolean
   price_change_pct_threshold?: number
   volume_ratio_threshold?: number
   big_order_imbalance_threshold?: number
@@ -3423,6 +3433,8 @@ export const api = {  health: () => request<{ status: string; version: string; m
     }),
   tSignalGetConfig: () =>
     request<{
+      trade_mode: 'base' | 'day'
+      risk: IntradayRisk
       managed_vwap: boolean
       interval_sec: number
       price_change_pct_threshold: number
@@ -3456,6 +3468,10 @@ export const api = {  health: () => request<{ status: string; version: string; m
         body: JSON.stringify(override),
       },
     ),
+  tSignalIopv: (symbol: string, value: number, ts_ms: number) =>
+    request<{value: number; ts_ms: number}>(`/api/custom/t-signal/positions/${encodeURIComponent(symbol)}/iopv`, {
+      method: 'POST', body: JSON.stringify({ value, ts_ms }),
+    }),
   tSignalCycle: (symbol: string, payload: {
     action: 'open' | 'close'; signal_ms: number; price: number
     order?: { asset: string; qty: number; inventory: number; lot: number }
@@ -3469,6 +3485,7 @@ export const api = {  health: () => request<{ status: string; version: string; m
     if (source) params.set('source', source)
     return request<{
       items: Array<{
+        proposal?: {mode: 'base'|'day'; qty: number; cash: number; loss: number; stop: number; lot: number; asset: string} | null
         phase?: 'open' | 'exit' | ''
         kind:
           | 'price_change'
@@ -3498,6 +3515,9 @@ export const api = {  health: () => request<{ status: string; version: string; m
         daily_hint?: string
       }>
       cycle_error?: boolean
+      iopv?: Record<string, {value: number; ts_ms: number; pct: number | null}>
+      risk_status?: IntradayStatus
+      us_risk_status?: IntradayStatus
       cycles?: Record<string, {
         active: boolean; day: string; side: string; signal_ms: number; price: number
         order: { qty: number }; reason: string; closed?: number; net?: number
@@ -3641,6 +3661,7 @@ export const api = {  health: () => request<{ status: string; version: string; m
       method: 'PUT', body: JSON.stringify(payload),
     }),
   tSignalVwapReplay: (symbol: string, payload: {
+    trade_mode?: 'base' | 'day'; risk?: IntradayRisk; cross_border?: boolean
     gated: boolean; mode: string; strategy: string; asset: string; qty: number; inventory: number; hold: number
     days: number; end?: string; slippage: number; lot: number; all_in: boolean; etf_limit: number
   }) => request<{
@@ -3649,10 +3670,10 @@ export const api = {  health: () => request<{ status: string; version: string; m
     baseline: { opened: number; count: number; closure: number | null; net: number; marked: number | null }
     wins: number; drawdown: number; expected: number | null
     days: Array<{
-      date: string; bars: number; signals: number; blocked: number
+      rejections: Record<string,number>; date: string; bars: number; signals: number; blocked: number
       unresolved: { time: string; side: string; price: number; mark: number | null } | null
       trades: Array<{
-        reason: string; mfe: number; mae: number; minutes: number
+        halt?: string; qty: number; stop: number | null; reason: string; mfe: number; mae: number; minutes: number
         kind: 'vwap_z' | 'vwap_pullback'; side: string; signal: string
         entry_time: string; exit_time: string; entry: number; exit: number
         fees: number; net: number; pct: number

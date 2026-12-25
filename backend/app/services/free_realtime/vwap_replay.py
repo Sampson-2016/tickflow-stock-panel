@@ -1,50 +1,16 @@
 """单票做 T 配对回放。只读 RealtimeStore，不触发补数、推送或写回。"""
 
-from datetime import date
-from math import ceil, isfinite
+from collections import Counter
+from heapq import heappop, heappush
+from math import isfinite
 from statistics import pstdev
-from typing import Literal
 
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field
 
 from app.markets import current_trade_date, market_limit_pct, market_of
 from app.services.free_realtime import intraday_vwap as vw
-
-
-class Replay(BaseModel):
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    gated: bool = True
-    mode: Literal["managed", "fixed", "legacy"] = "managed"
-    strategy: Literal["both", "vwap_z", "vwap_pullback"] = "both"
-    asset: Literal["stock", "etf", "etf_t0", "bond"] = "stock"
-    qty: int = Field(gt=0, le=10_000_000)
-    inventory: int = Field(ge=0, le=100_000_000)
-    hold: int = Field(default=15, ge=1, le=60)
-    days: int = Field(default=5, ge=1, le=30)
-    end: date | None = None
-    slippage: float = Field(default=2, ge=0, le=100)
-    lot: int = Field(default=100, ge=1, le=100000)
-    all_in: bool = False
-    etf_limit: Literal[10, 20] = 10
-
-
-def fee(symbol, cfg, value, sell):
-    """单边金额。佣金无最低额；按成本提示叠加规费，支持全佣口径。"""
-    if symbol.endswith(".US"):
-        return 1.0
-    if symbol.endswith(".HK"):
-        stamp = ceil(round(value * 0.001, 8)) if cfg.asset == "stock" else 0
-        return value * 0.000177 + 0.5 + stamp
-    if cfg.asset != "stock":
-        return value * (
-            (0.00005 if cfg.asset == "bond" else 0.000045) + (0 if cfg.all_in else 0.00004)
-        )
-    bj = symbol.endswith(".BJ")
-    commission = 0.00005 if bj else 0.00008
-    transfer = 0 if symbol.endswith(".SZ") else 0.00001
-    regulatory = 0 if cfg.all_in else (0.000145 if bj else 0.0000541)
-    return value * (commission + transfer + regulatory + (0.0005 if sell else 0))
+from app.services.free_realtime.vwap_risk import Ledger, fee, plan, validate_order
+from app.services.free_realtime.vwap_risk import Replay as Replay
 
 
 def minutes(symbol, df, day):
@@ -149,9 +115,35 @@ def exit_check(symbol, cfg, pos, window):
 
 
 def simulate(symbol, cfg, bars, allow=None):
+    return portfolio({symbol: (cfg, bars, allow)})[symbol]
+
+
+def portfolio(inputs):
+    """按当日各市场首条快照的绝对时间推进，共用资金及熔断状态。"""
+    ledger = Ledger()
+    queue = []
+    results = {}
+
+    def advance(sym, stream):
+        try:
+            heappush(queue, (next(stream), sym, stream))
+        except StopIteration as done:
+            results[sym] = done.value
+
+    for sym, (cfg, bars, allow) in inputs.items():
+        advance(sym, _steps(sym, cfg, bars, allow, ledger))
+    while queue:
+        _, sym, stream = heappop(queue)
+        advance(sym, stream)
+    return results
+
+
+def _steps(symbol, cfg, bars, allow, ledger):
     """allow 可注入独立闸门，已持仓时主动退出不受提醒预算限制。"""
     market = market_of(symbol)
     t1 = market == "cn" and cfg.asset in ("stock", "etf")
+    original = cfg
+    rejects = Counter()
     available = cfg.inventory
     trades = []
     blocked = signals = 0
@@ -167,11 +159,35 @@ def simulate(symbol, cfg, bars, allow=None):
         idx = p.index + 1
         if pos and (p.index != pos["last"] + 1 or not bars.get(idx)):
             break
+        if idx in bars:
+            yield bars[idx]["first_ts"]
         d = vw.decide(history, market, legacy=legacy)
         if d and cfg.strategy not in ("both", d.kind):
             d = None
         if d:
             signals += 1
+            if cfg.trade_mode == "day" and not pos and d.side == "sell":
+                rejects["空仓仅先买"] += 1
+                blocked += 1
+                continue
+            if cfg.trade_mode and not pos and idx in bars and (legacy or fixed or idx < end - 10):
+                proposal = plan(
+                    symbol,
+                    cfg,
+                    cfg.risk,
+                    ledger,
+                    bars[idx]["o"],
+                    vw.atr(history),
+                    d.side,
+                    cfg.trade_mode,
+                    ts=bars[idx]["first_ts"],
+                    ref=bars[idx].get("ref"),
+                    limit=available if t1 else 10_000_000,
+                )
+                if not proposal.qty:
+                    blocked += 1
+                    rejects[proposal.reason] += 1
+                    continue
             if allow and idx in bars and (legacy or not pos) and not allow(d, idx):
                 blocked += 1
                 d = None
@@ -192,6 +208,8 @@ def simulate(symbol, cfg, bars, allow=None):
             net, fees = net_at(symbol, cfg, pos["price"], buy, price)
             trades.append(
                 dict(
+                    qty=cfg.qty,
+                    stop=pos.get("stop"),
                     kind=pos["kind"],
                     side=pos["side"],
                     signal=pos["signal"],
@@ -208,6 +226,14 @@ def simulate(symbol, cfg, bars, allow=None):
                     minutes=idx - pos["start"],
                 )
             )
+            if cfg.trade_mode:
+                previous_halt = ledger.halted
+                ledger.cash -= pos["cash"]
+                ledger.reserved -= pos["loss"]
+                ledger.settle(net * cfg.risk.fx(symbol), cfg.risk)
+                if ledger.halted and not previous_halt:
+                    trades[-1]["halt"] = ledger.halted
+            cfg = original
             pos = None
             continue
         if not d:
@@ -217,7 +243,7 @@ def simulate(symbol, cfg, bars, allow=None):
             idx >= end
             or (fixed and idx + cfg.hold >= end)
             or (not fixed and not legacy and idx >= end - 10)
-            or ((t1 or not buy) and available < cfg.qty)
+            or ((t1 or not buy) and not cfg.trade_mode and available < cfg.qty)
         ):
             blocked += 1
             continue
@@ -225,9 +251,17 @@ def simulate(symbol, cfg, bars, allow=None):
         if entry is None:
             blocked += 1
             continue
+        sizing = {}
+        if cfg.trade_mode:
+            cfg = cfg.model_copy(update={"qty": proposal.qty})
+            ledger.cash += proposal.cash
+            ledger.reserved += proposal.loss
+            sizing = dict(cash=proposal.cash, loss=proposal.loss, stop=proposal.stop)
         if t1:
             available -= cfg.qty
         pos = dict(
+            **sizing,
+            qty=cfg.qty,
             kind=d.kind,
             side=d.side,
             price=entry,
@@ -246,7 +280,14 @@ def simulate(symbol, cfg, bars, allow=None):
             if close
             else None
         )
-    return dict(bars=len(bars), signals=signals, blocked=blocked, unresolved=pos, trades=trades)
+    return dict(
+        rejections=dict(rejects),
+        bars=len(bars),
+        signals=signals,
+        blocked=blocked,
+        unresolved=pos,
+        trades=trades,
+    )
 
 
 def summary(rows):
@@ -276,20 +317,7 @@ def summary(rows):
     )
 
 
-def validate_order(symbol, cfg):
-    market = market_of(symbol)
-    if (market == "us" and cfg.asset != "stock") or (
-        market == "hk" and cfg.asset not in ("stock", "etf")
-    ):
-        raise ValueError("资产类型与市场不匹配")
-    lot = 1 if market == "us" else cfg.lot if market == "hk" else 10 if cfg.asset == "bond" else 100
-    if cfg.qty % lot:
-        raise ValueError(f"每笔数量必须是 {lot} 的整数倍")
-    if market == "cn" and cfg.asset in ("stock", "etf") and cfg.inventory < cfg.qty:
-        raise ValueError("T+1 品种需至少一笔可卖底仓")
-
-
-def replay(store, symbol, cfg, gate_factory=None):
+def replay(store, symbol, cfg, gate_factory=None, refs=None):
     validate_order(symbol, cfg)
     market = market_of(symbol)
     today = current_trade_date(symbol)
@@ -303,6 +331,8 @@ def replay(store, symbol, cfg, gate_factory=None):
         if not df.is_empty() and "index" in df["asset_type"].to_list():
             raise ValueError("指数不可直接成交")
         bars = minutes(symbol, df, day)
+        if refs and cfg.trade_mode:
+            refs.history(symbol, day, bars)
 
         def gate(bars=bars):
             return gate_factory(symbol, bars) if cfg.gated and gate_factory else None

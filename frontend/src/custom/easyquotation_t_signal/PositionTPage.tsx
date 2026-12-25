@@ -49,6 +49,7 @@ import {
   useMockSwitchHidden,
 } from '@/custom/free_realtime/hooks'
 import { AddPositionDialog } from './AddPositionDialog'
+import { RiskSettings, riskField, IopvInput } from './RiskSettings'
 import { CycleForm } from './CycleForm'
 import { ReplayDialog } from './ReplayDialog'
 import { CostHintDialog } from './CostHintDialog'
@@ -220,6 +221,8 @@ function DailyRegimeBanner({
 }
 
 interface ConfigDraft {
+  trade_mode: TSignalConfig['trade_mode']
+  risk: TSignalConfig['risk']
   managed_vwap: boolean
   price_change_pct_threshold: string
   volume_ratio_threshold: string
@@ -232,6 +235,7 @@ interface ConfigDraft {
   strategies: string[]
 }
 const toDraft = (c: TSignalConfig): ConfigDraft => ({
+  trade_mode: c.trade_mode, risk: c.risk,
   managed_vwap: c.managed_vwap,
   price_change_pct_threshold: String(c.price_change_pct_threshold),
   volume_ratio_threshold: String(c.volume_ratio_threshold),
@@ -355,6 +359,7 @@ function ConfigCard({ config, onDone }: { config: TSignalConfig; onDone?: () => 
       signal_score_threshold: Number(draft.signal_score_threshold),
       min_symbol_interval_sec: Number(draft.min_symbol_interval_sec),
       max_daily_signals_per_symbol: Number(draft.max_daily_signals_per_symbol),
+      trade_mode: draft.trade_mode, risk: draft.risk,
       managed_vwap: draft.managed_vwap,
       auto_push_to_feishu: draft.auto_push_to_feishu,
       strategies: draft.strategies,
@@ -374,10 +379,15 @@ function ConfigCard({ config, onDone }: { config: TSignalConfig; onDone?: () => 
         <Settings2 className="h-4 w-4 text-accent" />
         <h2 className="text-sm font-medium text-foreground">信号策略</h2>
       </div>
+      <label className="text-xs">默认交易模式<select className={riskField} value={draft.trade_mode}
+        onChange={e => setDraft({...draft, trade_mode: e.target.value as ConfigDraft['trade_mode'], managed_vwap: true})}>
+        <option value="base">底仓做 T · 允许先买或先卖</option><option value="day">空仓日内 · 只先买，限当日回转</option>
+      </select></label>
+      <RiskSettings value={draft.risk} onChange={risk => setDraft({...draft, risk})} />
       <label className="flex items-center gap-2 text-xs mb-3">
-        <input type="checkbox" checked={draft.managed_vwap} disabled={pending}
+        <input type="checkbox" checked={draft.managed_vwap} disabled={pending || draft.trade_mode === 'day'}
           onChange={e => setDraft(d => ({ ...d, managed_vwap: e.target.checked }))} />
-        分市场 VWAP 与成交闭环 · RSI、布林和量价辅助评分，关闭回到旧版双 VWAP，已登记仓位继续跟踪
+        分市场 VWAP 与成交闭环 · 日内模式自动启用。关闭回到旧版双 VWAP，已登记仓位继续跟踪
       </label>
       {/* 策略多选：勾选哪些算法，盘中就实时计算哪些信号 */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-2 mb-3">
@@ -563,6 +573,10 @@ function SymbolConfigDialog({
 }) {
   const qc = useQueryClient()
   const existing = config.symbol_overrides?.[symbol] ?? {}
+  const [mode, setMode] = useState<string>(existing.trade_mode ?? '')
+  const [asset, setAsset] = useState<string>(existing.trade_asset ?? '')
+  const [lot, setLot] = useState(String(existing.trade_lot ?? 100))
+  const [cross, setCross] = useState(existing.cross_border ?? false)
   const hasExisting = Object.keys(existing).length > 0
   const [overrideStrategies, setOverrideStrategies] = useState(existing.strategies !== undefined)
   const [strategies, setStrategies] = useState<string[]>([...(existing.strategies ?? config.strategies ?? [])])
@@ -597,6 +611,10 @@ function SymbolConfigDialog({
   })
   const save = () => {
     const payload: SymbolOverride = {}
+    if (mode) payload.trade_mode = mode as SymbolOverride['trade_mode']
+    if (asset) payload.trade_asset = asset as SymbolOverride['trade_asset']
+    if (symbol.endsWith('.HK')) payload.trade_lot = Number(lot)
+    if (cross) payload.cross_border = true
     if (overrideStrategies) payload.strategies = [...strategies]
     if (overridePush) payload.auto_push_to_feishu = pushToFeishu
     for (const f of OVERRIDE_FIELDS) {
@@ -637,6 +655,18 @@ function SymbolConfigDialog({
         <p className="text-[11px] text-muted mb-3">
           {symbol} · 勾选的字段覆盖全局配置，未勾选跟随全局；保存后立即生效。
         </p>
+        <div className="grid grid-cols-2 gap-2 text-xs mb-3">
+          <label>交易模式<select className={riskField} value={mode} onChange={e => setMode(e.target.value)}>
+            <option value="">跟随全局</option><option value="base">底仓做 T</option><option value="day">空仓日内</option>
+          </select></label>
+          <label>交易品种<select className={riskField} value={asset} onChange={e => setAsset(e.target.value)}>
+            <option value="">跟随行情（请核对）</option><option value="stock">股票 / 美股 ETF</option>
+            {!symbol.endsWith('.US') && <option value="etf">ETF（境内 T+1）</option>}
+            {!symbol.endsWith('.US') && !symbol.endsWith('.HK') && <><option value="etf_t0">ETF T+0</option><option value="bond">可转债</option></>}
+          </select></label>
+          {symbol.endsWith('.HK') && <label>港股每手股数<input type="number" className={riskField} value={lot} onChange={e => setLot(e.target.value)} /></label>}
+          <label><input type="checkbox" checked={cross} onChange={e => setCross(e.target.checked)} /> 跨境 ETF（境内 T+0 ETF 自动过滤）</label>
+        </div>
         <div className="mb-3 rounded-btn border border-border bg-elevated/30 p-2.5">
           <label className="flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
             <input
@@ -1226,6 +1256,8 @@ export function PositionTPage() {
   })
   // 日期过滤完全由服务端 ?today=1 负责：mock 回放历史日期时服务端按
   // 回放交易日过滤，前端不能再按浏览器真实今天二次过滤（否则 18 号回放信号全被丢弃）。
+  const reference = signalsQ.data?.iopv?.[selectedSymbol]
+  const riskStatus = selectedSymbol.endsWith('.US') ? signalsQ.data?.us_risk_status : signalsQ.data?.risk_status
   const todaySignals = useMemo(() => signalsQ.data?.items ?? [], [signalsQ.data])
   // 分时图 B/S 标记单独取最近信号（不带 today=1）：美股全览轴展示最近多个交易日、
   // 单时段展示「最近一段」，需要包含上一交易日的信号；具体落在哪一天由
@@ -1818,6 +1850,15 @@ export function PositionTPage() {
             </button>
           </div>
         </div>
+        {activeSource === 'real' && config && riskStatus && <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs mt-2 text-secondary">
+          <strong>{selectedSymbol || '全局'} · {(config.symbol_overrides[selectedSymbol]?.trade_mode ?? config.trade_mode) === 'day' ? '空仓日内' : '底仓做 T'}</strong>
+          <span>占用 ¥{riskStatus.cash.toFixed(0)} / {config.risk.pool.toLocaleString()}</span>
+          <span>{riskStatus.day} 已平 ¥{riskStatus.pnl.toFixed(2)} · 连亏 {riskStatus.streak} 笔 · 预留风险 ¥{riskStatus.reserved.toFixed(0)}</span>
+          {riskStatus.reason && <strong role="alert" className="text-bear">{riskStatus.reason} · 暂停开仓</strong>}
+          {riskStatus.blocks[selectedSymbol] && <span className="text-amber-500">最近拦截 · {riskStatus.blocks[selectedSymbol].reason}</span>}
+          {reference && <span>IOPV {reference.value} · 折溢价 {reference.pct == null ? '待报价' : reference.pct.toFixed(2) + '%'} · {new Date(reference.ts_ms).toLocaleTimeString()}</span>}
+          {selectedSymbol && <IopvInput key={selectedSymbol} symbol={selectedSymbol} />}
+        </div>}
         {activeSource === 'real' && signalsQ.data?.cycle_error && <p role="alert">成交状态读取失败，已暂停闭环登记</p>}
         {activeSource === 'real' && <div className="max-h-[22vh] overflow-y-auto flex flex-wrap gap-3">
           {Object.entries(signalsQ.data?.cycles ?? {}).map(([symbol, c]) => c.active
@@ -2380,7 +2421,7 @@ export function PositionTPage() {
 
       <AddPositionDialog open={addOpen} onClose={() => setAddOpen(false)} />
       {replayOpen && selectedSymbol && (
-        <ReplayDialog key={selectedSymbol} symbol={selectedSymbol} onClose={() => setReplayOpen(false)} />
+        <ReplayDialog key={selectedSymbol} config={config} symbol={selectedSymbol} onClose={() => setReplayOpen(false)} />
       )}
       {costOpen && <CostHintDialog onClose={() => setCostOpen(false)} />}
 

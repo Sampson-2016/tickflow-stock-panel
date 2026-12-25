@@ -88,13 +88,17 @@ from app.services.free_realtime import config as fr_config  # noqa: E402
 from app.services.free_realtime import intraday_vwap as vw  # noqa: E402
 from app.services.free_realtime.signal_gate import SignalGate  # noqa: E402
 from app.services.free_realtime.vwap_book import CycleBook, Registration  # noqa: E402
+from app.services.free_realtime.vwap_iopv import Reference  # noqa: E402
 from app.services.free_realtime.vwap_replay import Replay, net_at, replay, session_end  # noqa: E402
+from app.services.free_realtime.vwap_risk import Risk, plan  # noqa: E402
 
 # ================================================================
 # 配置
 # ================================================================
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    "trade_mode": "base",
+    "risk": Risk().model_dump(),
     "managed_vwap": True,
     "interval_sec": 3,
     "price_change_pct_threshold": 3.0,
@@ -124,6 +128,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
 
 # 可单标的覆盖的字段 (轮询间隔/交易时段是全局运行级配置, 不在此列)
 PER_SYMBOL_CONFIG_KEYS = frozenset({
+    "trade_mode", "trade_asset", "trade_lot", "cross_border",
     "price_change_pct_threshold",
     "volume_ratio_threshold",
     "big_order_imbalance_threshold",
@@ -190,9 +195,16 @@ def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
     symbol_overrides 等字段; 未知字段丢弃。
     """
     cleaned = load_config()
+    if isinstance(cfg.get("risk"), dict):
+        cfg = {**cfg, "risk": {**cleaned["risk"], **cfg["risk"]}}
     cleaned.update({k: cfg[k] for k in CONFIG_KEYS if k in cfg})
+    cleaned["risk"] = Risk.model_validate(cleaned["risk"]).model_dump()
     _validate_config_fields(cleaned)
     cleaned["symbol_overrides"] = _validate_symbol_overrides(cleaned["symbol_overrides"])
+    if cleaned["trade_mode"] == "day" or any(
+        ov.get("trade_mode") == "day" for ov in cleaned["symbol_overrides"].values()
+    ):
+        cleaned["managed_vwap"] = True
     p = _config_path()
     p.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
     with contextlib.suppress(OSError):
@@ -343,6 +355,7 @@ class TSignal:
     daily_regime: str = ""  # 日线定调: trend_up/trend_down/range; 空=未取得
     daily_hint: str = ""    # 日线操作提示文案 (随列表详情/推送展示)
 
+    proposal: dict | None = None
     phase: str = ""  # 旧记录为空，人工登记前只表示开仓或退出提示
 
     def to_dict(self) -> dict[str, Any]:
@@ -412,6 +425,14 @@ def _validate_config_fields(values: dict[str, Any], prefix: str = "") -> None:
     def name(k: str) -> str:
         return f"{prefix}{k}"
 
+    if values.get("trade_mode", "base") not in ("base", "day"):
+        raise ValueError("交易模式无效")
+    if values.get("trade_asset", "stock") not in ("stock", "etf", "etf_t0", "bond"):
+        raise ValueError("品种无效")
+    if "cross_border" in values and not isinstance(values["cross_border"], bool):
+        raise ValueError("跨境标记无效")
+    if "trade_lot" in values and (type(values["trade_lot"]) is not int or not 1 <= values["trade_lot"] <= 100000):
+        raise ValueError("每手数量无效")
     if "interval_sec" in values:
         v = values["interval_sec"]
         if not isinstance(v, int) or isinstance(v, bool) or v < 1:
@@ -455,6 +476,9 @@ def _validate_symbol_overrides(raw: Any) -> dict[str, dict[str, Any]]:
         if not isinstance(ov, dict):
             raise ValueError(f"symbol_overrides[{key}] 必须是对象")
         clean = {k: v for k, v in ov.items() if k in PER_SYMBOL_CONFIG_KEYS}
+        if ((market_of(key) == "us" and clean.get("trade_asset", "stock") != "stock")
+                or (market_of(key) == "hk" and clean.get("trade_asset", "stock") not in ("stock", "etf"))):
+            raise ValueError("品种与市场不匹配")
         _validate_config_fields(clean, prefix=f"symbol_overrides[{key}].")
         if clean:
             out[key] = clean
@@ -3418,6 +3442,7 @@ class TSignalPoller:
                 first_ts_ms = int(row.get("ts_ms") or 0)
             quotes[sym] = {
                 "now": row.get("last_price"),
+                "asset_type": row.get("asset_type"),
                 # 昨收: 评估器涨跌幅口径依赖 prev_close; 缺失会导致全部信号被跳过
                 "close": row.get("prev_close"),
                 "name": row.get("name"),
@@ -3480,8 +3505,46 @@ class TSignalPoller:
             self._outcomes.settle(self._intraday, now_ms)
 
     def _process_real(self, signals, quotes, cfg, now_ms):
+        self.book.refs.observe(quotes, now_ms)
         active = {sym for sym, p in self.book.snapshot().items() if p["active"]}
-        candidates = [s for s in signals if s.symbol not in active and not (s.phase and self.book.error)]
+        candidates = []
+        risk = Risk.model_validate(cfg.get("risk", {}))
+        for s in signals:
+            sym = s.symbol
+            if sym in active or (s.phase and self.book.error):
+                continue
+            sc = resolve_symbol_config(cfg, sym)
+            mode = sc.get("trade_mode", "base")
+            if s.phase == "open":
+                raw = quotes.get(sym, {})
+                fallback = "etf" if raw.get("asset_type") == "etf" and not sym.endswith(".US") else "stock"
+                asset = sc.get("trade_asset", {"513310.SH": "etf_t0", "588330.SH": "etf"}.get(sym, fallback))
+                lot = sc.get("trade_lot", 100)
+                order = Replay(asset=asset, lot=lot, qty=1, inventory=10_000_000,
+                               cross_border=sc.get("cross_border", False))
+                completed = [b for b in self._intraday.list_today(sym)
+                             if b["ts_ms"] // vw.MINUTE < now_ms // vw.MINUTE]
+                points = list(vw.points(sym, completed))
+                if len(points) < 14 or points[-1].index - points[-14].index != 13:
+                    continue
+                state = self.book.account(trade_date_of_ms(now_ms, sym))
+                proposal = plan(sym, order, risk, state, s.price, vw.atr(points), s.side, mode,
+                                ts=now_ms, ref=self.book.refs.get(sym))
+                if not proposal.qty:
+                    self.book.block(sym, now_ms, proposal.reason)
+                    continue
+                self.book.block(sym, now_ms, "")
+                s.proposal = dict(**proposal.model_dump(), asset=asset, lot=lot, mode=mode)
+                s.detail += (f" · {'空仓日内' if mode == 'day' else '底仓做 T'}"
+                             f" · 上限 {proposal.qty} · 参考止损 {proposal.stop:.4f}"
+                             f" · 计划风险 ¥{proposal.loss:.2f}（需核对可卖数量）")
+                if proposal.premium is not None:
+                    s.detail += f" · 折溢价 {proposal.premium:+.2f}%"
+            elif s.side in ("buy", "sell") and (
+                mode == "day" or self.book.account(trade_date_of_ms(now_ms, sym)).reason(risk)
+            ):
+                continue  # 日内开仓只接受已接入闭环的策略
+            candidates.append(s)
         accepted = self._score_and_gate(candidates, cfg, now_ms=now_ms)
         for sym in active.intersection(quotes):
             raw = quotes[sym]
@@ -3617,7 +3680,7 @@ class TSignalPoller:
                 change_pct=top.change_pct,
                 detail=detail,
                 severity="high" if total >= 80 else KIND_SEVERITY.get(top.kind, "medium"),
-                source=top.source, phase=top.phase,
+                source=top.source, phase=top.phase, proposal=top.proposal,
                 side=side,
                 score=total,
                 kinds=[c.kind for c in ranked],
@@ -3965,7 +4028,12 @@ def get_recent(
     if today and not symbol and source in ("real", "mock"):
         result = {"items": items, "count": len(items), "budgets": POLLER.budget_status(source)}
         if source == "real":
-            result.update(cycles=POLLER.book.snapshot(), cycle_error=POLLER.book.error)
+            risk = Risk.model_validate(load_config()["risk"])
+            now = int(time.time() * 1000)
+            result.update(cycles=POLLER.book.snapshot(), cycle_error=POLLER.book.error,
+                          iopv=POLLER.book.refs.snapshot(now),
+                          risk_status=POLLER.book.status(risk, now),
+                          us_risk_status=POLLER.book.status(risk, now, "AAPL.US"))
         return result
     return {"items": items, "count": len(items)}
 
@@ -4099,6 +4167,17 @@ def get_position_daily_regime(symbol: str) -> dict[str, Any]:
     return daily_regime_for_symbol(sym, as_of, repo=_get_repo_from_app())
 
 
+@router.post("/positions/{symbol}/iopv")
+def record_iopv(symbol: str, payload: Reference) -> dict[str, Any]:
+    sym = symbol.strip().upper()
+    if sym not in POLLER.positions().list_enabled_symbols():
+        raise HTTPException(status_code=400, detail="请先启用监控")
+    try:
+        return POLLER.book.refs.add(sym, payload, int(time.time() * 1000))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @router.post("/positions/{symbol}/cycle")
 def register_cycle(symbol: str, payload: Registration) -> dict[str, Any]:
     sym = symbol.strip().upper()
@@ -4113,7 +4192,15 @@ def register_cycle(symbol: str, payload: Registration) -> dict[str, Any]:
             raise HTTPException(status_code=400, detail="未找到真实开仓信号")
     try:
         bars = POLLER.intraday().list_today(sym) if signal else ()
-        return POLLER.book.register(sym, payload, int(time.time() * 1000), signal, bars)
+        sc = resolve_symbol_config(load_config(), sym)
+        if signal and payload.order:
+            hint = signal.get("proposal") or {}
+            if hint and (hint["mode"] != sc["trade_mode"] or hint["asset"] != payload.order.asset
+                         or (sym.endswith(".HK") and hint["lot"] != payload.order.lot)):
+                raise ValueError("模式、品种或手数已变化，请核对单票配置并等待新信号")
+            payload.order.cross_border = sc.get("cross_border", False)
+        return POLLER.book.register(sym, payload, int(time.time() * 1000), signal, bars,
+                                    Risk.model_validate(sc["risk"]), sc["trade_mode"])
     except OSError as exc:
         raise HTTPException(status_code=503, detail="成交状态保存失败，请检查存储权限") from exc
     except ValueError as exc:
@@ -4128,7 +4215,7 @@ def replay_position(symbol: str, payload: Replay) -> dict[str, Any]:
     if not re.fullmatch(r"(?:[0-9]{6}\.(?:SH|SZ|BJ)|[0-9]{5}\.HK|[A-Z][A-Z0-9.-]{0,14}\.US)", sym):
         raise HTTPException(status_code=400, detail="无效的回测标的")
     try:
-        return replay(FreeRealtimeScheduler.get_instance().store(), sym, payload, POLLER.replay_gate)
+        return replay(FreeRealtimeScheduler.get_instance().store(), sym, payload, POLLER.replay_gate, POLLER.book.refs)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

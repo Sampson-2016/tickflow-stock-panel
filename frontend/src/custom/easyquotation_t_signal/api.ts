@@ -32,6 +32,7 @@ export const tSignalApi = {
   setPositionEnabled: api.tSignalSetPositionEnabled,
   getGridPresets: api.tSignalGetGridPresets,
   putGridPresets: api.tSignalPutGridPresets,
+  iopv: api.tSignalIopv,
   cycle: api.tSignalCycle,
   replay: api.tSignalVwapReplay,
   intraday: api.tSignalIntraday,

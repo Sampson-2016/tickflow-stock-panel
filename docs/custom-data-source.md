@@ -316,3 +316,11 @@ datasets:
 ```
 
 把这段 YAML 保存为 `data/data_sources/my_source.yaml`,然后在设置页重新加载即可。
+
+## 分时决策的参考净值输入
+
+免费分时快照不包含标准化 IOPV。可由受信任的本地适配器向已启用监控的真实标的提交同一报价币种的每份参考净值，手动录入走相同接口。该接口不会自行订阅外部服务，也不会从收盘净值倒推盘中数据。
+
+`POST /api/custom/t-signal/positions/{symbol}/iopv` 接受 JSON 对象，`value` 为有限正数，`ts_ms` 为源实际发布时刻的 Unix 毫秒数。应随源更新，禁止把旧值改成当前时间重发。未来、非交易时段发布、超过 60 秒以及进程内重复或倒序发布的值会被拒绝。成功响应含服务器接收时间 `received`。实时只保留最新值，重启后需等待新值。请核对来源质量、基金代码、币种和单位。
+
+[参考净值存储](../backend/app/services/free_realtime/vwap_iopv.py)按标的和当地日期保存在本地 `user_data/intraday_iopv/`，不修改既有行情 Parquet。回测只使用首条可成交快照前已收到且发布时间未过期的最后一条记录。该输入与模拟列隔离。

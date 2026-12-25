@@ -10,6 +10,8 @@ export function CycleForm({ symbol, signal, cycle, done }: {
   const us = symbol.endsWith('.US')
   const hk = symbol.endsWith('.HK')
   const closing = cycle?.active
+  const hint = signal?.proposal
+  const day = hint?.mode === 'day'
   const save = useMutation({
     mutationFn: (data: FormData) => tSignalApi.cycle(symbol, {
       action: closing ? 'close' : 'open',
@@ -33,14 +35,14 @@ export function CycleForm({ symbol, signal, cycle, done }: {
     <fieldset disabled={save.isPending} className="grid grid-cols-2 gap-2 items-end">
       <label>{closing ? '整笔平仓价' : '开仓成交价'}<input className={field} type="number" step="any" min="0.000001" name="price" required /></label>
       {!closing && <>
-        <label>品种<select name="asset" className={field}>
+        <label>品种<select name="asset" defaultValue={hint?.asset} className={field}>
           <option value="stock">{us ? '股票 / ETF' : hk ? '港股通股票' : '股票 T+1'}</option>
           {!us && <option value="etf">{hk ? '港股通 ETF' : 'ETF T+1'}</option>}
           {!us && !hk && <><option value="etf_t0">ETF T+0</option><option value="bond">可转债</option></>}
         </select></label>
-        <label>成交数量<input className={field} type="number" min="1" name="qty" required /></label>
-        <label>日初可卖底仓<input className={field} type="number" min="0" name="inventory" required /></label>
-        {hk && <label>每手股数<input className={field} type="number" min="1" name="lot" required /></label>}
+        <label>成交数量<input className={field} type="number" min="1" name="qty" defaultValue={hint?.qty} required /></label>
+        <label>日初可卖底仓<input className={field} type="number" min="0" name="inventory" readOnly={day} defaultValue={day ? 0 : undefined} required /></label>
+        {hk && <label>每手股数<input className={field} type="number" min="1" name="lot" defaultValue={hint?.lot} required /></label>}
       </>}
       <button className="bg-accent text-white rounded-btn py-1 disabled:opacity-50">
         {save.isPending ? '登记中…' : closing ? '确认已平仓' : '确认已开仓'}
