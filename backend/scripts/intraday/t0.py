@@ -75,6 +75,7 @@ class Market:
         self.n = len(days)
         self.o, self.h, self.l, self.c, self.v, amount = fields
         self.avg = vwap(self.v, amount)
+        self.market = bars[3]
         self.filters = risks(self.c, self.l, self.v, self.avg, bars[3], vwap(bars[4], bars[5]))
         self.dev = 10000 * (self.c / self.avg - 1)
 
@@ -123,8 +124,8 @@ def first(mask):
 
 
 class Events:
-    def __init__(self, m, band, confirm):
-        self.d, t = signals(m, band, confirm)
+    def __init__(self, m, band, confirm, *, entries=None):
+        self.d, t = signals(m, band, confirm) if entries is None else entries
         self.t = t
         d = self.d
         self.i = i = t + 1
