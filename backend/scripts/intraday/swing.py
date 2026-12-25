@@ -195,6 +195,8 @@ def simulate(panel, start, period, slip=2, *, allowed=None, reference=False, rul
             )
             ranked = sorted(candidates, key=lambda j: (-score[j], j))
             target = ranked[:slots] if p.etf else ranked
+        if rules:
+            rules.prepare(p, i, values, pos, period)
         stopped = set()
         for j in list(pos):
             reason = None
@@ -222,7 +224,7 @@ def simulate(panel, start, period, slip=2, *, allowed=None, reference=False, rul
                 room = rules.available(cash, budget * slots, invested)
                 if budget == 0 or room == 0:
                     candidates = ()
-            for j in candidates:
+            for index, j in enumerate(candidates):
                 if rules and (j in stopped or not rules.permitted(j, pos)):
                     continue
                 if len(pos) >= slots or cash <= 0:
@@ -234,7 +236,12 @@ def simulate(panel, start, period, slip=2, *, allowed=None, reference=False, rul
                     blocked += 1
                     continue
                 total = px * (1 + p.rates[j, 0])
-                alloc = min(cash, budget, room)
+                ticket = (
+                    rules.ticket(p, i, candidates[index:], pos, stopped, budget, slots)
+                    if rules
+                    else budget
+                )
+                alloc = min(cash, ticket, room)
                 qty = alloc / total
                 if not reference:
                     if not passive:

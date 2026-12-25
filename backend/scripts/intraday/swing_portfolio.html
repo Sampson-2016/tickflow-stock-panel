@@ -1,0 +1,52 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>10 日波段 · 组合风控</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;max-width:1240px;padding:3vw;font:15px/1.7 system-ui;color:#213746;background:#f6f6f1}
+header{border-top:5px solid #156e62;padding-top:16px}h1{font-size:clamp(24px,4vw,42px);margin:10px 0}p{max-width:86ch}a,small{color:#156e62}
+select{font:inherit;padding:6px;margin:4px 10px 10px 0;background:white;border:1px solid #b6caca;border-radius:6px}
+article{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin:10px 0}
+section,.wrap{background:white;border:1px solid #dde3df;border-radius:10px;padding:13px}strong{display:block;font-size:26px}
+svg{display:block;max-width:960px;width:100%;margin:auto}.wrap{overflow:auto;max-height:530px;padding:0}
+table{font-size:14px;font-variant-numeric:tabular-nums;border-spacing:0;width:100%;white-space:nowrap}
+th,td{text-align:right;padding:9px;border-bottom:1px solid #e7eeeb}th{cursor:pointer;position:sticky;top:0;color:white;background:#24434a}.neg{color:#a5432b}.sel,tr:hover{background:#e7f4ed}
+</style>
+<header><small>100 只行业股　/　20 万元　/　10 日持有期</small>
+<h1>组合风控能否同时守住收益和回撤？</h1>
+<p>目标为年化 15%～20%，最大回撤不超过 10%。各实验均从动态仓位出发。以每边 2 bp 滑点和含规费佣金计算。图表按全期绘制，虚线标示回撤阈值。</p></header>
+<select id="mode" aria-label="策略"></select><select id="metric" aria-label="曲线"><option>回撤</option><option>净值</option></select>
+<article id="cards"></article>
+<section><b style="color:#156e62" id="legend"></b>　<b style="color:#b86524">动态仓位</b>　<b style="color:#5963ac">买入持有</b>
+<svg viewBox="0 0 850 305" id="plot" aria-label="收益与回撤曲线" role="img"></svg></section>
+<h2>单项与组合对照</h2>
+<select id="sample" aria-label="起点和滑点"><option>全期</option><option>加滑点</option><option>2022以来</option><option>全员可用</option></select><a href="summary.csv">下载全部情景</a>
+<div class="wrap" id="main"></div>
+<p>加滑点为每边 5 bp。两种重启都重新投入 20 万元现金。收益、回撤、胜率和仓位单位为 %，费用和期末资产单位为元。净值回撤组以近 60 日高点为减仓参照，表中最大回撤始终按区间内历史最高点计算。</p>
+<h2>稳定性检查</h2>
+<select id="view" aria-label="明细"><option value="rolling">连续三年</option><option value="annual">自然年</option><option value="offsets">起点偏移</option><option value="sensitivity">风险平价替补规则</option></select>
+<a id="link">下载当前表</a><p id="note"></p>
+<div class="wrap" id="detail"></div>
+<p>点击列名排序。连续三年和自然年沿用原持仓，起点偏移从现金重跑。滚动窗口相互重叠。历史股票池具有幸存者偏差，报价与成交均为模拟。</p><a href="nav.csv">每日净值</a>　<a href="trades.csv">逐笔记录</a>
+<script>
+const d=__DATA__,el=id=>document.getElementById(id),fmt=v=>v==null?'—':typeof v==='number'?v.toLocaleString('zh-CN',{maximumFractionDigits:2}):v;
+function table(id,rows){
+ const root=el(id),t=document.createElement('table'),head=t.createTHead().insertRow(),body=t.createTBody(),keys=Object.keys(rows[0]);root.replaceChildren(t);
+ function draw(){body.replaceChildren();for(const r of rows){let tr=body.insertRow();if(r.配置===el('mode').value)tr.className='sel';for(const k of keys){let td=tr.insertCell();td.textContent=fmt(r[k]);if(r[k]<0)td.className='neg'}}}
+ for(const k of keys){let th=document.createElement('th');th.textContent=k+' ↕';head.append(th);let dir=1;th.onclick=()=>{dir*=-1;rows.sort((a,b)=>dir*(typeof a[k]==='string'?a[k].localeCompare(b[k]):a[k]-b[k]));draw()}}draw()
+}
+for(const name of Object.keys(d.lines))if(!['动态仓位','买入持有'].includes(name))el('mode').add(new Option(name,name));el('mode').value='风险平价';
+function update(){
+ const m=el('mode').value,k=el('metric').value,dd=k==='回撤',r=d.summary.find(a=>a.配置===m&&a.区间==='全期');
+ el('legend').textContent=m;
+ el('cards').innerHTML=['年化','最大回撤','交易胜率','仓位'].map(x=>'<section>'+x+'<strong>'+fmt(r[x])+(r[x]==null?'':'%')+'</strong></section>').join('');
+ const lines=[m,'动态仓位','买入持有'].map(a=>d.lines[a][k]),lo=dd?-50:0,hi=dd?0:Math.ceil(Math.max(...lines.flat())),y=v=>20+240*(hi-v)/(hi-lo);
+ let svg='';for(let n=0;n<=5;n++){let v=lo+(hi-lo)*n/5;svg+='<path d="M65 '+y(v)+'H838" stroke="'+(dd&&n===4?'#a5432b':'#dce5e0')+'" stroke-dasharray="6 4"/><text x="6" y="'+(y(v)+5)+'">'+fmt(v)+(dd?'%':'')+'</text>'}
+ lines.forEach((a,i)=>{svg+='<polyline fill="none" stroke="'+['#156e62','#b86524','#5963ac'][i]+'" stroke-width="1.6" points="'+a.map((v,j)=>(65+773*j/(a.length-1)).toFixed(1)+','+y(v).toFixed(1)).join(' ')+'"/>'});
+ el('plot').innerHTML=svg+'<text x="65" y="291">'+r.起始+'</text><text x="838" y="291" text-anchor="end">'+r.截至+'</text>';
+ table('main',d.summary.filter(a=>a.区间===el('sample').value).map(a=>({配置:a.配置,年化:a.年化,最大回撤:a.最大回撤,达标:a.达标,交易胜率:a.交易胜率,月胜率:a.月胜率,仓位:a.仓位,平仓:a.平仓,减仓笔数:a.减仓笔数,期末:a.期末,费用:a.费用,起始:a.起始})));
+ const v=el('view').value;el('link').href=v+'.csv';
+ let rows=d[v].filter(a=>v==='sensitivity'||[m,'动态仓位','买入持有'].includes(a.配置));
+ if(v==='offsets')rows=rows.map(a=>({配置:a.配置,偏移:a.偏移,起始:a.起始,年化:a.年化,最大回撤:a.最大回撤,达标:a.达标}));
+ el('note').textContent=v==='sensitivity'?'比较按实际候选重算预算和替补使用等额预算的效果。':'显示所选策略与两个基准。';table('detail',rows)
+}
+for(const k of ['mode','metric','sample','view'])el(k).oninput=update;update()
+</script></html>

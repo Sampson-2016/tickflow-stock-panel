@@ -68,6 +68,13 @@ class Rules:
         self.flags = set(FEATURES if mode == ALL else (mode,))
         self.pending = {}
 
+    def prepare(self, p, i, values, pos, period):
+        """Optional portfolio-level exits before the session opens."""
+
+    def ticket(self, p, i, candidates, pos, stopped, budget, slots):
+        """Optional per-symbol budget after exits."""
+        return budget
+
     def size(self, i):
         if "大盘过滤" in self.flags and not self.trend[i - 1]:
             return 0.0
