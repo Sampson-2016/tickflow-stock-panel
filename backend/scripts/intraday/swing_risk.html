@@ -1,0 +1,57 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>股票波段 · 五项风险控制实验</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:3vw;max-width:1280px;background:#f6f6f1;color:#193641;font:15px/1.65 system-ui}
+header{border-top:5px solid #166b61;padding-top:16px}h1{font-size:clamp(24px,4vw,42px);margin:10px 0}p{max-width:86ch}a,small{color:#146d62}
+select{font:inherit;margin:4px 8px 8px 0;padding:6px;border:1px solid #bacbc7;background:white;border-radius:6px}
+article{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:12px;margin:10px 0}
+section,.wrap{background:white;border:1px solid #d8e3dd;border-radius:10px;padding:14px}
+strong{display:block;font-size:27px}.wrap{padding:0;overflow:auto;max-height:540px}table{width:100%;white-space:nowrap;font-size:14px;font-variant-numeric:tabular-nums;border-spacing:0}
+td,th{text-align:right;padding:9px;border-bottom:1px solid #eaf0ed}th{cursor:pointer;position:sticky;top:0;background:#20464a;color:white}tr:hover,.sel{background:#e7f3ee}.neg{color:#af4826}svg{width:100%;display:block;max-width:980px;margin:auto}footer{color:#45616a}
+</style>
+<header><small>2010-04-07 至 2026-08-06　 /　100 只行业代表股　 /　20 万元模拟账户</small>
+<h1>五项风控能把回撤压到 10% 吗？</h1>
+<p id="lead"></p></header>
+<h2>10 日波段与持有对照</h2>
+<select id="mode" aria-label="策略"></select><select id="metric" aria-label="曲线"><option>回撤</option><option>净值</option></select>
+<article id="cards"></article><section><b style="color:#116b61" id="legend"></b>　<b style="color:#bd6825">原版</b>　<b style="color:#455895">买入持有</b>　·　每边滑点 2 bp
+<svg id="chart" viewBox="0 0 850 307" role="img" aria-label="净值与回撤对比"></svg></section>
+<h2>逐项比较</h2>
+<select id="sample" aria-label="回测情景"><option>全期</option><option>加滑点</option><option>2022以来</option><option>全员可用</option></select><select id="days" aria-label="持有期"></select><a href="summary.csv">下载比较表</a>
+<div id="main" class="wrap"></div>
+<p>年化、最大回撤、仓位和胜率单位为 %，费用和期末资产单位为元。加滑点按每边 5 bp。持有基准按等额预留、分数份投入，整手持有另列。买入持有未发生主动平仓，交易胜率留空。表格可左右滑动、点击列名排序。</p>
+<h2>仓位与收益的取舍</h2><p>10 日策略按目标仓位乘以不同倍率后重新回测。固定仓位不看指数波动。倍率为 0.3 代表仅使用原目标仓位的 30%。</p>
+<div id="risk" class="wrap"></div><a href="stress.csv">仓位压力测试</a>
+<h2>10 日策略逐年收益（%）</h2><div class="wrap" id="annual"></div>
+<footer><p>首尾年均为部分年度。名单按事后已知的行业代表股选取，存在幸存者偏差。日收盘回撤未包含盘中极值，停牌可能延长实际持有期。</p><a href="annual.csv">历年收益</a>　<a href="nav.csv">逐日净值</a>　<a href="trades.csv">交易记录</a></footer>
+<script>
+const d=__DATA__,el=id=>document.getElementById(id),fmt=x=>x==null?'—':typeof x==='number'?x.toLocaleString('zh-CN',{maximumFractionDigits:2}):x;
+const active=d.summary.filter(r=>r.区间==='全期'&&r.周期>0);
+el('lead').textContent='目标为年化 15%～20%，最大回撤不超过 10%。2～10 日共 '+active.length+' 个主动配置，达标 '+active.filter(r=>r.达标==='是').length+' 个。最小回撤幅度 '+fmt(-Math.max(...active.map(r=>r.最大回撤)))+'%。';
+function table(id,rows){
+ const box=el(id);box.replaceChildren();if(!rows.length)return;
+ const t=document.createElement('table'),header=t.createTHead().insertRow(),body=t.createTBody(),keys=Object.keys(rows[0]);box.append(t);
+ function draw(){body.replaceChildren();for(const row of rows){let tr=body.insertRow();if(row.配置===el('mode').value)tr.className='sel';for(const k of keys){let td=tr.insertCell();td.textContent=fmt(row[k]);if(row[k]<0)td.className='neg'}}}
+ for(const k of keys){let th=document.createElement('th');th.textContent=k+' ↕';header.append(th);let dir=1;th.onclick=()=>{dir*=-1;rows.sort((a,b)=>dir*(typeof a[k]==='string'?a[k].localeCompare(b[k]):a[k]-b[k]));draw()}}draw()
+}
+const names=Object.keys(d.lines);
+for(const k of names)if(!['原版','买入持有'].includes(k))el('mode').add(new Option(k,k));
+el('mode').value='动态仓位';
+for(let n=10;n>=2;n--)el('days').add(new Option(n+' 日',n));
+function refresh(){
+ const mode=el('mode').value,k=el('metric').value,dd=k==='回撤',r=d.summary.find(a=>a.配置===mode&&a.区间==='全期'&&[0,10].includes(a.周期));
+ el('cards').innerHTML=['年化','最大回撤','交易胜率','仓位'].map(key=>'<section>'+key+'<strong>'+fmt(r[key])+(r[key]==null?'':'%')+'</strong></section>').join('');
+ el('legend').textContent=mode;
+ const lines=[mode,'原版','买入持有'].map(n=>d.lines[n][k]),lo=dd?-80:0,hi=dd?0:Math.ceil(Math.max(...lines.flat())),y=x=>20+240*(hi-x)/(hi-lo);
+ let html='';for(let i=0;i<=4;i++){let v=lo+(hi-lo)*i/4;html+='<path stroke="#dde4df" d="M65 '+y(v)+'H838"/><text x="5" y="'+(y(v)+5)+'">'+fmt(v)+(dd?'%':'')+'</text>'}
+ if(dd)html+='<path d="M65 '+y(-10)+'H838" stroke="#924927" stroke-dasharray="6 5"/><text x="5" y="'+(y(-10)+5)+'">-10%</text>';
+ lines.forEach((a,i)=>{html+='<polyline fill="none" stroke="'+['#116b61','#bd6825','#455895'][i]+'" stroke-width="1.5" points="'+a.map((v,j)=>(65+773*j/(a.length-1)).toFixed(1)+','+y(v).toFixed(1)).join(' ')+'"/>'});
+ el('chart').innerHTML=html+'<text x="65" y="290">'+r.起始+'</text><text x="838" y="290" text-anchor="end">'+r.截至+'</text>';
+ const sample=el('sample').value;el('days').disabled=sample!=='全期';if(el('days').disabled)el('days').value='10';
+ const show=r=>({配置:r.配置,年化:r.年化,最大回撤:r.最大回撤,交易胜率:r.交易胜率,月胜率:r.月胜率,仓位:r.仓位,平仓:r.平仓,期末:r.期末,谷底:r.谷底,费用:r.费用});
+ table('main',d.summary.filter(a=>a.区间===sample&&[0,+el('days').value].includes(a.周期)).map(a=>({...show(a),起始:a.起始,达标:a.达标})));
+ table('risk',d.stress.map(a=>({倍率:a.仓位倍率,...show(a)})));
+ table('annual',[...new Set(d.annual.map(a=>a.年份))].map(year=>Object.fromEntries([['年份',year],...d.annual.filter(a=>a.年份===year).map(a=>[a.配置,a.收益])])));
+}
+for(const k of ['mode','metric','sample','days'])el(k).oninput=refresh;refresh()
+</script></html>

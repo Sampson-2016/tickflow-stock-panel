@@ -143,9 +143,11 @@ class Panel:
         return cost
 
 
-def simulate(panel, start, period, slip=2, *, allowed=None, reference=False):
+def simulate(panel, start, period, slip=2, *, allowed=None, reference=False, rules=None):
     """Non-overlapping inventory per name. Horizons count exchange days."""
     p = panel
+    if rules and (p.etf or not period):
+        raise ValueError("风险实验只用于股票主动组合")
     symbols = list(range(len(p.syms))) if allowed is None else allowed
     passive = period == 0
     slots = len(symbols) if passive else (2 if p.etf else 5)
@@ -186,23 +188,43 @@ def simulate(panel, start, period, slip=2, *, allowed=None, reference=False):
         review = not passive and (not p.etf or (i - start) % period == 0)
         if review:
             score = p.score[i - 1]
-            ranked = sorted(
-                (j for j in symbols if np.isfinite(score[j])), key=lambda j: (-score[j], j)
+            candidates = (
+                np.flatnonzero(np.isfinite(score)).tolist()
+                if allowed is None
+                else [j for j in symbols if np.isfinite(score[j])]
             )
+            ranked = sorted(candidates, key=lambda j: (-score[j], j))
             target = ranked[:slots] if p.etf else ranked
+        stopped = set()
         for j in list(pos):
+            reason = None
+            if rules:
+                units, cost, entry = pos[j]
+                reason = rules.exit(p, i, j, entry, cost / units / (1 + p.rates[j, 0]))
             due = not passive and (j not in target if p.etf else i - pos[j][2] >= period)
-            if due:
+            if due or reason:
                 sell = p.execution(i, j, True, slip)
                 if sell is None:
                     blocked += 1
                     continue
-                exit_position(i, j, sell, p.factor[i, j], "调出" if p.etf else "到期")
+                exit_position(i, j, sell, p.factor[i, j], reason or ("调出" if p.etf else "到期"))
+                if reason:
+                    stopped.add(j)
         if not last and (passive or review) and len(pos) < slots:
             candidates = symbols if passive else target
             # Size from prior close NAV. Use proceeds only after exits.
             budget = CAPITAL / slots if passive else (values[-1] if values else CAPITAL) / slots
+            room = cash
+            if rules:
+                target_weight = rules.size(i)
+                budget *= target_weight
+                invested = sum(p.price[i - 1, j] * v[0] for j, v in pos.items())
+                room = rules.available(cash, budget * slots, invested)
+                if budget == 0 or room == 0:
+                    candidates = ()
             for j in candidates:
+                if rules and (j in stopped or not rules.permitted(j, pos)):
+                    continue
                 if len(pos) >= slots or cash <= 0:
                     break
                 if j in pos or (passive and j in seen) or not p.eligible[i - 1, j]:
@@ -212,7 +234,7 @@ def simulate(panel, start, period, slip=2, *, allowed=None, reference=False):
                     blocked += 1
                     continue
                 total = px * (1 + p.rates[j, 0])
-                alloc = min(cash, budget)
+                alloc = min(cash, budget, room)
                 qty = alloc / total
                 if not reference:
                     if not passive:
@@ -223,6 +245,7 @@ def simulate(panel, start, period, slip=2, *, allowed=None, reference=False):
                         continue
                 thin += int(qty > p.vol[i, j])
                 cost = qty * total
+                room -= cost
                 cash -= cost
                 turnover += qty * px
                 fees += cost - qty * px

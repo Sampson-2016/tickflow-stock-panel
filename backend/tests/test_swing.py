@@ -75,3 +75,44 @@ def test_passive_terminal_is_not_trade_win(tmp_path):
     assert np.allclose(
         nav[-1], CAPITAL * (1 - 0.0002) * (1 - 0.00059) / ((1 + 0.0002) * (1 + 0.00009))
     )
+
+
+def test_trend_and_sizing_use_previous_close(tmp_path):
+    from scripts.intraday.swing_risk import Rules
+
+    p = panel(tmp_path)
+    trend = np.ones(74, dtype=bool)
+    trend[60] = False
+    weight = np.ones(74)
+    weight[60] = 0.5
+    inputs = trend, weight, np.ones_like(p.price), ["券商"]
+    assert not simulate(p, 61, 10, rules=Rules("大盘过滤", inputs))[1]
+    normal = simulate(p, 61, 10)[1][0]
+    scaled = simulate(p, 61, 10, rules=Rules("动态仓位", inputs))[1][0]
+    assert 0.45 < scaled["pnl"] / normal["pnl"] < 0.55
+
+
+def test_atr_exit_survives_blocked_open(tmp_path):
+    from scripts.intraday.swing_risk import Rules
+
+    p = panel(tmp_path)
+    p.price[61, 0] = 9.85
+    p.vol[62, 0] = 0
+    p.score[62, 0] = 1
+    atr = np.ones_like(p.price)
+    atr[60, 0] = 0.1
+    rules = Rules("ATR止损", (None, None, atr, None))
+    _, rows, _ = simulate(p, 61, 10, rules=rules)
+    assert len(rows) == 1 and rows[0]["days"] == 2 and rows[0]["reason"] == "ATR止损"
+
+
+def test_trailing_exit_and_sector_cap(tmp_path):
+    from scripts.intraday.swing_risk import ALL, Rules
+
+    p = panel(tmp_path)
+    p.price[61:63, 0] = [10.5, 10.32]
+    rules = Rules(ALL, (np.ones(74), np.ones(74), np.full_like(p.price, 0.1), ["A", "B", "A"]))
+    assert not rules.permitted(2, {0: None})
+    assert rules.permitted(1, {0: None})
+    _, rows, _ = simulate(p, 61, 10, rules=rules)
+    assert rows[0]["days"] == 2 and rows[0]["reason"] == "移动止盈"
