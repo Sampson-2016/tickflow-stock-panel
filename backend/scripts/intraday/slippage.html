@@ -1,0 +1,59 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VWAP · 交易成本敏感性</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:3vw;max-width:1240px;background:#f5f6f1;color:#173541;font:15px/1.65 system-ui}
+header{border-top:5px solid #166f62;padding-top:16px}h1{font-size:clamp(24px,4vw,42px);margin:10px 0}p{max-width:85ch}h2{margin-bottom:8px}small,a{color:#156b5e}
+article{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px}
+section,.wrap{background:white;border:1px solid #dae2de;border-radius:12px;padding:14px}strong{display:block;font-size:26px;font-variant-numeric:tabular-nums}
+input,select{font:inherit;max-width:100%;padding:6px;border-radius:6px;border:1px solid #bbccc8;margin:5px 6px 8px 0;background:white}
+input[type=range]{accent-color:#156b5e;width:min(470px,96%);vertical-align:middle;padding:0}
+.wrap{padding:0;overflow:auto;max-height:550px}table{width:100%;white-space:nowrap;font-size:14px;font-variant-numeric:tabular-nums;border-spacing:0}th,td{text-align:right;padding:8px;border-bottom:1px solid #e3ebe7}th{position:sticky;top:0;color:white;background:#1e4046;cursor:pointer}.neg{color:#ad4825}tr:hover,.sel{background:#e5f2ed}
+#plot{display:block;width:min(100%,850px);margin:10px auto}footer{color:#435960}output{font-weight:700}
+</style>
+<header><small>底仓做 T　 /　100 只股票与 7 只 ETF　 /　分钟回放</small>
+<h1>交易成本会吃掉多少价差？</h1><p>股票万 0.8，ETF 万 0.45，免 5 且已含规费。沪股另计过户费，股票卖出计印花税。滑点是相对分钟开盘价的单边不利偏离，进出各计一次。下列结果为历史测算，没有实测账户成交。</p></header>
+<h2>159915 创业板 ETF · 优化版顺势回踩 B</h2>
+<label>持有 <select id="h"><option>5</option><option>15</option><option>30</option><option selected>60</option></select> 分钟</label>
+<label>单边滑点 <input type="range" id="x" min="0" value="4" step="1"><output id="show"></output></label>
+<article id="cards"></article>
+<section style="margin-top:12px"><small>净均值与普通 95% 区间（bp）　·　虚线为零收益，圆点为当前情景</small>
+<svg id="plot" viewBox="0 0 640 255" role="img" aria-label="滑点与净均值曲线"></svg>
+<p id="limit"></p></section>
+<h2>年度与压力测试</h2>
+<select id="view" aria-label="验证方式"><option value="annual">逐年表现</option><option value="focus">固定提醒</option><option value="refilter">按成本重筛 · 60 分钟</option><option value="stress">报价档位与延迟</option><option value="breadth">全部标的盈利覆盖</option></select><a id="csv">下载完整 CSV</a>
+<div class="wrap" id="detail"></div><p id="help"></p>
+<h2>原版与优化版全样本</h2>
+<select id="level" aria-label="样本范围"><option value="signals">分策略方向</option><option value="symbols">单标的</option><option value="overall">市场合计</option></select>
+<input id="query" type="search" aria-label="筛选" placeholder="如 159915 优化 回踩 B"><a id="all">下载完整 CSV</a>
+<p id="count"></p><div class="wrap" id="list"></div>
+<footer><p>表格跟随上方滑点和持有分钟切换。点击列名排序。1 bp 为 0.01%，5 万元名义本金每个基点约 5 元。负平衡点表示零滑点已亏损。标准误按月聚类。净胜率、平均收益均按有效点等权统计，未模拟账户复利。</p></footer>
+<script>
+const d=__DATA__,el=id=>document.getElementById(id),fmt=x=>x==null?'—':typeof x==='number'?x.toLocaleString('zh-CN',{maximumFractionDigits:2}):x;
+el('x').max=d.grid.length-1;
+function table(id,rows,x){
+ const box=el(id);box.replaceChildren();if(!rows.length)return;
+ const t=document.createElement('table'),header=t.createTHead().insertRow(),body=t.createTBody(),keys=Object.keys(rows[0]);box.append(t);
+ function draw(){body.replaceChildren();for(const row of rows){let tr=body.insertRow();if(row.滑点===x)tr.className='sel';for(const k of keys){let td=tr.insertCell();td.textContent=fmt(row[k]);if(row[k]<0)td.className='neg'}}}
+ for(const k of keys){let th=document.createElement('th');th.textContent=k+' ↕';header.append(th);let dir=1;th.onclick=()=>{dir*=-1;rows.sort((a,b)=>dir*(typeof a[k]==='string'?a[k].localeCompare(b[k]):a[k]-b[k]));draw()}}draw()
+}
+function refresh(){
+ const h=+el('h').value,x=d.grid[+el('x').value],match=r=>r.口径==='signal'&&r.分钟===h,rs=d.focus.filter(match),r=rs.find(a=>a.滑点===x),l=d.limits.find(match);
+ el('show').textContent=x+' bp';
+ el('cards').innerHTML=[['每点平均净收益',fmt(r.净均)+' bp'],['5 万元名义收益',fmt(r.净均*5)+' 元'],['净胜率',fmt(r.净胜率)+'%'],['盈利年份',r.盈利年+' / '+r.年数]].map(([k,v])=>'<section>'+k+'<strong>'+v+'</strong></section>').join('');
+ const X=v=>48+v*47,lo=Math.floor(Math.min(...rs.map(a=>a.下限))/5)*5,hi=Math.ceil(Math.max(...rs.map(a=>a.上限))/5)*5,Y=v=>20+(hi-v)*196/(hi-lo),pts=(arr,k)=>arr.map(a=>X(a.滑点)+','+Y(a[k])).join(' ');
+ let svg='<polygon fill="#d6eae3" points="'+pts(rs,'上限')+' '+pts([...rs].reverse(),'下限')+'"/>';
+ for(let n=lo;n<=hi;n+=5)svg+='<path d="M48 '+Y(n)+'h564" stroke="'+(n?'#d3dcdf':'#815b4a')+'" stroke-dasharray="5 4"/><text x="8" y="'+(Y(n)+4)+'">'+n+'</text>';
+ for(let n=0;n<=12;n+=2)svg+='<text x="'+X(n)+'" y="242" text-anchor="middle">'+n+' bp</text>';
+ el('plot').innerHTML=svg+'<polyline fill="none" stroke="#166f62" stroke-width="3" points="'+pts(rs,'净均')+'"/><circle cx="'+X(x)+'" cy="'+Y(r.净均)+'" r="6" fill="#ad4825"/>';
+ el('limit').textContent=r.样本+' 点，平均净收益区间 ['+fmt(r.下限)+', '+fmt(r.上限)+'] bp。每边 '+fmt(l.净均)+' bp 时均值归零。普通区间下限归零的滑点为 '+fmt(l.下限)+' bp。历史均值不能保证未来盈利。';
+ const k=el('view').value;el('csv').href=k+'.csv';
+ let detail=d[k].filter(a=>a.分钟==null||match(a));
+ if(k==='annual')detail=detail.map(a=>({年份:a.年份,样本:a.样本,净均:a['净'+x],平衡点:a.平衡点})).sort((a,b)=>a.年份-b.年份);
+ table('detail',detail,x);
+ el('help').textContent=({annual:'平衡点为单边 bp。2026 年数据截至 8 月 20 日。',focus:'近期为 2022 年以来。严格下限扣除 4.6 个标准误，普通区间扣加 1.96 个标准误。',refilter:'独立重跑每档成本过滤，固定为 60 分钟，样本会随滑点变化。',stress:'按每档 0.001 元替代固定 bp。延迟 1 指进出均延后一个交易分钟。量筛按约 5 万元检查成交量。',breadth:'汇总全部持有期。涉及标的是至少一组净均为正的标的。严格筛选要求至少 30 个月且净均超过 4.6 个标准误。'})[k];
+ const level=el('level').value,words=el('query').value.trim().toLowerCase().split(/\s+/);
+ const rows=d[level].filter(a=>a.分钟===h&&words.every(w=>[a.市场,a.代码,a.名称,a.版本,a.策略,a.方向].filter(Boolean).some(v=>v.toLowerCase().includes(w)))).map(a=>({市场:a.市场,...(a.代码?{代码:a.代码,名称:a.名称}:{}),版本:a.版本,...(a.策略?{策略:a.策略,方向:a.方向}:{}),样本:a.样本,毛均:a.毛均,净均:a['净'+x],'净胜率%':a['胜'+x],平衡点:a.平衡点,标准误:a['误差'+x]}));
+ el('count').textContent=h+' 分钟 · 单边 '+x+' bp · '+rows.length+' 组';el('all').href=level+'.csv';table('list',rows,x)
+}
+for(const k of ['view','level','x','h','query'])el(k).oninput=refresh;refresh();
+</script></html>
