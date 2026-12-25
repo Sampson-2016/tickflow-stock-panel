@@ -1,0 +1,57 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>跨日策略与持有基准</title>
+<style>
+*{box-sizing:border-box}body{margin:auto;padding:3vw;max-width:1270px;background:#f5f6f2;color:#193641;font:15px/1.6 system-ui}
+header{border-top:5px solid #176c60;padding-top:15px}h1{font-size:clamp(24px,4vw,42px);margin:10px 0}p{max-width:87ch}small,a{color:#166c62}
+select,input{font:inherit;margin:4px 8px 8px 0;max-width:95%;padding:6px;border:1px solid #bccdc9;background:white;border-radius:6px}
+article{display:grid;grid-template-columns:repeat(auto-fit,minmax(215px,1fr));gap:10px;margin:12px auto}
+section,.wrap{background:white;border:1px solid #dde4df;border-radius:12px;padding:14px}strong{display:block;font-size:26px}
+.wrap{padding:0;overflow:auto;max-height:520px}table{width:100%;white-space:nowrap;font-size:14px;font-variant-numeric:tabular-nums;border-spacing:0}td,th{text-align:right;padding:9px;border-bottom:1px solid #eaf0ed}th{cursor:pointer;position:sticky;top:0;background:#23434c;color:white}tr:hover{background:#e7f3ee}.loss{color:#ad4d24}svg{width:100%;display:block;max-width:960px;margin:auto}footer{color:#51646a}
+</style>
+<header><small>历史模拟　 /　免 5 含规费　 /　独立起始资金 20 万元</small>
+<h1>波段、轮动与买入持有</h1>
+<p>收盘后排名，下一交易日首分钟开盘模拟交易。股票选突破前 20 日收盘高点的强势股，最多 5 只。ETF 按 60 日动量选择前两只，两类均要求站上 60 日均线。未用资金保留现金。</p></header>
+<select id="market" aria-label="市场"><option>股票</option><option>ETF</option></select>
+<select id="strategy" aria-label="策略"></select><select id="metric" aria-label="曲线"><option>净值</option><option>回撤</option></select>
+<article id="cards"></article><section>
+<b style="color:#116c61" id="legend"></b>　<b style="color:#ba692b">买入持有</b>　·　全期每边 2 bp
+<svg id="plot" viewBox="0 0 850 296" role="img" aria-label="策略与同池持有曲线"></svg></section>
+<h2>同一市场各方案</h2>
+<select id="windowSel" aria-label="模拟区间"><option>全期</option><option>2022以来</option><option>全员可用</option></select>
+<select id="slip" aria-label="单边滑点"><option value="2">单边 2 bp</option><option value="5">单边 5 bp</option></select>
+<a href="summary.csv">比较表 CSV</a>
+<div class="wrap" id="summary"></div>
+<p>年化、回撤、胜率与仓位单位为 %，年化差为百分点，期末资产和费用单位为元。交易胜率不计期末估值，月胜率计入浮动盈亏。买入持有按期初资金等额预留，允许分数份，整手持有另列。</p>
+<h2>分年与敏感性核查</h2>
+<select id="view" aria-label="分组"><option value="annual">逐年收益</option><option value="sensitivity">起点与剔除检验</option><option value="hold">单标的持有</option></select>
+<input type="search" id="query" placeholder="筛选代码、年份或策略" aria-label="筛选"><a id="link">下载本表 CSV</a>
+<div class="wrap" id="detail"></div>
+<footer><p>下表按市场筛选，点击列名排序。分年按全期净值计算，首尾年不足一年。偏移 0 至 9 表示起点推迟交易日数，−1 表示剔除 000831。各标的单独持有另起 20 万，起始日按可用行情确定。历史名单存在幸存者偏差。</p><a href="nav.csv">逐日净值</a>　<a href="trades.csv">交易记录</a></footer>
+<script>
+const d=__DATA__,el=id=>document.getElementById(id),fmt=x=>x==null?'—':typeof x==='number'?x.toLocaleString('zh-CN',{maximumFractionDigits:2}):x;
+function table(id,rows){
+ const box=el(id);box.replaceChildren();if(!rows.length){box.textContent='无匹配';return}
+ const t=document.createElement('table'),header=t.createTHead().insertRow(),body=t.createTBody(),keys=Object.keys(rows[0]);box.append(t);
+ function draw(){body.replaceChildren();for(const row of rows){let tr=body.insertRow();for(const k of keys){let td=tr.insertCell();td.textContent=fmt(row[k]);if(row[k]<0)td.className='loss'}}}
+ for(const k of keys){let th=document.createElement('th');th.textContent=k+' ↕';header.append(th);let dir=1;th.onclick=()=>{dir*=-1;rows.sort((a,b)=>dir*(typeof a[k]==='string'?a[k].localeCompare(b[k]):a[k]-b[k]));draw()}}draw()
+}
+function chart(){
+ const m=el('market').value,s=el('strategy').value,dd=el('metric').value==='回撤',r=d.summary.find(a=>a.市场===m&&a.策略===s&&a.滑点===2&&a.阶段==='全期');
+ el('cards').innerHTML=['年化','最大回撤','交易胜率','月胜率'].map(k=>'<section>'+k+'<strong>'+fmt(r[k])+(r[k]==null?'':'%')+'</strong></section>').join('');
+ el('legend').textContent=s;
+ const lines=[s,'买入持有'].map(k=>{let peak=1;return d.lines[m][k].map(x=>{peak=Math.max(peak,x);return dd?(x/peak-1)*100:x})});
+ const lo=dd?Math.floor(Math.min(...lines.flat())):0,hi=dd?0:Math.ceil(Math.max(...lines.flat())),y=x=>250-225*(x-lo)/(hi-lo||1);
+ let html='';for(let i=0;i<5;i++){let v=lo+(hi-lo)*i/4;html+='<path stroke="#dde4df" d="M72 '+y(v)+'H838"/><text x="6" y="'+(y(v)+5)+'">'+fmt(v)+(dd?'%':'')+'</text>'}
+ lines.forEach((a,i)=>{html+='<polyline fill="none" stroke="'+['#116c61','#ba692b'][i]+'" stroke-width="1.7" points="'+a.map((v,j)=>(72+766*j/(a.length-1)).toFixed(1)+','+y(v).toFixed(1)).join(' ')+'"/>'});
+ el('plot').innerHTML=html+'<text x="72" y="280">'+r.起始+'</text><text x="838" y="280" text-anchor="end">'+r.截至+'</text>'
+}
+function refresh(){
+ const m=el('market').value,w=el('windowSel').value,v=el('view').value,q=el('query').value.trim().toLowerCase();
+ el('slip').disabled=w!=='全期';if(w!=='全期')el('slip').value='2';
+ table('summary',d.summary.filter(r=>r.市场===m&&r.阶段===w&&r.滑点===+el('slip').value));
+ table('detail',d[v].filter(r=>r.市场===m&&Object.values(r).some(x=>String(x).toLowerCase().includes(q))));
+ el('link').href=v+'.csv'
+}
+function init(){const m=el('market').value,s=el('strategy');s.replaceChildren();for(const k of Object.keys(d.lines[m]))s.add(new Option(k,k));s.value=m==='ETF'?'5日轮动':'10日波段';chart();refresh()}
+el('market').oninput=init;for(const k of ['metric','strategy'])el(k).oninput=chart;for(const k of ['query','view','slip','windowSel'])el(k).oninput=refresh;init()
+</script></html>
