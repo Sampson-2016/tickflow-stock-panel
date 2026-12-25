@@ -4,9 +4,9 @@
 *{box-sizing:border-box}body{margin:auto;max-width:1250px;padding:4vw;background:#f5f6f2;color:#172c36;font:15px/1.7 system-ui}header{border-top:5px solid #176860;padding-top:18px}h1{font-size:clamp(26px,4vw,46px);line-height:1.25;margin:14px 0}h2{margin:32px 0 10px}small,a,b{color:#176860}p{max-width:85ch}section,.table{background:white;border:1px solid #dde4df;border-radius:10px;overflow:auto}section{padding:16px}article{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:14px}strong{display:block;font-size:28px}select,input{font:inherit;padding:6px;margin:4px 6px 10px 0;border:1px solid #b8cbc9;border-radius:6px;background:white;max-width:100%}table{border-spacing:0;white-space:nowrap;font-size:14px;font-variant-numeric:tabular-nums;width:100%}td,th{text-align:right;padding:9px;border-bottom:1px solid #edf1ee}th{cursor:pointer;position:sticky;top:0;background:#20454b;color:white}tr:hover{background:#f1f7f6}.neg{color:#a34526}.table{max-height:560px}svg{width:100%}footer{margin-top:25px;color:#536569}
 </style>
 <header><small>研究报告　 /　A 股分钟行情　 /　P0 默认参数</small><h1>底仓做 T 能否增加持有收益？</h1>
-<p>100 只股票分成 10 个独立账户，7 只 ETF 单独组队。以下曲线展示双策略相对同底仓静态持有的累计增量，包含未闭环收盘估值。股票按 10 组等权平均，ETF 为一个账户。单位为人民币元。</p></header>
-<article id="cards"></article>
-<h2>三种配置的成交表现</h2><div id="summary"></div>
+<p>100 只股票分成 10 个独立账户，7 只 ETF 单独组队。以下曲线展示所选配置相对同底仓静态持有的累计增量，包含未闭环收盘估值。股票按 10 组等权平均，ETF 为一个账户。单位为人民币元。</p></header>
+<select id="chartMode" aria-label="曲线配置"></select><article id="cards"></article>
+<h2>相同底仓下的表现</h2><p>双策略为原始基准。金额按每组均值，盈利标的按独立回放统计。较基准变化为正表示相对改善，累计净额为正才表示盈利。</p><div id="compare"></div><h2>成交表现</h2><div id="summary"></div>
 <p>股票表内笔数和金额汇总十组，账户曲线取平均。闭环率统计已退出比例，胜率、盈利因子、费用和每笔净额只计闭环。扣费前已含每边 2 bp 滑点，加滑点后再扣每边 2 bp，保持交易序列不变。未知为缺少估值笔数，汇总不计其损益。</p>
 <h2>分组核查</h2>
 <select id="view" aria-label="统计维度"></select><select id="mode" aria-label="配置"><option>双策略</option><option>顺势回踩</option><option>均值回归</option><option>全部</option></select>
@@ -16,10 +16,20 @@
 <footer>点击列名排序，横向滑动查看更多指标。年度、阶段和账户按共享资金池统计，标的与行业按独立回放统计。风险以有记录日计算，含零交易日，年化系数 √242。退出原因表示触发退出指令，未必成交。分钟开盘模拟无法复原盘口，日间重置资金和库存，不计隔夜持仓损益。该结果不代表可持续的账户净值或空仓日内交易收益。</footer>
 <script>
 const data=__DATA__, el=id=>document.getElementById(id), num=x=>typeof x==='number'?x.toLocaleString('zh-CN',{maximumFractionDigits:2}):x??'—';
-for(const [m,a] of Object.entries(data.curve)){
+const modes=Object.keys(data.curve);
+el('mode').replaceChildren();
+for(const id of ['mode','chartMode']){
+ for(const name of modes)el(id).add(new Option(name,name));
+ el(id).value=modes.includes('组合')?'组合':'双策略';
+}
+el('mode').add(new Option('全部','全部'));
+function renderCurve(){
+el('cards').replaceChildren();
+for(const [m,a] of Object.entries(data.curve[el('chartMode').value])){
  const v=a.map(r=>r[1]),lo=Math.min(0,...v),hi=Math.max(0,...v),y=x=>10+130*(hi-x)/(hi-lo||1);
  const path=v.map((x,i)=>(i*480/(v.length-1||1)).toFixed(2)+','+y(x).toFixed(2)).join(' ');
  el('cards').innerHTML+='<section><b>'+m+' · '+(m==='股票'?'十组均值':'单组')+'</b><strong>'+num(v.at(-1))+' 元</strong><svg viewBox="0 0 480 150" role="img" aria-label="累计增量曲线"><path stroke="#819ca1" stroke-dasharray="4 4" d="M0 '+y(0)+'h480"/><polyline fill="none" stroke="#ae512b" stroke-width="2" points="'+path+'"/></svg>'+a[0][0]+'　至　'+a.at(-1)[0]+'</section>';
+}
 }
 function table(id,rows){
  const box=el(id);box.className='table';box.replaceChildren();
@@ -28,8 +38,8 @@ function table(id,rows){
  const keys=Object.keys(rows[0]);for(const k of keys){let th=document.createElement('th');th.textContent=k+' ↕';h.append(th);let sign=1;th.onclick=()=>{sign*=-1;rows.sort((a,b)=>sign*(typeof a[k]==='number'?a[k]-b[k]:String(a[k]).localeCompare(String(b[k]))));draw()}}
  function draw(){while(t.rows.length>1)t.deleteRow(-1);for(const r of rows){let tr=t.insertRow();for(const k of keys){let c=tr.insertCell();c.textContent=num(r[k]);if(r[k]<0)c.className='neg'}}}draw()
 }
-table('summary',data.overview);
+el('chartMode').onchange=renderCurve;renderCurve();table('compare',data.compare);table('summary',data.overview);
 for(const [k,n] of Object.entries({symbols:'标的',sector:'行业',annual:'逐年',period:'阶段',accounts:'账户',risk:'风险',diagnostic:'每笔成本与单日风险',kind:'策略来源',side:'先买或先卖',reason:'退出原因',时段:'开仓时段'}))el('view').add(new Option(n,k));
-function refresh(){const k=el('view').value,all=data[k],mode=el('mode'),q=el('query').value.trim().toLowerCase();mode.disabled=!('配置' in all[0]);const rows=all.filter(r=>(mode.disabled||mode.value==='全部'||r.配置===mode.value)&&Object.values(r).some(x=>String(x).toLowerCase().includes(q)));table('detail',rows);el('csv').href=k+'.csv';el('note').textContent=rows.length+' 条记录'+(mode.disabled?' · 仅双策略账户，buy 先买，sell 先卖，vwap_z 均值回归，vwap_pullback 顺势回踩':'')}
+function refresh(){const k=el('view').value,all=data[k],mode=el('mode'),q=el('query').value.trim().toLowerCase();mode.disabled=!('配置' in all[0]);const rows=all.filter(r=>(mode.disabled||mode.value==='全部'||r.配置===mode.value)&&Object.values(r).some(x=>String(x).toLowerCase().includes(q)));table('detail',rows);el('csv').href=k+'.csv';el('note').textContent=rows.length+' 条记录'+(['side','kind'].includes(k)?' · buy 先买，sell 先卖，vwap_z 均值回归，vwap_pullback 顺势回踩':'')}
 for(const k of ['view','mode','query'])el(k).oninput=refresh;refresh()
 </script></html>

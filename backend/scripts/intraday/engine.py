@@ -11,6 +11,7 @@ from app.services.free_realtime import intraday_vwap as vw
 from app.services.free_realtime.vwap_replay import exit_check, fill, net_at
 from app.services.free_realtime.vwap_risk import Ledger, Replay, plan
 
+from .experiments import EXPERIMENTS, adaptive_exit, reject, risk_atr
 from .history import CLOCK, candidates, indicators, load, universe
 
 MODES = ("vwap_z", "vwap_pullback", "both")
@@ -96,7 +97,7 @@ class Day:
                 return None
         return px
 
-    def trade(self, start, d, atr, proposal):
+    def trade(self, start, d, atr, proposal, *, adaptive=False):
         qty = proposal.qty
         buy = d.side == "buy"
         entry = self.price(start, buy, qty)
@@ -111,7 +112,16 @@ class Day:
         reason = "行情中断"
         for k in range(start, self.limit):
             history.append(self.point(k))
-            trigger = exit_check(self.sym, cfg, pos, history)
+            if adaptive:
+                point = history[-1]
+                estimate = point.price * (1 + (-1 if buy else 1) * cfg.slippage / 10000)
+                net, _ = net_at(self.sym, cfg, entry, buy, estimate)
+                pct = net * 100 / (entry * qty)
+                pos["peak"] = max(pos["peak"], pct)
+                pos["trough"] = min(pos["trough"], pct)
+                trigger = adaptive_exit(pos, point, net)
+            else:
+                trigger = exit_check(self.sym, cfg, pos, history)
             if trigger:
                 stop = k + 1
                 reason = trigger
@@ -186,6 +196,7 @@ class Gate:
 
 def run_day(days, mode, scope):
     """Precompute exits privately. Do not release cash or recognize P&L until their event."""
+    adaptive = mode in ("exit", "combined")
     state = Ledger()
     remaining = {s: b.inventory for s, b in days.items()}
     gates = {}
@@ -196,7 +207,7 @@ def run_day(days, mode, scope):
     events = []
     for sym, b in days.items():
         for i, d, atr in b.signals:
-            if mode in ("both", d.kind):
+            if mode in EXPERIMENTS or mode == d.kind:
                 heappush(events, (i, sym, 1, d, atr))
     while events:
         i, sym, opening, d, atr = heappop(events)
@@ -211,11 +222,25 @@ def run_day(days, mode, scope):
             continue
         if sym in busy or last_exit.get(sym) == i or i >= b.limit:
             continue
+        reason = reject(b, i, d, atr, mode, sym in last_exit)
+        if reason:
+            rejected[reason] += 1
+            continue
         cap = min(remaining[sym], int(b.v[i - 1] * 0.05))
         if cap < b.min_qty:
             rejected["lot"] += 1
             continue
-        proposal = plan(sym, cfg, cfg.risk, state, b.o[i], atr, d.side, "base", limit=cap)
+        proposal = plan(
+            sym,
+            cfg,
+            cfg.risk,
+            state,
+            b.o[i],
+            risk_atr(atr) if adaptive else atr,
+            d.side,
+            "base",
+            limit=cap,
+        )
         if proposal.qty < b.min_qty:
             rejected[proposal.reason or "lot"] += 1
             continue
@@ -225,9 +250,13 @@ def run_day(days, mode, scope):
             rejected["gate"] += 1
             continue
         # The exit window can be shared because all CN stock/ETF fees here are proportional.
-        key = (i, proposal.qty)
+        key = (i, proposal.qty, adaptive)
         if key not in b.trades:
-            b.trades[key] = b.trade(i, d, atr, proposal)
+            b.trades[key] = (
+                b.trade(i, d, atr, proposal, adaptive=True)
+                if adaptive
+                else b.trade(i, d, atr, proposal)
+            )
         trade = b.trades[key]
         if not trade:
             rejected["fill"] += 1

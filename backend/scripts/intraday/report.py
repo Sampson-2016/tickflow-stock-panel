@@ -6,6 +6,7 @@ from pathlib import Path
 
 import polars as pl
 
+from .experiments import LABELS
 from .history import universe
 
 C = pl.col
@@ -39,7 +40,7 @@ def prepare(root):
         .join(info, on="symbol")
         .with_columns(
             C("mode")
-            .replace({"both": BOTH, "vwap_z": "均值回归", "vwap_pullback": "顺势回踩"})
+            .replace({**LABELS, "vwap_z": "均值回归", "vwap_pullback": "顺势回踩"})
             .alias("配置"),
             C("date").dt.year().alias("年份"),
             pl.when(C("closed")).then(C("net")).alias("realized"),
@@ -123,7 +124,6 @@ def main(root):
         .join(stats(single, [*names, "配置"]), on=[*names, "配置"], how="left")
         .sort(["配置", "symbol"])
     )
-    both = basket.filter(C("配置") == BOTH)
     tables = {
         "overview": stats(basket, KEY),
         "risk": risk,
@@ -133,7 +133,7 @@ def main(root):
         "accounts": stats(basket, [*KEY, "账户"]),
     }
     for key in ("side", "kind", "reason", "时段"):
-        tables[key] = stats(both, ["市场", key])
+        tables[key] = stats(basket, [*KEY, key])
     tables["period"] = stats(
         basket.with_columns(
             C("年份")
@@ -147,8 +147,8 @@ def main(root):
         [*KEY, "阶段"],
     )
     tables["diagnostic"] = (
-        both.filter(C("closed"))
-        .group_by("市场")
+        basket.filter(C("closed"))
+        .group_by(KEY)
         .agg(
             (C("net") + C("fees") + 0.0002 * C("qty") * (C("entry") + C("exit")))
             .mean()
@@ -158,15 +158,71 @@ def main(root):
             C("net").mean().alias("每笔净额"),
         )
         .join(
-            both.group_by("市场", "账户", "date")
+            basket.group_by(*KEY, "账户", "date")
             .agg(C("net").sum())
-            .group_by("市场")
+            .group_by(KEY)
             .agg(
                 C("net").min().alias("最差账户日"), (C("net") < -1000).sum().alias("亏超千元账户日")
             ),
-            on="市场",
+            on=KEY,
         )
-        .sort("市场")
+        .sort(KEY)
+    )
+    for name, dimensions in (
+        ("symbols", ["symbol"]),
+        ("annual", ["市场", "年份"]),
+        ("accounts", ["市场", "账户"]),
+        ("sector", ["市场", "行业"]),
+    ):
+        rows = tables[name]
+        reference = rows.filter(C("配置") == BOTH).select(
+            *dimensions, C("含估值").alias("基准合计")
+        )
+        tables[name] = (
+            rows.join(reference, on=dimensions, how="left")
+            .with_columns((C("含估值") - C("基准合计")).alias("较基准变化"))
+            .sort(["配置", *dimensions])
+        )
+    totals = tables["overview"]
+    base = risk.filter(C("配置") == BOTH).select("市场", C("累计净额").alias("基准净额"))
+    annual = (
+        tables["annual"]
+        .group_by(KEY)
+        .agg(
+            (C("含估值") > 0).sum().alias("盈利年"),
+            pl.len().alias("有交易年"),
+            C("含估值").filter(C("年份") == 2026).sum().alias("末年合计"),
+        )
+    )
+    breadth = stocks.group_by(KEY).agg(
+        (C("含估值") > 0).sum().alias("盈利标的"), (C("开仓") > 0).sum().alias("有交易标的")
+    )
+    n = pl.when(C("市场") == "股票").then(10).otherwise(1)
+    tables["compare"] = (
+        risk.join(base, on="市场")
+        .join(totals, on=KEY)
+        .join(annual, on=KEY)
+        .join(breadth, on=KEY)
+        .with_columns(
+            (C("累计净额") - C("基准净额")).alias("较基准变化"),
+            (C("末年合计") / n).alias("2026每组"),
+            (C("加滑点后") / n).alias("加滑点每组已实现"),
+        )
+        .select(
+            *KEY,
+            "累计净额",
+            "较基准变化",
+            "最大回撤",
+            "每笔净额",
+            "盈利年",
+            "有交易年",
+            "盈利标的",
+            "有交易标的",
+            "2026每组",
+            "加滑点每组已实现",
+            "未知",
+        )
+        .sort(KEY)
     )
     daily.write_csv(root / "daily.csv", include_bom=True)
     payload = {}
@@ -175,10 +231,13 @@ def main(root):
         v.write_csv(root / (k + ".csv"), include_bom=True)
         payload[k] = v.to_dicts()
     payload["curve"] = {
-        market: daily.filter((C("市场") == market) & (C("配置") == BOTH))
-        .select(C("date").cast(pl.String), C("累计").round(2))
-        .rows()
-        for market in ("股票", "ETF")
+        mode: {
+            market: daily.filter((C("市场") == market) & (C("配置") == mode))
+            .select(C("date").cast(pl.String), C("累计").round(2))
+            .rows()
+            for market in ("股票", "ETF")
+        }
+        for mode in sorted(daily["配置"].unique())
     }
     template = Path(__file__).with_name("report.html")
     if template.exists():

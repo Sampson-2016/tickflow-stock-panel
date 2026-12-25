@@ -121,3 +121,57 @@ def test_sparse_replay_matches_full_points():
         fills += len(actual)
     assert fills > 0
     assert len(kinds) == 2
+
+
+def test_experiment_filters_use_completed_bars_and_open():
+    from types import SimpleNamespace
+
+    from app.services.free_realtime.vwap_risk import Replay
+    from scripts.intraday.experiments import reject
+
+    b = SimpleNamespace(
+        sym="600030.SH",
+        cfg=Replay(asset="stock", qty=100, inventory=100),
+        o=[10.0] * 61,
+        c=[10 + (0.01 if i % 2 else 0) for i in range(60)],
+        tr=[0.01] * 60,
+        avg=[10.01] * 60,
+    )
+    d = SimpleNamespace(kind="vwap_z", side="buy")
+    assert reject(b, 59, d, 0.01, "frequency", False) == "frequency"
+    assert reject(b, 60, d, 0.01, "frequency", True) == "frequency"
+    assert reject(b, 60, d, 0.01, "regime", False) is None
+    assert reject(b, 60, d, 0.01, "cost", False) == "cost"
+    b.avg[-1] = 10.05
+    assert reject(b, 60, d, 0.01, "combined", False) is None
+    b.tr[-1] = 0.04
+    assert reject(b, 60, d, 0.01, "combined", False) == "shock"
+    assert reject(b, 60, d, 0.01, "both", True) is None
+    b.tr[-1] = 0.01
+    b.c = [9.41 + i * 0.01 for i in range(60)]
+    assert reject(b, 60, d, 0.01, "regime", False) == "not_range"
+    d.kind = "vwap_pullback"
+    assert reject(b, 60, d, 0.01, "regime", False) is None
+    d.side = "sell"
+    assert reject(b, 60, d, 0.01, "regime", False) == "not_trend"
+
+
+def test_experiment_exit_and_risk_are_symmetric():
+    from types import SimpleNamespace
+
+    from scripts.intraday.experiments import adaptive_exit, risk_atr
+
+    assert risk_atr(2) * vw.PROFILES["cn"].stop == 4.5
+    for side, sign in (("buy", 1), ("sell", -1)):
+        pos = dict(side=side, price=10, atr=1, start=60)
+
+        def check(move, index=61, net=1, pos=pos, sign=sign):
+            return adaptive_exit(pos, SimpleNamespace(price=10 + sign * move, index=index), net)
+
+        assert check(-2.25) == "风险止损"
+        assert check(2) is None
+        assert check(1) == "移动退出"
+        assert check(3, net=-1) is None
+        assert check(3) == "波动止盈"
+        assert check(2.5, 104) == "时间退出"
+        assert check(2.5, 234) == "尾盘退出"

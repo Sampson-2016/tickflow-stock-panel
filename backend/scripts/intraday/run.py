@@ -11,10 +11,11 @@ from pathlib import Path
 
 
 def replay(job):
-    group, root, out = job
+    group, root, out, experiments = job
     import polars as pl
 
     from .engine import MODES, Day, Instrument, run_day, universe
+    from .experiments import EXPERIMENTS
 
     target = out / group
     target.mkdir()
@@ -37,7 +38,7 @@ def replay(job):
             b = Day(x, i)
             if b.signals:
                 active[x.symbol] = b
-        for mode in MODES:
+        for mode in EXPERIMENTS if experiments else MODES:
             for scope, book in [("single", {s: b}) for s, b in active.items()] + [
                 ("basket", active)
             ]:
@@ -64,6 +65,7 @@ def main():
     parser.add_argument("--root", type=Path, default=Path.home() / "Documents/stock-data")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--experiments", action="store_true")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory() as tmp:
@@ -74,7 +76,10 @@ def main():
             list(
                 pool.map(
                     replay,
-                    [(g, args.root, args.out) for g in sorted({v[2] for v in universe().values()})],
+                    [
+                        (g, args.root, args.out, args.experiments)
+                        for g in sorted({v[2] for v in universe().values()})
+                    ],
                 )
             )
 
